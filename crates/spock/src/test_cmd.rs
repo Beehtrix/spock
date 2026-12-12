@@ -127,6 +127,8 @@ struct TestResultJson {
     seeds_run: u64,
     failed_seed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    original_steps: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     shrunk_steps: Option<usize>,
     seconds: f64,
     seeds_per_sec: f64,
@@ -211,7 +213,7 @@ pub fn run(args: TestArgs) -> ExitCode {
     } else {
         let passed = results.iter().filter(|r| r.passed).count();
         let failed = results.len() - passed;
-        eprintln!(
+        println!(
             "\nspock test: {passed} passed, {failed} failed in {:.2}s",
             total_start.elapsed().as_secs_f64()
         );
@@ -575,7 +577,7 @@ fn run_dst_mode(
     let faults = test.faults.as_map();
     let mut worker = Worker::new(launch);
     let leaf_actions = spock_engine::trace::step_actions(program);
-    let mut spec_fields: Vec<String> = Vec::new();
+    let spec_fields = spock_report::json::state_field_paths(program);
     let mut seen_actions: BTreeSet<String> = BTreeSet::new();
     let mut seen_fields: BTreeSet<String> = BTreeSet::new();
     let mut seeds_run = 0u64;
@@ -603,13 +605,17 @@ fn run_dst_mode(
         match &report.outcome {
             Outcome::Matches { behavior } => {
                 let cov = TraceCoverage::of(program, &trace, behavior);
-                if spec_fields.is_empty() {
-                    spec_fields = cov.spec_fields;
-                }
                 seen_actions.extend(cov.actions);
                 seen_fields.extend(cov.observed_fields);
             }
             Outcome::InvariantViolated { name: inv_name, .. } => {
+                record_prefix_coverage(
+                    program,
+                    session,
+                    &ndjson,
+                    &mut seen_actions,
+                    &mut seen_fields,
+                );
                 let actual = format!("invariant({inv_name})");
                 let passed = matches_expect(&test.expect, &actual, Some(inv_name), None);
                 let detail = if passed {
@@ -626,6 +632,7 @@ fn run_dst_mode(
                     seeds_run,
                     Some(seed),
                     None,
+                    None,
                     started,
                     &seen_actions,
                     &leaf_actions,
@@ -635,6 +642,13 @@ fn run_dst_mode(
                 );
             }
             Outcome::PropertyViolated { name: prop_name, .. } => {
+                record_prefix_coverage(
+                    program,
+                    session,
+                    &ndjson,
+                    &mut seen_actions,
+                    &mut seen_fields,
+                );
                 let actual = format!("property({prop_name})");
                 let passed = matches_expect(&test.expect, &actual, None, Some(prop_name));
                 let detail = if passed {
@@ -651,6 +665,7 @@ fn run_dst_mode(
                     seeds_run,
                     Some(seed),
                     None,
+                    None,
                     started,
                     &seen_actions,
                     &leaf_actions,
@@ -660,6 +675,13 @@ fn run_dst_mode(
                 );
             }
             Outcome::Diverges { .. } => {
+                record_prefix_coverage(
+                    program,
+                    session,
+                    &ndjson,
+                    &mut seen_actions,
+                    &mut seen_fields,
+                );
                 let actual = "diverges".to_owned();
                 let passed = matches!(test.expect, TestExpect::Diverges);
                 let detail = if passed {
@@ -675,6 +697,7 @@ fn run_dst_mode(
                     actual,
                     seeds_run,
                     Some(seed),
+                    None,
                     None,
                     started,
                     &seen_actions,
@@ -730,11 +753,13 @@ fn run_drive_mode(
         Err(e) => return make_err(spec_str, test, "error", e, None, 0, started),
     };
 
+    let faults = test.faults.as_map();
     let leaf_actions = spock_engine::trace::step_actions(program);
-    let mut spec_fields: Vec<String> = Vec::new();
+    let spec_fields = spock_report::json::state_field_paths(program);
     let mut seen_actions: BTreeSet<String> = BTreeSet::new();
     let mut seen_fields: BTreeSet<String> = BTreeSet::new();
     let mut action_hits: HashMap<String, usize> = HashMap::new();
+    let mut state_action_hits: HashMap<(u64, String), usize> = HashMap::new();
     let mut seeds_run = 0u64;
 
     let sources = Sources { spec: spec_str, source, program, files: &spock_report::Disk, color };
@@ -750,7 +775,7 @@ fn run_drive_mode(
             "op": "reset",
             "run": seeds_run - 1,
             "seed": seed,
-            "faults": test.faults.as_map(),
+            "faults": faults,
         })) {
             Ok(v) => v,
             Err(err) => {
@@ -771,6 +796,7 @@ fn run_drive_mode(
             );
         }
 
+        let mut cur_state_hash = state_json_hash(&init_resp);
         let init_event_json = build_drive_event(program, None, None, &init_resp);
         ndjson_lines.push(init_event_json.clone());
         let init_event =
@@ -804,6 +830,7 @@ fn run_drive_mode(
                 &init_rep,
                 seeds_run,
                 seed,
+                None,
                 None,
                 started,
                 &seen_actions,
@@ -841,21 +868,46 @@ fn run_drive_mode(
                     &candidates[pick]
                 }
                 DriveStrategy::Coverage => {
-                    let min_hits = candidates
-                        .iter()
-                        .map(|c| *action_hits.get(&c.action_name).unwrap_or(&0))
-                        .min()
-                        .unwrap_or(0);
-                    let best: Vec<usize> = candidates
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| *action_hits.get(&c.action_name).unwrap_or(&0) == min_hits)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let pick = best[(splitmix64(&mut rng) as usize) % best.len()];
-                    &candidates[pick]
+                    // 20% epsilon-random exploration so seeds diverge into deeper states,
+                    // while prioritizing unseen actions first, then least-tried (state, action).
+                    if splitmix64(&mut rng).is_multiple_of(5) {
+                        let pick = (splitmix64(&mut rng) as usize) % candidates.len();
+                        &candidates[pick]
+                    } else {
+                        let unseen: Vec<usize> = candidates
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| *action_hits.get(&c.action_name).unwrap_or(&0) == 0)
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !unseen.is_empty() {
+                            let pick = unseen[(splitmix64(&mut rng) as usize) % unseen.len()];
+                            &candidates[pick]
+                        } else {
+                            let mut best_score = (usize::MAX, usize::MAX);
+                            let mut best: Vec<usize> = Vec::new();
+                            for (i, c) in candidates.iter().enumerate() {
+                                let sa_hits = *state_action_hits
+                                    .get(&(cur_state_hash, c.action_name.clone()))
+                                    .unwrap_or(&0);
+                                let g_hits = *action_hits.get(&c.action_name).unwrap_or(&0);
+                                let score = (sa_hits, g_hits);
+                                if score < best_score {
+                                    best_score = score;
+                                    best.clear();
+                                    best.push(i);
+                                } else if score == best_score {
+                                    best.push(i);
+                                }
+                            }
+                            let pick = best[(splitmix64(&mut rng) as usize) % best.len()];
+                            &candidates[pick]
+                        }
+                    }
                 }
             };
+            *state_action_hits.entry((cur_state_hash, chosen.action_name.clone())).or_insert(0) +=
+                1;
 
             let step_args: Vec<Value> =
                 chosen.args.iter().map(|v| spock_report::json::value_json(program, v)).collect();
@@ -882,6 +934,7 @@ fn run_drive_mode(
                     started,
                 );
             }
+            cur_state_hash = state_json_hash(&driver_resp);
 
             let event_json = build_drive_event(
                 program,
@@ -922,11 +975,22 @@ fn run_drive_mode(
         }
 
         if let Some((steps_before_shrink, mut ndjson, mut rep)) = failed_outcome {
+            // Record coverage observed along the valid prefix before failing.
+            record_prefix_coverage(program, session, &ndjson, &mut seen_actions, &mut seen_fields);
+            let orig_len = steps_before_shrink.len();
             let mut shrunk_len = None;
             if test.shrink
-                && steps_before_shrink.len() > 1
-                && let Some((shrunk, shrunk_ndjson, shrunk_rep)) =
-                    shrink_driven(program, session, &mut driver, seed, &steps_before_shrink)
+                && orig_len > 1
+                && let Some((shrunk, shrunk_ndjson, shrunk_rep)) = shrink_driven(
+                    program,
+                    session,
+                    &mut driver,
+                    launch,
+                    seed,
+                    &faults,
+                    &steps_before_shrink,
+                    &rep.outcome,
+                )
             {
                 shrunk_len = Some(shrunk.len());
                 ndjson = shrunk_ndjson;
@@ -943,6 +1007,7 @@ fn run_drive_mode(
                 &rep,
                 seeds_run,
                 seed,
+                shrunk_len.map(|_| orig_len),
                 shrunk_len,
                 started,
                 &seen_actions,
@@ -959,9 +1024,6 @@ fn run_drive_mode(
             let rep = session.validate(&trace);
             if let Outcome::Matches { behavior } = &rep.outcome {
                 let cov = TraceCoverage::of(program, &trace, behavior);
-                if spec_fields.is_empty() {
-                    spec_fields = cov.spec_fields;
-                }
                 seen_actions.extend(cov.actions);
                 seen_fields.extend(cov.observed_fields);
             }
@@ -982,43 +1044,126 @@ fn run_drive_mode(
     )
 }
 
+/// Accumulate coverage from the longest valid prefix of a failing trace so failed runs
+/// report real observed actions and fields instead of `0/2` / `0/0`.
+fn record_prefix_coverage(
+    program: &Program,
+    session: &mut Session,
+    ndjson: &str,
+    seen_actions: &mut BTreeSet<String>,
+    seen_fields: &mut BTreeSet<String>,
+) {
+    let lines: Vec<&str> = ndjson.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= 1 {
+        return;
+    }
+    let prefix = lines[..lines.len() - 1].join("\n");
+    if let Ok(trace) = spock_types::trace(program, "<prefix>", &prefix) {
+        let rep = session.validate(&trace);
+        if let Outcome::Matches { behavior } = &rep.outcome {
+            let cov = TraceCoverage::of(program, &trace, behavior);
+            seen_actions.extend(cov.actions);
+            seen_fields.extend(cov.observed_fields);
+        }
+    }
+}
+
+fn state_json_hash(resp: &Value) -> u64 {
+    let state = resp.get("state").unwrap_or(resp);
+    let bytes = serde_json::to_vec(state).unwrap_or_default();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn same_outcome_class(expected: &Outcome, got: &Outcome) -> bool {
+    match (expected, got) {
+        (Outcome::Diverges { .. }, Outcome::Diverges { .. }) => true,
+        (
+            Outcome::InvariantViolated { name: a, .. },
+            Outcome::InvariantViolated { name: b, .. },
+        ) => a == b,
+        (Outcome::PropertyViolated { name: a, .. }, Outcome::PropertyViolated { name: b, .. }) => {
+            a == b
+        }
+        _ => false,
+    }
+}
+
+fn step_is_enabled(program: &Program, session: &mut Session, action: &str, args: &[Value]) -> bool {
+    let Ok(enabled) = session.enabled_steps(256) else {
+        return false;
+    };
+    enabled.iter().any(|cand| {
+        cand.action_name == action
+            && cand.args.len() == args.len()
+            && cand
+                .args
+                .iter()
+                .zip(args.iter())
+                .all(|(v, expected)| spock_report::json::value_json(program, v) == *expected)
+    })
+}
+
 /// Delta-debugging (`ddmin`) shrinker over a failing sequence of driven steps.
+/// Pre-validates every step against model preconditions, truncates to the exact failing prefix,
+/// preserves the original failure class, and respawns the driver if a probe crashes it.
+#[allow(clippy::too_many_arguments)]
 fn shrink_driven(
     program: &Program,
     session: &mut Session,
     driver: &mut DriveProc,
+    launch: &LaunchSpec,
     seed: u64,
+    faults: &BTreeMap<&'static str, u8>,
     failing: &[DrivenStep],
+    target_outcome: &Outcome,
 ) -> Option<(Vec<DrivenStep>, String, spock_engine::trace::Report)> {
     let mut best = failing.to_vec();
     let mut best_result: Option<(String, spock_engine::trace::Report)> = None;
-    let mut n = 2usize;
+    let mut chunk_size = (best.len() / 2).max(1);
+    let mut attempts = 0usize;
+    const MAX_SHRINK_ATTEMPTS: usize = 96;
 
-    while best.len() >= 2 {
-        let chunk = best.len().div_ceil(n);
+    while best.len() >= 2 && attempts < MAX_SHRINK_ATTEMPTS {
         let mut improved = false;
         let mut i = 0usize;
-        while i < best.len() {
-            let end = (i + chunk).min(best.len());
+        while i < best.len() && attempts < MAX_SHRINK_ATTEMPTS {
+            let end = (i + chunk_size).min(best.len());
             let mut candidate = Vec::with_capacity(best.len() - (end - i));
             candidate.extend_from_slice(&best[..i]);
             candidate.extend_from_slice(&best[end..]);
-            if !candidate.is_empty()
-                && let Some(res) = replay_driven(program, session, driver, seed, &candidate)
-            {
-                best = candidate;
-                best_result = Some(res);
-                n = n.saturating_sub(1).max(2);
-                improved = true;
-                break;
+            if !candidate.is_empty() {
+                attempts += 1;
+                if let Some((prefix_len, ndjson, rep)) = replay_driven(
+                    program,
+                    session,
+                    driver,
+                    launch,
+                    seed,
+                    faults,
+                    &candidate,
+                    target_outcome,
+                ) && prefix_len < best.len()
+                {
+                    best = candidate[..prefix_len].to_vec();
+                    best_result = Some((ndjson, rep));
+                    improved = true;
+                    break;
+                }
             }
             i = end;
         }
         if !improved {
-            if n >= best.len() {
+            if chunk_size == 1 {
                 break;
             }
-            n = (n * 2).min(best.len());
+            chunk_size = (chunk_size / 2).max(1);
+        } else {
+            chunk_size = (best.len() / 2).max(1);
         }
     }
 
@@ -1051,27 +1196,53 @@ fn build_drive_event(
     serde_json::to_string(&Value::Object(obj)).expect("event JSON")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_driven(
     program: &Program,
     session: &mut Session,
     driver: &mut DriveProc,
+    launch: &LaunchSpec,
     seed: u64,
+    faults: &BTreeMap<&'static str, u8>,
     steps: &[DrivenStep],
-) -> Option<(String, spock_engine::trace::Report)> {
+    target_outcome: &Outcome,
+) -> Option<(usize, String, spock_engine::trace::Report)> {
     session.reset();
-    let init_resp = driver.exchange(&json!({ "op": "reset", "run": 0, "seed": seed })).ok()?;
+    let reset_msg = json!({ "op": "reset", "run": 0, "seed": seed, "faults": faults });
+    let init_resp = match driver.exchange(&reset_msg) {
+        Ok(v) => v,
+        Err(_) => {
+            // Driver may have exited unexpectedly; respawn once and retry.
+            *driver = DriveProc::spawn(launch).ok()?;
+            driver.exchange(&reset_msg).ok()?
+        }
+    };
     if init_resp.get("error").is_some() {
         return None;
     }
     let mut lines = vec![build_drive_event(program, None, None, &init_resp)];
     let init_ev = spock_types::trace_json_event(program, "<drive>", &lines[0], 1, true).ok()?;
     if let Err(init_rep) = session.push(&init_ev) {
-        return Some((lines.join("\n"), init_rep));
+        return same_outcome_class(target_outcome, &init_rep.outcome)
+            .then(|| (0, lines.join("\n"), init_rep));
     }
     for (idx, step) in steps.iter().enumerate() {
-        let resp = driver
+        // Never send a spec-disabled action to the driver during shrinking.
+        if !step_is_enabled(program, session, &step.action, &step.args) {
+            return None;
+        }
+        let resp = match driver
             .exchange(&json!({ "op": "step", "action": step.action, "args": step.args }))
-            .ok()?;
+        {
+            Ok(v) => v,
+            Err(_) => {
+                // Respawn so future shrink probes can still run cleanly.
+                if let Ok(fresh) = DriveProc::spawn(launch) {
+                    *driver = fresh;
+                }
+                return None;
+            }
+        };
         if resp.get("error").is_some() {
             return None;
         }
@@ -1080,7 +1251,8 @@ fn replay_driven(
         let ev = spock_types::trace_json_event(program, "<drive>", &line, (idx + 2) as u32, false)
             .ok()?;
         if let Err(rep) = session.push(&ev) {
-            return Some((lines.join("\n"), rep));
+            return same_outcome_class(target_outcome, &rep.outcome)
+                .then(|| (idx + 1, lines.join("\n"), rep));
         }
     }
     None
@@ -1096,6 +1268,7 @@ fn handle_drive_failure(
     report: &spock_engine::trace::Report,
     seeds_run: u64,
     seed: u64,
+    original_steps: Option<usize>,
     shrunk_steps: Option<usize>,
     started: Instant,
     seen_actions: &BTreeSet<String>,
@@ -1147,6 +1320,7 @@ fn handle_drive_failure(
         actual,
         seeds_run,
         Some(seed),
+        original_steps,
         shrunk_steps,
         started,
         seen_actions,
@@ -1209,6 +1383,7 @@ fn finish_after_sweep(
         seeds_run,
         None,
         None,
+        None,
         started,
         seen_actions,
         leaf_actions,
@@ -1250,6 +1425,7 @@ fn make_err(
         actual: actual.to_owned(),
         seeds_run,
         failed_seed,
+        original_steps: None,
         shrunk_steps: None,
         seconds: secs,
         seeds_per_sec: if secs > 0.0 { seeds_run as f64 / secs } else { 0.0 },
@@ -1293,6 +1469,7 @@ fn finish_result(
     actual: String,
     seeds_run: u64,
     failed_seed: Option<u64>,
+    original_steps: Option<usize>,
     shrunk_steps: Option<usize>,
     started: Instant,
     seen_actions: &BTreeSet<String>,
@@ -1323,6 +1500,7 @@ fn finish_result(
         actual,
         seeds_run,
         failed_seed,
+        original_steps,
         shrunk_steps,
         seconds: secs,
         seeds_per_sec: if secs > 0.0 { seeds_run as f64 / secs } else { 0.0 },
@@ -1339,7 +1517,11 @@ fn finish_result(
 
 fn print_human_result(r: &TestResultJson) {
     let badge = if r.passed { "PASS" } else { "FAIL" };
-    let shrunk = r.shrunk_steps.map(|n| format!(", shrunk to {n} step(s)")).unwrap_or_default();
+    let shrunk = match (r.original_steps, r.shrunk_steps) {
+        (Some(orig), Some(n)) => format!(", shrunk {orig} -> {n} step(s)"),
+        (None, Some(n)) => format!(", shrunk to {n} step(s)"),
+        _ => String::new(),
+    };
     let extra = if r.expected != "ok" {
         format!(" [expected {} -> {}{shrunk}]", r.expected, r.actual)
     } else if !r.passed {
@@ -1347,12 +1529,17 @@ fn print_human_result(r: &TestResultJson) {
     } else {
         String::new()
     };
+    let unit = match (r.mode, r.seeds_run) {
+        ("drive", 1) => "run",
+        ("drive", _) => "runs",
+        (_, 1) => "seed",
+        (_, _) => "seeds",
+    };
     println!(
-        "{badge}  {}::{}  ({} {}, {:.0}/s, actions {}/{}, fields {}/{}){extra}",
+        "{badge}  {}::{}  ({} {unit}, {:.0}/s, actions {}/{}, fields {}/{}){extra}",
         r.spec,
         r.name,
         r.seeds_run,
-        if r.mode == "drive" { "runs" } else { "seeds" },
         r.seeds_per_sec,
         r.actions_covered,
         r.actions_total,
@@ -1397,13 +1584,18 @@ fn resolve_launch(
         return Ok(LaunchSpec { program: bin, args: test.args.clone(), cwd: None });
     }
 
-    if let Some(cmd) = runtime_cmds.get(&test.runtime) {
-        let mut args = vec![test.entry.clone()];
-        args.extend(test.args.iter().cloned());
-        return Ok(LaunchSpec { program: cmd.clone(), args, cwd: None });
-    }
-
     let project_dir = project_root_for(spec_path);
+
+    if let Some(cmd) = runtime_cmds.get(&test.runtime) {
+        let parts: Vec<String> = cmd.split_whitespace().map(str::to_owned).collect();
+        let Some((program, rest)) = parts.split_first() else {
+            return Err(format!("--runtime-cmd for `{}` cannot be empty", test.runtime));
+        };
+        let mut args: Vec<String> = rest.to_vec();
+        args.push(resolve_entry_path(&project_dir, &test.entry));
+        args.extend(test.args.iter().cloned());
+        return Ok(LaunchSpec { program: program.clone(), args, cwd: Some(project_dir) });
+    }
 
     match test.runtime.as_str() {
         "exec" => {
@@ -1415,11 +1607,13 @@ fn resolve_launch(
             spec.args.extend(test.args.iter().cloned());
             Ok(spec)
         }
-        "js" | "bun" => {
+        "js" | "bun" | "node" => {
             let entry_abs = resolve_entry_path(&project_dir, &test.entry);
             if test.mode == TestMode::Drive {
                 let is_ts = entry_abs.ends_with(".ts") || entry_abs.ends_with(".mts");
-                let program = if (test.runtime == "bun" || is_ts) && command_exists("bun") {
+                let program = if test.runtime == "node" {
+                    "node"
+                } else if (test.runtime == "bun" || is_ts) && command_exists("bun") {
                     "bun"
                 } else {
                     "node"
@@ -1436,7 +1630,7 @@ fn resolve_launch(
                 return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             let is_ts = entry_abs.ends_with(".ts") || entry_abs.ends_with(".mts");
-            if (test.runtime == "bun" || is_ts) && command_exists("bun") {
+            if test.runtime != "node" && (test.runtime == "bun" || is_ts) && command_exists("bun") {
                 return Ok(LaunchSpec {
                     program: "bun".into(),
                     args: vec!["-e".into(), EMBEDDED_JS_DRIVER.into(), "--".into(), entry_abs],
@@ -1456,11 +1650,11 @@ fn resolve_launch(
         }
         "python" => {
             let entry_abs = resolve_entry_path(&project_dir, &test.entry);
-            let py = if command_exists("python3") { "python3" } else { "python" };
+            let py = find_python(&project_dir);
             if test.mode == TestMode::Drive {
                 let mut args = vec!["-u".into(), entry_abs];
                 args.extend(test.args.iter().cloned());
-                return Ok(LaunchSpec { program: py.into(), args, cwd: Some(project_dir) });
+                return Ok(LaunchSpec { program: py, args, cwd: Some(project_dir) });
             }
             if let Some(plugin) = find_dst_plugin("python") {
                 let mut args = vec![entry_abs];
@@ -1468,10 +1662,22 @@ fn resolve_launch(
                 return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             Ok(LaunchSpec {
-                program: py.into(),
+                program: py,
                 args: vec!["-u".into(), "-c".into(), EMBEDDED_PYTHON_DRIVER.into(), entry_abs],
                 cwd: Some(project_dir),
             })
+        }
+        "ruby" => {
+            let entry_abs = resolve_entry_path(&project_dir, &test.entry);
+            if test.mode == TestMode::Drive {
+                let mut args = vec![entry_abs];
+                args.extend(test.args.iter().cloned());
+                return Ok(LaunchSpec { program: "ruby".into(), args, cwd: Some(project_dir) });
+            }
+            let plugin = find_dst_plugin("ruby").unwrap_or_else(|| "spock-dst-ruby".into());
+            let mut args = vec![entry_abs];
+            args.extend(test.args.iter().cloned());
+            Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) })
         }
         "go" => {
             if let Some(plugin) = find_dst_plugin("go") {
@@ -1570,6 +1776,27 @@ fn find_dst_plugin(runtime: &str) -> Option<String> {
         return Some(bin_name);
     }
     None
+}
+
+fn find_python(project_dir: &Path) -> String {
+    let venv_rel = if cfg!(windows) {
+        Path::new("Scripts").join("python.exe")
+    } else {
+        Path::new("bin").join("python")
+    };
+    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
+        let p = PathBuf::from(venv).join(&venv_rel);
+        if p.is_file() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    for dir_name in [".venv", "venv"] {
+        let p = project_dir.join(dir_name).join(&venv_rel);
+        if p.is_file() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    if command_exists("python3") { "python3".into() } else { "python".into() }
 }
 
 fn command_exists(name: &str) -> bool {

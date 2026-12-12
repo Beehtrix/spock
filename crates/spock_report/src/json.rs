@@ -70,7 +70,7 @@ impl TraceCoverage {
 
 /// Lists every leaf field path on `State`, expanding nested structs as `p.a`, `p.b`
 /// (while keeping empty structs and non-struct fields as a single entry).
-fn state_field_paths(program: &Program) -> Vec<String> {
+pub fn state_field_paths(program: &Program) -> Vec<String> {
     fn walk(program: &Program, ty: Ty, prefix: &str, out: &mut Vec<String>) {
         if let Type::Def(id) = program.ty(ty)
             && let TypeDefKind::Struct(fields) = &program.def(*id).kind

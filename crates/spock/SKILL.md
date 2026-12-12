@@ -31,15 +31,17 @@ In 0.14.0, `spock check` and `spock prove` share recursive file/directory
 selection, exact `--model`, substring `--filter`, one total `--workers` budget and grading
 against `expect`. Full output includes expected failing traces; `--quiet` prints dots/E,
 then unexpected details and a summary. Check/prove `--json` emits actual reports as JSON
-lines with `expected`, `expectation_matched` and `passed`. `spock test` was removed:
-use `spock check` with the same arguments.
+lines with `expected`, `expectation_matched` and `passed`. `spock test` discovers and runs
+`test name { .. }` blocks against real implementations (`mode = dst` or `mode = drive` with
+automatic `ddmin` counterexample shrinking); use `spock check` to model-check specs.
 Use `--ignore-expect` for raw actual-outcome exits in debugging and oracle comparisons.
 Unknown, unchecked, empty proof scope and errors do not pass expectation grading.
 Proof progress reports phases, elapsed time and real obligation counts on stderr, never
 states explored; quiet/JSON suppress it. An induction CTI may be unreachable, not a bug.
 These suite changes, `Nat`, `exists` and rooted imports are new in 0.14.0.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
-`spock trace --help`, `spock generate --help` and `spock fmt --help` list every option. [Moving from 0.13.0 to 0.14.0](../../docs/migration.md) explains the syntax,
+`spock test --help`, `spock trace --help`, `spock daemon --help`, `spock mcp --help`,
+`spock generate --help` and `spock fmt --help` list every option. [Moving from 0.13.0 to 0.14.0](../../docs/migration.md) explains the syntax,
 import and exit-code migration.
 
 ## Work in this order
@@ -477,6 +479,12 @@ post-state; never use model predictions as observations.
 | `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
 | `spock fmt [PATHS...]` | formats files/directories recursively; defaults to `./spec`, including helper libraries |
 | `spock fmt --check [PATHS...]` | does not write; exits 1 if any selected source needs formatting |
+| `spock test [PATHS]` | discovers and runs `test name { .. }` blocks (`mode = dst` or `mode = drive`) |
+| `spock test --list --json` | lists discovered `test` blocks without running them |
+| `spock trace gen FILE` | generates concrete valid NDJSON traces (`--strategy coverage\|random\|bfs`) |
+| `spock trace drive FILE -- CMD...` | interactively drives a process over JSON stdio and shrinks failures via `ddmin` |
+| `spock daemon start\|status\|watch\|stop` | manages `spockd` (warm Cranelift JIT cache, file-watching pre-warmer, live sessions) |
+| `spock mcp [--root DIR]` | serves 15 MCP tools over stdio, backed by `spockd` |
 | `spock fmt -` | formats stdin to stdout, without loading imports or checking models |
 | `spock generate FILE --model NAME --json` | lists model-derived action/guard/write opportunities without searching |
 | `spock generate FILE --model NAME --search --json` | searches within its state budget; unreached/unsupported work remains visible |
@@ -493,7 +501,8 @@ post-state; never use model predictions as observations.
 |---|---|
 | `check` / `prove` | 0: all expectations match completely; 1: unexpected semantic answer; 15: unknown/incomplete scope; 150: source/checker/infrastructure error |
 | `fmt --check` | 0: already formatted; 1: differs; 150: selection/syntax/I/O failure |
-| Invalid command line, including the removed `spock test` | 2 |
+| `test` | 0: all selected `test` blocks match their expectation; 1: failure or coverage gate miss; 150: spec error |
+| Invalid command line | 2 |
 
 For raw check/prove exits, pass `--ignore-expect`: 0/actual success, 10/false assumptions,
 11/deadlock (check), 12/invariant or inductive obligation, 13/property, 15/unknown and
@@ -623,6 +632,48 @@ and engine, depend on `spock_trace` with `default-features = false`.
   `const` can. `min` and `max` take only integers.
 - **`_` is a value only in traces,** where it means unknown.
 - **Views.** `view = ..` isn't supported by the engine yet.
+
+## Test real implementations (`spock test`)
+
+Declare `test name { .. }` blocks alongside models in `.spock` files and run them with
+`spock test` (defaults to recursive `./spec`). `..base;` inherits from another `test` block.
+
+```spock
+test ledger_drive {
+    model = conserved;
+    mode = drive;               // `dst` (default) or `drive` (model-driven + ddmin shrink)
+    runtime = bun;              // rust | js | bun | node | python | ruby | go | beam | exec
+    entry = "driver/ledger.ts"; // resolved from project root (parent of `spec/` or manifest dir)
+    args = ["--flag"];          // optional extra args passed to entry
+    strategy = coverage;        // `coverage` (state-novelty + epsilon-random) or `random`
+    seeds = 50;
+    steps = 30;
+    faults = { drop: 10, reorder: 20 }; // percentages 0..=100
+    shrink = true;              // ddmin counterexample shrinking (default true in mode = drive)
+    coverage = strict;          // `strict` (all actions + non-ghost fields) or `partial`
+    expect = ok;                // ok | diverges | coverage | invariant(Name) | property(Name)
+}
+```
+
+### `mode = drive` JSON stdio wire protocol
+
+In `mode = drive`, `spock test` (and `spock trace drive`) spawns your driver once and exchanges
+one JSON object per line on stdin/stdout:
+
+```text
+-> {"op":"reset","run":0,"seed":0,"faults":{}}
+<- {"state":{"free":2,"held":0}}
+-> {"op":"step","action":"State::reserve","args":[]}
+<- {"state":{"free":1,"held":1}}
+-> {"op":"quit"}
+```
+
+- `action` is the **qualified** spec action name (e.g. `"State::reserve"`; drivers may match on
+  the short suffix after `"::"`).
+- Return `{"error":"..."}` if an operation fails unexpectedly. During `ddmin` shrinking, Spock
+  only replays model-enabled actions (`require` guards hold) and truncates to the minimal
+  failing prefix preserving the original failure class.
+- Replay any failing seed deterministically with `spock test FILE --filter NAME --seed N`.
 
 ## Coming from TLA+
 

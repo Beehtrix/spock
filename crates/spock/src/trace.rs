@@ -648,6 +648,7 @@ fn run_drive(args: TraceDriveArgs) -> ExitCode {
     };
 
     let mut action_hits: HashMap<String, usize> = HashMap::new();
+    let mut state_action_hits: HashMap<(u64, String), usize> = HashMap::new();
     let mut all_actions_seen: BTreeSet<String> = BTreeSet::new();
     let mut all_fields_seen: BTreeSet<String> = BTreeSet::new();
     let mut last_cov_template: Option<TraceCoverage> = None;
@@ -684,6 +685,7 @@ fn run_drive(args: TraceDriveArgs) -> ExitCode {
             });
             break;
         }
+        let mut cur_state_hash = state_json_hash(&init_resp);
         let init_line = build_event_line(&program, None, None, &init_resp);
         if let Err(fail) = push_and_check(
             &program,
@@ -723,22 +725,47 @@ fn run_drive(args: TraceDriveArgs) -> ExitCode {
             let chosen_idx = match args.strategy {
                 DriveStrategyArg::Random => splitmix_index(&mut rng, enabled.len()),
                 DriveStrategyArg::Coverage => {
-                    let mut best = usize::MAX;
-                    let mut bests = Vec::new();
-                    for (i, st) in enabled.iter().enumerate() {
-                        let hits = action_hits.get(&st.action_name).copied().unwrap_or(0);
-                        if hits < best {
-                            best = hits;
-                            bests.clear();
-                            bests.push(i);
-                        } else if hits == best {
-                            bests.push(i);
+                    // 20% epsilon-random exploration so seeds diverge into deeper states,
+                    // while prioritizing unseen actions first, then least-tried (state, action).
+                    if splitmix_index(&mut rng, 5) == 0 {
+                        splitmix_index(&mut rng, enabled.len())
+                    } else {
+                        let unseen: Vec<usize> = enabled
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, st)| {
+                                action_hits.get(&st.action_name).copied().unwrap_or(0) == 0
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !unseen.is_empty() {
+                            unseen[splitmix_index(&mut rng, unseen.len())]
+                        } else {
+                            let mut best = (usize::MAX, usize::MAX);
+                            let mut bests = Vec::new();
+                            for (i, st) in enabled.iter().enumerate() {
+                                let sa_hits = state_action_hits
+                                    .get(&(cur_state_hash, st.action_name.clone()))
+                                    .copied()
+                                    .unwrap_or(0);
+                                let g_hits = action_hits.get(&st.action_name).copied().unwrap_or(0);
+                                let score = (sa_hits, g_hits);
+                                if score < best {
+                                    best = score;
+                                    bests.clear();
+                                    bests.push(i);
+                                } else if score == best {
+                                    bests.push(i);
+                                }
+                            }
+                            bests[splitmix_index(&mut rng, bests.len())]
                         }
                     }
-                    bests[splitmix_index(&mut rng, bests.len())]
                 }
             };
             let chosen = &enabled[chosen_idx];
+            *state_action_hits.entry((cur_state_hash, chosen.action_name.clone())).or_insert(0) +=
+                1;
             let wire_args: Vec<Value> =
                 chosen.args.iter().map(|v| report_json::value_json(&program, v)).collect();
             let step_resp = match driver.exchange(&json!({
@@ -753,6 +780,7 @@ fn run_drive(args: TraceDriveArgs) -> ExitCode {
                     return ExitCode::from(SPEC_ERROR);
                 }
             };
+            cur_state_hash = state_json_hash(&step_resp);
             if step_resp.get("skip").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -852,9 +880,14 @@ fn run_drive(args: TraceDriveArgs) -> ExitCode {
 
     // 5. Aggregate coverage gates across all runs (only when no step failed).
     let mut coverage_errors = Vec::new();
-    let leaf_actions =
-        last_cov_template.as_ref().map(|c| c.leaf_actions.clone()).unwrap_or_default();
-    let spec_fields = last_cov_template.as_ref().map(|c| c.spec_fields.clone()).unwrap_or_default();
+    let leaf_actions = last_cov_template
+        .as_ref()
+        .map(|c| c.leaf_actions.clone())
+        .unwrap_or_else(|| spock_engine::trace::step_actions(&program));
+    let spec_fields = last_cov_template
+        .as_ref()
+        .map(|c| c.spec_fields.clone())
+        .unwrap_or_else(|| report_json::state_field_paths(&program));
     if failure.is_none() {
         let missing_actions: Vec<String> =
             leaf_actions.iter().filter(|a| !all_actions_seen.contains(*a)).cloned().collect();
@@ -1047,8 +1080,8 @@ fn push_and_check(
     }
 }
 
-/// Delta-debugging (`ddmin`) shrinker: replays candidate subsequences of `fail.steps` against
-/// fresh driver resets to find a minimal failing action sequence.
+/// Delta-debugging (`ddmin`) shrinker: replays model-valid candidate subsequences of `fail.steps`
+/// against fresh driver resets to find a minimal reproducer of the SAME failure class.
 fn shrink_failure(
     program: &Program,
     source: &str,
@@ -1061,7 +1094,7 @@ fn shrink_failure(
     let mut best_fail: Option<RunFailure> = None;
     let mut chunk_size = (best.len() / 2).max(1);
     let mut attempts = 0usize;
-    const MAX_SHRINK_ATTEMPTS: usize = 48;
+    const MAX_SHRINK_ATTEMPTS: usize = 96;
 
     while best.len() > 1 && attempts < MAX_SHRINK_ATTEMPTS {
         let mut improved = false;
@@ -1084,8 +1117,10 @@ fn shrink_failure(
                 driver,
                 initial.run,
                 initial.seed,
+                &initial.outcome,
                 &candidate,
-            ) {
+            ) && fail.steps.len() < best.len()
+            {
                 best = fail.steps.clone();
                 best_fail = Some(fail);
                 improved = true;
@@ -1099,10 +1134,40 @@ fn shrink_failure(
             }
             chunk_size = (chunk_size / 2).max(1);
         } else {
-            chunk_size = chunk_size.min((best.len() / 2).max(1));
+            chunk_size = (best.len() / 2).max(1);
         }
     }
     best_fail
+}
+
+fn outcome_class(outcome: &str) -> &str {
+    if outcome.starts_with("diverges") { "diverges" } else { outcome }
+}
+
+fn step_is_enabled(program: &Program, session: &mut Session, action: &str, args: &[Value]) -> bool {
+    let Ok(enabled) = session.enabled_steps(256) else {
+        return false;
+    };
+    enabled.iter().any(|cand| {
+        cand.action_name == action
+            && cand.args.len() == args.len()
+            && cand
+                .args
+                .iter()
+                .zip(args.iter())
+                .all(|(v, expected)| report_json::value_json(program, v) == *expected)
+    })
+}
+
+fn state_json_hash(resp: &Value) -> u64 {
+    let state = resp.get("state").unwrap_or(resp);
+    let bytes = serde_json::to_vec(state).unwrap_or_default();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1114,12 +1179,16 @@ fn replay_steps(
     driver: &mut DriverProc,
     run: usize,
     seed: u64,
+    target_outcome: &str,
     steps: &[DrivenStep],
 ) -> Option<RunFailure> {
     session.reset();
     let mut ndjson_lines = Vec::new();
     let mut taken = Vec::new();
     let init_resp = driver.exchange(&json!({ "op": "reset", "run": run, "seed": seed })).ok()?;
+    if init_resp.get("error").is_some() {
+        return None;
+    }
     let init_line = build_event_line(program, None, None, &init_resp);
     if let Err(fail) = push_and_check(
         program,
@@ -1132,15 +1201,22 @@ fn replay_steps(
         seed,
         &taken,
     ) {
-        return Some(fail);
+        return (outcome_class(&fail.outcome) == outcome_class(target_outcome)).then_some(fail);
     }
     for st in steps {
+        // Never send a spec-disabled action to the driver during shrinking.
+        if !step_is_enabled(program, session, &st.action, &st.args) {
+            return None;
+        }
         let resp =
             driver.exchange(&json!({ "op": "step", "action": st.action, "args": st.args })).ok()?;
         if resp.get("skip").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         if let Some(err_msg) = resp.get("error").and_then(Value::as_str) {
+            if outcome_class(target_outcome) != "driver_error" {
+                return None;
+            }
             taken.push(st.clone());
             return Some(RunFailure {
                 run,
@@ -1165,7 +1241,7 @@ fn replay_steps(
             seed,
             &taken,
         ) {
-            return Some(fail);
+            return (outcome_class(&fail.outcome) == outcome_class(target_outcome)).then_some(fail);
         }
     }
     None

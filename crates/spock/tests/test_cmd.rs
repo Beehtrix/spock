@@ -130,9 +130,9 @@ const PY_DRIVE_HARNESS: &str = r#"
 import json, sys
 
 buggy = "--buggy" in sys.argv
+unguarded = "--unguarded" in sys.argv
 avail = 4
 res = 0
-step_count = 0
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -145,12 +145,13 @@ for raw in sys.stdin:
     if op == "reset":
         avail = 4
         res = 0
-        step_count = 0
         print(json.dumps({"state": {"available": avail, "reserved": res}}), flush=True)
     elif op == "step":
         action = msg["action"].split("::")[-1]
-        step_count += 1
         if action == "reserve":
+            if not unguarded and avail <= 0:
+                print(json.dumps({"error": "no available units"}), flush=True)
+                continue
             avail -= 1
             # Bug: when reserving down to 1 available, lose a unit!
             if buggy and avail == 1:
@@ -158,6 +159,9 @@ for raw in sys.stdin:
             else:
                 res += 1
         elif action == "release":
+            if not unguarded and res <= 0:
+                print(json.dumps({"error": "no reserved units"}), flush=True)
+                continue
             avail += 1
             res -= 1
         print(json.dumps({"state": {"available": avail, "reserved": res}}), flush=True)
@@ -302,7 +306,9 @@ test drive_buggy {{
     assert_eq!(good_res[0]["actions_covered"], 2);
     assert_eq!(good_res[0]["fields_covered"], 2);
 
-    // 2. `drive_buggy` fails (since `expect = ok` default), shrinks via ddmin, and emits replay cmd.
+    // 2. `drive_buggy` fails (since `expect = ok` default), shrinks via ddmin to exact 3-step
+    //    minimal reproducer (never bogus 1-step "not enabled"), reports real prefix coverage
+    //    and original_steps, and emits replay cmd.
     let buggy = run_spock(dir.path(), &["test", "--filter", "drive_buggy", "--json"]);
     assert_eq!(buggy.code, 1, "expected failure exit 1:\n{}\n{}", buggy.stdout, buggy.stderr);
     let buggy_res: Vec<Value> = serde_json::from_str(&buggy.stdout).unwrap();
@@ -310,8 +316,19 @@ test drive_buggy {{
     assert_eq!(buggy_res[0]["passed"], false);
     assert_eq!(buggy_res[0]["actual"], "diverges");
     assert!(
-        buggy_res[0]["shrunk_steps"].as_u64().is_some_and(|n| n <= 3),
-        "expected ddmin to shrink to <=3 steps, got: {}",
+        buggy_res[0]["fields_total"].as_u64() == Some(2)
+            && buggy_res[0]["fields_covered"].as_u64() == Some(2),
+        "expected real prefix field coverage on failure, got: {}",
+        buggy_res[0]
+    );
+    assert!(
+        buggy_res[0]["shrunk_steps"].as_u64() == Some(3),
+        "expected ddmin to shrink cleanly to exact 3 steps (reserve x3), got: {}",
+        buggy_res[0]
+    );
+    assert!(
+        buggy_res[0]["detail"].as_str().is_some_and(|d| !d.contains("isn't enabled")),
+        "ddmin must not shrink into a bogus disabled-action error: {}",
         buggy_res[0]
     );
     assert!(
@@ -320,6 +337,75 @@ test drive_buggy {{
             .is_some_and(|s| s.contains("spock test") && s.contains("--seed")),
         "missing replay command: {}",
         buggy_res[0]
+    );
+
+    // 3. Default `strategy = coverage` must NOT get trapped in a 2-state reserve<->release cycle:
+    //    it must reach depth 3 (available == 1) and catch the buggy unguarded driver too!
+    let cov_spec = format!(
+        r#"{LEDGER_BASE}
+test drive_cov_buggy_unguarded {{
+    model = ledger;
+    mode = drive;
+    runtime = python;
+    entry = "driver.py";
+    args = ["--buggy", "--unguarded"];
+    strategy = coverage;
+    seeds = 15;
+    steps = 25;
+    shrink = true;
+}}
+"#
+    );
+    fs::write(dir.path().join("spec/cov_buggy.spock"), &cov_spec).unwrap();
+    let cov_buggy = run_spock(dir.path(), &["test", "spec/cov_buggy.spock", "--json"]);
+    assert_eq!(
+        cov_buggy.code, 1,
+        "strategy=coverage must catch depth-3 bug instead of oscillating:\n{}\n{}",
+        cov_buggy.stdout, cov_buggy.stderr
+    );
+    let cov_res: Vec<Value> = serde_json::from_str(&cov_buggy.stdout).unwrap();
+    assert_eq!(cov_res[0]["actual"], "diverges");
+    assert_eq!(
+        cov_res[0]["shrunk_steps"].as_u64(),
+        Some(3),
+        "unguarded driver must still shrink to exact 3-step conservation bug (never 1-step disabled release): {}",
+        cov_res[0]
+    );
+    assert!(
+        cov_res[0]["detail"].as_str().is_some_and(|d| !d.contains("isn't enabled")),
+        "ddmin sent a disabled action to unguarded driver: {}",
+        cov_res[0]
+    );
+
+    // 4. `spock trace drive` must ALSO never shrink a real divergence into a bogus `driver_error`.
+    let td = run_spock(
+        dir.path(),
+        &[
+            "trace",
+            "drive",
+            "spec/drive.spock",
+            "--runs",
+            "15",
+            "--steps",
+            "25",
+            "--json",
+            "--",
+            "python3",
+            "-u",
+            "driver.py",
+            "--buggy",
+        ],
+    );
+    assert_eq!(td.code, 14, "expected divergence exit 14:\n{}\n{}", td.stdout, td.stderr);
+    let td_json: Value = serde_json::from_str(&td.stdout).unwrap();
+    assert_ne!(
+        td_json["failure"]["outcome"], "driver_error",
+        "spock trace drive ddmin must never replace divergence with driver_error: {td_json}"
+    );
+    assert_eq!(
+        td_json["failure"]["steps"].as_u64(),
+        Some(3),
+        "expected optimal 3-step shrink in spock trace drive: {td_json}"
     );
 }
 
