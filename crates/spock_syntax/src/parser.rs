@@ -416,8 +416,9 @@ impl Parser {
             }
             Tok::Keyword(Keyword::Spec) => self.spec_item().map(Item::Spec),
             Tok::Keyword(Keyword::Model) => self.model_item().map(Item::Model),
+            Tok::Ident(word) if word == "test" => self.test_item().map(Item::Test),
             _ => Err(self.unexpected(
-                "`use`, `const`, `type`, `struct`, `trait`, `impl`, `fn`, `action`, `spec` or `model`",
+                "`use`, `const`, `type`, `struct`, `trait`, `impl`, `fn`, `action`, `spec`, `model` or `test`",
             )),
         }
     }
@@ -901,6 +902,86 @@ impl Parser {
             entries.push(entry);
         }
         Ok(ModelItem { name, base, entries, span: start.to(self.prev_span()) })
+    }
+
+    fn test_item(&mut self) -> Result<TestItem> {
+        let start = self.bump().span; // contextual `test`
+        let name = self.ident("the test's name")?;
+        self.expect(Punct::LBrace)?;
+        let base = if self.eat(Punct::DotDot) {
+            let parent = self.ident("a base test")?;
+            self.expect(Punct::Semi)?;
+            Some(parent)
+        } else {
+            None
+        };
+        let mut entries = Vec::new();
+        while !self.eat(Punct::RBrace) {
+            let entry_start = self.span();
+            if self.at(Punct::DotDot) {
+                return Err(Diagnostic::new(
+                    entry_start,
+                    format!("`..base;` comes first: `test {} {{ ..base; .. }}`", name.text),
+                ));
+            }
+            // Allow `model` keyword as a test entry key (`model = conserved;`).
+            let key = if self.at_kw(Keyword::Model) {
+                let span = self.bump().span;
+                Ident { text: "model".to_owned(), span }
+            } else {
+                self.ident(
+                    "a test setting such as `model`, `runtime`, `entry`, `mode`, `seeds` or `}`",
+                )?
+            };
+            self.expect(Punct::Eq)?;
+            let value = self.test_value()?;
+            let end = self.expect(Punct::Semi)?;
+            entries.push(TestEntry { key, value, span: entry_start.to(end) });
+        }
+        Ok(TestItem { name, base, entries, span: start.to(self.prev_span()) })
+    }
+
+    fn test_value(&mut self) -> Result<TestValue> {
+        match self.peek().clone() {
+            Tok::Str(s) => Ok(TestValue::Str(s, self.bump().span)),
+            Tok::Int(n) => {
+                let span = self.bump().span;
+                let value = i64::try_from(n)
+                    .map_err(|_| Diagnostic::new(span, "integer out of 64-bit range"))?;
+                Ok(TestValue::Int(value, span))
+            }
+            Tok::Keyword(Keyword::True) => Ok(TestValue::Bool(true, self.bump().span)),
+            Tok::Keyword(Keyword::False) => Ok(TestValue::Bool(false, self.bump().span)),
+            Tok::Punct(Punct::LBrace) => {
+                let start = self.bump().span;
+                let entries = self.list(Punct::Comma, Punct::RBrace, |p| {
+                    let k = p.ident("a key")?;
+                    p.expect(Punct::Colon)?;
+                    let v = p.test_value()?;
+                    Ok((k, v))
+                })?;
+                Ok(TestValue::Map { entries, span: start.to(self.prev_span()) })
+            }
+            Tok::Punct(Punct::LBracket) => {
+                let start = self.bump().span;
+                let items = self.list(Punct::Comma, Punct::RBracket, |p| p.test_value())?;
+                Ok(TestValue::List { items, span: start.to(self.prev_span()) })
+            }
+            Tok::Ident(_) => {
+                let path = self.path("a name")?;
+                if path.segments.len() == 1 && self.eat(Punct::LParen) {
+                    let callee = path.segments.into_iter().next().expect("segment");
+                    let arg = self.path("an invariant or property name")?;
+                    let end = self.expect(Punct::RParen)?;
+                    let span = callee.span.to(end);
+                    Ok(TestValue::Call { callee, arg, span })
+                } else {
+                    Ok(TestValue::Path(path))
+                }
+            }
+            _ => Err(self
+                .unexpected("a string, integer, name, `[..]` list, or `{ key: value, .. }` map")),
+        }
     }
 
     // Types.

@@ -373,7 +373,7 @@ fn errors_say_what_to_write() {
     assert_eq!(error("struct S { x: Int y: Int }"), "expected `,` or `}`, found `y`");
     assert_eq!(
         error("let x = 1;"),
-        "expected `use`, `const`, `type`, `struct`, `trait`, `impl`, `fn`, `action`, `spec` or `model`, found `let`"
+        "expected `use`, `const`, `type`, `struct`, `trait`, `impl`, `fn`, `action`, `spec`, `model` or `test`, found `let`"
     );
     assert_eq!(error("fn f(n: Int) -> Int { let in = 1; in }"), "expected a pattern, found `in`");
     let arm = "after `=>`, braces start a block, so a set or a map here needs parentheses: \

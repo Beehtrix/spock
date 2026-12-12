@@ -501,6 +501,24 @@ fn consider_item(item: &Item, offset: u32, found: &mut Option<Hit>) {
                 consider_model(entry, offset, found);
             }
         }
+        Item::Test(test) => {
+            if let Some(base) = &test.base
+                && contains(base.span, offset)
+            {
+                remember(found, Hit::Name { path: name_path(base), span: base.span });
+            }
+            for entry in &test.entries {
+                match &entry.value {
+                    ast::TestValue::Path(path) if contains(path.span, offset) => {
+                        remember(found, Hit::Name { path: path.clone(), span: path.span });
+                    }
+                    ast::TestValue::Call { arg, .. } if contains(arg.span, offset) => {
+                        remember(found, Hit::Name { path: arg.clone(), span: arg.span });
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -852,6 +870,9 @@ fn declaration_text(file: &ast::File, name: &str) -> Option<String> {
             }
             Item::Model(model) if model.name.text == name => return Some("Model.".to_owned()),
             Item::Spec(spec) if spec.name.text == name => return Some("Spec.".to_owned()),
+            Item::Test(test) if test.name.text == name => {
+                return Some("Simulation / model-driven test.".to_owned());
+            }
             _ => {}
         }
     }
@@ -877,6 +898,7 @@ fn declaration_span(file: &ast::File, name: &str) -> Option<Span> {
             Item::Fn(f) if f.name.text == name => return Some(f.name.span),
             Item::Model(m) if m.name.text == name => return Some(m.name.span),
             Item::Spec(s) if s.name.text == name => return Some(s.name.span),
+            Item::Test(t) if t.name.text == name => return Some(t.name.span),
             Item::Impl(impl_) => {
                 for function in &impl_.items {
                     if function.name.text == name {
@@ -1004,6 +1026,14 @@ fn symbol_of(item: &Item) -> Option<Symbol> {
             kind: SymbolKind::Namespace,
             span: spec.span,
             selection: spec.name.span,
+            children: Vec::new(),
+        },
+        Item::Test(test) => Symbol {
+            name: test.name.text.clone(),
+            detail: Some("test".to_owned()),
+            kind: SymbolKind::Function,
+            span: test.span,
+            selection: test.name.span,
             children: Vec::new(),
         },
     })

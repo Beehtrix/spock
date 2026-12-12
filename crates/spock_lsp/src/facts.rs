@@ -144,6 +144,7 @@ fn walk_items(file: &ast::File, spans: &mut HashSet<(u32, u32)>) {
                     walk_model(entry, spans);
                 }
             }
+            Item::Test(_) => {}
             Item::Use(use_) => {
                 for given in &use_.givens {
                     if let ast::Given::Const { value, .. } = given {

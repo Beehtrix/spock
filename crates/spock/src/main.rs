@@ -15,12 +15,13 @@ mod prove;
 mod source;
 mod specs;
 mod suite;
+mod test_cmd;
 mod trace;
 mod types_cmd;
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory as _, Parser as _};
+use clap::Parser as _;
 use spock_ir::Program;
 use spock_report::{Sources, json};
 use spock_syntax::Span;
@@ -76,13 +77,12 @@ enum Command {
     Types(types_cmd::TypesArgs),
     /// Discover model-derived test opportunities; search explicitly or select one ID.
     Generate(generate::Args),
-    /// Removed: `spock check` runs a suite. Parsed only so that `spock test ..` is a usage
-    /// error naming its replacement, not a suite path named `test`.
-    #[command(hide = true, disable_help_flag = true)]
-    Test {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<std::ffi::OsString>,
-    },
+    /// Discover and run `test name { .. }` blocks against real implementations (DST or model-driven).
+    ///
+    /// Defaults to recursive `./spec`. Supports `mode = trace` (persistent deterministic simulation
+    /// workers for Rust, JS/Bun, BEAM, Python, Go, exec, or `spock-dst-*` plugins) and
+    /// `mode = drive` (closed-loop model-driven testing with automatic counterexample shrinking).
+    Test(test_cmd::TestArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -163,7 +163,7 @@ fn main() -> ExitCode {
         Some(Command::Mcp(args)) => mcp_cmd::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Generate(args)) => generate::run(args),
-        Some(Command::Test { .. }) => removed_test(),
+        Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
             ExitCode::SUCCESS
@@ -171,16 +171,6 @@ fn main() -> ExitCode {
         Some(Command::Lsp) => spock_lsp::serve_stdio(),
         None => check(cli.check),
     }
-}
-
-/// `spock test` is gone (docs/migration.md): exit 2 with a usage error naming `spock check`.
-fn removed_test() -> ExitCode {
-    Cli::command()
-        .error(
-            clap::error::ErrorKind::InvalidSubcommand,
-            "`spock test` was removed; run `spock check` with the same arguments",
-        )
-        .exit()
 }
 
 /// A spec that didn't load: what to print for people, and the first error, for a report.

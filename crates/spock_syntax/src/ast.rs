@@ -43,6 +43,7 @@ pub enum Item {
     Fn(FnItem),
     Spec(SpecItem),
     Model(ModelItem),
+    Test(TestItem),
 }
 
 impl Item {
@@ -57,6 +58,7 @@ impl Item {
             Item::Fn(i) => i.span,
             Item::Spec(i) => i.span,
             Item::Model(i) => i.span,
+            Item::Test(i) => i.span,
         }
     }
 }
@@ -357,6 +359,46 @@ pub struct Refinement {
     pub spec: Path,
     pub map: Path,
     pub span: Span,
+}
+
+/// `test name { .. }` or `test name { ..base; .. }`: a simulation or model-driven test binding a
+/// model to an implementation entry point and runtime driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestItem {
+    pub name: Ident,
+    pub base: Option<Ident>,
+    pub entries: Vec<TestEntry>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestEntry {
+    pub key: Ident,
+    pub value: TestValue,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestValue {
+    Str(String, Span),
+    Int(i64, Span),
+    Bool(bool, Span),
+    Path(Path),
+    Call { callee: Ident, arg: Path, span: Span },
+    Map { entries: Vec<(Ident, TestValue)>, span: Span },
+    List { items: Vec<TestValue>, span: Span },
+}
+
+impl TestValue {
+    pub fn span(&self) -> Span {
+        match self {
+            TestValue::Str(_, s) | TestValue::Int(_, s) | TestValue::Bool(_, s) => *s,
+            TestValue::Path(p) => p.span,
+            TestValue::Call { span, .. }
+            | TestValue::Map { span, .. }
+            | TestValue::List { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

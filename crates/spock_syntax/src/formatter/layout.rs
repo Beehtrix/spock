@@ -427,6 +427,14 @@ impl<'a> Annotator<'a> {
                 self.brace(m.span, Group::Block)?;
                 self.model_entries(&m.entries)?;
             }
+            Item::Test(t) => {
+                self.brace(t.span, Group::Block)?;
+                for entry in &t.entries {
+                    if let crate::ast::TestValue::Map { span, .. } = &entry.value {
+                        self.brace(*span, Group::Spaced)?;
+                    }
+                }
+            }
         }
         Ok(())
     }

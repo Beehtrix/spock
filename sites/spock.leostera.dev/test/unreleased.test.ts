@@ -239,13 +239,16 @@ fn cap() -> Int {
 
     expect(spock(dir, 'check', '--model', 'surprise', '--ignore-expect').exit).toBe(12);
     expect(spock(dir, 'check', '--model', 'known_bug', '--ignore-expect').exit).toBe(12);
-    // Bare `spock` is `spock check` with the same arguments; `spock test` is removed.
+    // Bare `spock` is `spock check` with the same arguments; `spock test` runs `test` blocks.
     expect(spock(dir).exit).toBe(1);
     expect(spock(dir, '--filter', 'bank.spock known').exit).toBe(0);
-    const removed = spock(dir, 'test');
-    expect(removed.exit).toBe(2);
-    expect(removed.stdout).toBe('');
-    expect(removed.stderr).toContain('`spock test` was removed; run `spock check` with the same arguments');
+    const listed = Bun.spawnSync([spockBin(), 'test', '--list', '--json'], {
+      cwd: dir,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    expect(listed.exitCode).toBe(0);
+    expect(JSON.parse(new TextDecoder().decode(listed.stdout))).toEqual([]);
     expect(spock(dir, 'check', 'empty').exit).toBe(150);
 
     const lines = spock(dir, 'check', '--json').stdout.trim().split('\n').map((l) => JSON.parse(l));

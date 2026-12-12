@@ -231,6 +231,18 @@ struct SessionOpenToolArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct TestListToolArgs {
+    /// Optional `.spock` file or directory to inspect (defaults to workspace `./spec`).
+    path: Option<String>,
+    /// Optional substring filter matching `name` or `spec::name`.
+    filter: Option<String>,
+    /// Optional runtime filter (e.g. `rust`, `js`, `bun`, `beam`, `python`, `exec`).
+    runtime: Option<String>,
+    /// Optional mode filter (`trace` or `drive`).
+    mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionStepsToolArgs {
     /// Session ID returned by `spock_session_open`.
     session_id: String,
@@ -602,6 +614,36 @@ impl SpockMcpServer {
         let mut client = self.client()?;
         let list: Vec<ViolationSummary> = client.call("violations.list", &json!({}))?;
         serde_json::to_string_pretty(&list).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_test_list",
+        description = "Discover all `test name { .. }` simulation and model-driven test blocks in `.spock` specs."
+    )]
+    fn spock_test_list(
+        &self,
+        Parameters(args): Parameters<TestListToolArgs>,
+    ) -> Result<String, String> {
+        let paths = match args.path {
+            Some(p) => vec![self.resolve_path(&p, "path")?],
+            None => match &self.workspace_root {
+                Some(root) => {
+                    let spec_dir = root.join("spec");
+                    if spec_dir.exists() { vec![spec_dir] } else { vec![root.as_ref().clone()] }
+                }
+                None => Vec::new(),
+            },
+        };
+        let discovered = crate::test_cmd::discover_tests(
+            &paths,
+            args.filter.as_deref(),
+            args.runtime.as_deref(),
+            args.mode.as_deref(),
+            false,
+        )?;
+        let listed: Vec<crate::test_cmd::ListedTest> =
+            discovered.iter().map(crate::test_cmd::ListedTest::from).collect();
+        serde_json::to_string_pretty(&listed).map_err(|e| e.to_string())
     }
 }
 

@@ -12,6 +12,7 @@ mod author;
 mod files;
 mod lower;
 mod order;
+mod tests_check;
 mod trace;
 
 use std::fmt;
@@ -23,6 +24,9 @@ pub use lower::{
     lower, lower_abstract, lower_with_expect, lower_with_expect_abstract, lower_with_expect_files,
 };
 pub use spock_syntax::{Disk, FileIdentity, FileIdentityError, Files, SourceRoot, SourceRootError};
+pub use tests_check::{
+    CoverageMode, DriveStrategy, FaultProfile, ResolvedTest, TestExpect, TestMode, resolve_tests,
+};
 pub use trace::{trace, trace_json_event};
 
 #[inline(always)]
