@@ -1,0 +1,805 @@
+//! Relational TLA+ action normalization into functional Spock actions, plus tag-set splitting
+//! analysis and semantics-preserving optimizations.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::ast::*;
+use crate::cfg::TlcConfig;
+use crate::infer::{TypeEnv, split_conjuncts, split_disjuncts, to_pascal, to_snake};
+
+/// Unpacked specification structure from `SPECIFICATION Spec` or `INIT`/`NEXT`.
+#[derive(Clone, Debug, Default)]
+pub struct SpecStructure {
+    pub init_op: Option<String>,
+    pub next_op: Option<String>,
+    pub fairness: Vec<FairnessSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FairnessSpec {
+    pub strong: bool,
+    pub action: Expr,
+    pub binders: Vec<QuantBound>,
+}
+
+/// Information about a `Set<TaggedEnum>` state variable split into per-tag sets (optimization).
+#[derive(Clone, Debug)]
+pub struct SplitTagVar {
+    /// Original TLA+ variable name (e.g. `msgs`).
+    pub tla_var: String,
+    /// Tagged enum name (e.g. `Message`).
+    pub enum_name: String,
+    /// Discriminant field name (e.g. `type`).
+    pub tag_field: String,
+    /// Map from TLA+ tag string (e.g. `"1a"`) -> split field & struct info.
+    pub tags: BTreeMap<String, SplitTagBucket>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SplitTagBucket {
+    pub tla_tag: String,
+    /// Spock state field name (e.g. `msgs_1a`).
+    pub field_name: String,
+    /// Struct name if payload has >= 2 fields (e.g. `M1b`), or `None` if 0 or 1 field!
+    /// - 0 fields: `Bool` (whether this unit message was ever sent!) — or `Set<...>`
+    /// - 1 field: `Set<FieldTy>` (or struct if clearer; using struct whenever >= 1 fields keeps `.bal` working!)
+    pub struct_name: Option<String>,
+    pub fields: Vec<(String, crate::infer::Ty)>,
+}
+
+/// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
+pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
+    let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
+    let mut out = SpecStructure {
+        init_op: cfg.init.clone(),
+        next_op: cfg.next.clone(),
+        fairness: vec![],
+    };
+
+    if let Some(spec_name) = &cfg.specification
+        && let Some(def) = defs.get(spec_name.as_str())
+    {
+        unpack_spec_expr(&def.body, &defs, &mut out);
+    }
+
+    // Fallbacks if cfg didn't specify INIT/NEXT explicitly.
+    if out.init_op.is_none() {
+        out.init_op = module
+            .defs
+            .iter()
+            .find(|d| d.params.is_empty() && (d.name == "Init" || d.name.ends_with("Init")))
+            .map(|d| d.name.clone());
+    }
+    if out.next_op.is_none() {
+        out.next_op = module
+            .defs
+            .iter()
+            .find(|d| d.params.is_empty() && (d.name == "Next" || d.name.ends_with("Next")))
+            .map(|d| d.name.clone());
+    }
+
+    out
+}
+
+fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStructure) {
+    for c in split_conjuncts(expr) {
+        match &c.kind {
+            ExprKind::Ident(name) => {
+                // Could be a nested spec like `Spec /\ WF_vars(...)` or `Init`.
+                if let Some(d) = defs.get(name.as_str())
+                    && d.params.is_empty()
+                    && contains_temporal_or_stutter(&d.body)
+                {
+                    unpack_spec_expr(&d.body, defs, out);
+                } else if out.init_op.is_none() {
+                    out.init_op = Some(name.clone());
+                }
+            }
+            ExprKind::Prefix(PrefixOp::Always, inner) => {
+                if let ExprKind::Stutter { action, .. } = &inner.kind
+                    && let ExprKind::Ident(n) = &action.kind
+                {
+                    out.next_op = Some(n.clone());
+                }
+            }
+            ExprKind::Stutter { action, .. } => {
+                if let ExprKind::Ident(n) = &action.kind {
+                    out.next_op = Some(n.clone());
+                }
+            }
+            ExprKind::Fairness { strong, action, .. } => {
+                out.fairness.push(FairnessSpec {
+                    strong: *strong,
+                    action: (**action).clone(),
+                    binders: vec![],
+                });
+            }
+            ExprKind::Quant {
+                kind: QuantKind::Forall,
+                bounds,
+                body,
+            } => {
+                if let ExprKind::Fairness { strong, action, .. } = &body.kind {
+                    out.fairness.push(FairnessSpec {
+                        strong: *strong,
+                        action: (**action).clone(),
+                        binders: bounds.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn contains_temporal_or_stutter(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Stutter { .. }
+        | ExprKind::Fairness { .. }
+        | ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _) => true,
+        ExprKind::ConjList(xs) => xs.iter().any(contains_temporal_or_stutter),
+        ExprKind::Infix(InfixOp::And, a, b) => {
+            contains_temporal_or_stutter(a) || contains_temporal_or_stutter(b)
+        }
+        _ => false,
+    }
+}
+
+/// Detect sub-actions (like `Send(m) == msgs' = msgs \cup {m}`) that only update a strict subset
+/// of state variables and never mention `UNCHANGED` for the rest. These should be inlined into
+/// their callers when normalizing actions!
+pub fn detect_inline_subactions(module: &TlaModule, env: &TypeEnv) -> HashSet<String> {
+    let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
+    let mut out = HashSet::new();
+    if var_set.len() <= 1 {
+        return out;
+    }
+    for def in &module.defs {
+        if let Some(sig) = env.ops.get(&def.name)
+            && sig.is_action
+            && !sig.is_temporal
+            && !def.params.is_empty()
+        {
+            let mut mentioned = HashSet::new();
+            collect_primed_or_unchanged(&def.body, &var_set, &mut mentioned);
+            // If it touches fewer than all state variables, has NO UNCHANGED (meaning caller
+            // supplies UNCHANGED for the rest), and has no disjunction/action-calls, it's a
+            // partial update helper like `Send(m)`!
+            if !mentioned.is_empty()
+                && mentioned.len() < var_set.len()
+                && !expr_has_unchanged(&def.body)
+                && !has_disj_or_exists_action(&def.body)
+            {
+                out.insert(def.name.clone());
+            }
+        }
+    }
+    out
+}
+
+fn expr_has_unchanged(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Prefix(PrefixOp::Unchanged, _) => true,
+        ExprKind::ConjList(xs) => xs.iter().any(expr_has_unchanged),
+        ExprKind::Infix(InfixOp::And, a, b) => expr_has_unchanged(a) || expr_has_unchanged(b),
+        _ => false,
+    }
+}
+
+fn collect_primed_or_unchanged(
+    expr: &Expr,
+    vars: &HashSet<&str>,
+    out: &mut HashSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Postfix(PostfixOp::Prime, inner) => {
+            if let ExprKind::Ident(v) = &inner.kind
+                && vars.contains(v.as_str())
+            {
+                out.insert(v.clone());
+            }
+        }
+        ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
+            collect_unchanged_vars(inner, vars, out);
+        }
+        ExprKind::ConjList(xs) => {
+            for x in xs {
+                collect_primed_or_unchanged(x, vars, out);
+            }
+        }
+        ExprKind::Infix(_, a, b) => {
+            collect_primed_or_unchanged(a, vars, out);
+            collect_primed_or_unchanged(b, vars, out);
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_unchanged_vars(expr: &Expr, vars: &HashSet<&str>, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(v) => {
+            if vars.contains(v.as_str()) {
+                out.insert(v.clone());
+            }
+        }
+        ExprKind::TupleLit(xs) => {
+            for x in xs {
+                collect_unchanged_vars(x, vars, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn has_disj_or_exists_action(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => true,
+        ExprKind::Quant {
+            kind: QuantKind::Exists,
+            body,
+            ..
+        } => expr_has_prime(body),
+        ExprKind::ConjList(xs) => xs.iter().any(has_disj_or_exists_action),
+        ExprKind::Infix(InfixOp::And, a, b) => {
+            has_disj_or_exists_action(a) || has_disj_or_exists_action(b)
+        }
+        _ => false,
+    }
+}
+
+pub fn expr_has_prime(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Postfix(PostfixOp::Prime, _) | ExprKind::Prefix(PrefixOp::Unchanged, _) => true,
+        ExprKind::Prefix(_, e) | ExprKind::FieldAccess(e, _) => expr_has_prime(e),
+        ExprKind::Infix(_, a, b) => expr_has_prime(a) || expr_has_prime(b),
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => xs.iter().any(expr_has_prime),
+        ExprKind::Apply { callee, args } => {
+            expr_has_prime(callee) || args.iter().any(expr_has_prime)
+        }
+        ExprKind::Quant { bounds, body, .. } => {
+            bounds.iter().any(|b| expr_has_prime(&b.domain)) || expr_has_prime(body)
+        }
+        ExprKind::UnboundedQuant { body, .. } => expr_has_prime(body),
+        ExprKind::Choose { domain, body, .. } => {
+            domain.as_deref().is_some_and(expr_has_prime) || expr_has_prime(body)
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => expr_has_prime(cond) || expr_has_prime(then_br) || expr_has_prime(else_br),
+        ExprKind::Case { arms, other } => {
+            arms.iter().any(|(a, b)| expr_has_prime(a) || expr_has_prime(b))
+                || other.as_deref().is_some_and(expr_has_prime)
+        }
+        ExprKind::Let { defs, body } => {
+            defs.iter().any(|d| expr_has_prime(&d.body)) || expr_has_prime(body)
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            expr_has_prime(&bound.domain) || expr_has_prime(filter)
+        }
+        ExprKind::SetMap { expr, bounds } | ExprKind::FuncLit { bounds, body: expr } => {
+            expr_has_prime(expr) || bounds.iter().any(|b| expr_has_prime(&b.domain))
+        }
+        ExprKind::FuncApply { base, args } => {
+            expr_has_prime(base) || args.iter().any(expr_has_prime)
+        }
+        ExprKind::RecordLit(fs) => fs.iter().any(|(_, v)| expr_has_prime(v)),
+        ExprKind::Except { base, updates } => {
+            expr_has_prime(base) || updates.iter().any(|u| expr_has_prime(&u.value))
+        }
+        _ => false,
+    }
+}
+
+/// Substitute parameter bindings in an expression (used for inlining sub-actions like `Send(m)`).
+pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
+    let sp = expr.span;
+    let kind = match &expr.kind {
+        ExprKind::Ident(n) => {
+            if let Some(repl) = bindings.get(n) {
+                return repl.clone();
+            }
+            ExprKind::Ident(n.clone())
+        }
+        ExprKind::Prefix(op, e) => ExprKind::Prefix(*op, Box::new(subst_expr(e, bindings))),
+        ExprKind::Postfix(op, e) => ExprKind::Postfix(*op, Box::new(subst_expr(e, bindings))),
+        ExprKind::Infix(op, a, b) => ExprKind::Infix(
+            op.clone(),
+            Box::new(subst_expr(a, bindings)),
+            Box::new(subst_expr(b, bindings)),
+        ),
+        ExprKind::ConjList(xs) => {
+            ExprKind::ConjList(xs.iter().map(|x| subst_expr(x, bindings)).collect())
+        }
+        ExprKind::DisjList(xs) => {
+            ExprKind::DisjList(xs.iter().map(|x| subst_expr(x, bindings)).collect())
+        }
+        ExprKind::Apply { callee, args } => ExprKind::Apply {
+            callee: Box::new(subst_expr(callee, bindings)),
+            args: args.iter().map(|a| subst_expr(a, bindings)).collect(),
+        },
+        ExprKind::SetLit(xs) => {
+            ExprKind::SetLit(xs.iter().map(|x| subst_expr(x, bindings)).collect())
+        }
+        ExprKind::TupleLit(xs) => {
+            ExprKind::TupleLit(xs.iter().map(|x| subst_expr(x, bindings)).collect())
+        }
+        ExprKind::RecordLit(fs) => ExprKind::RecordLit(
+            fs.iter()
+                .map(|(k, v)| (k.clone(), subst_expr(v, bindings)))
+                .collect(),
+        ),
+        ExprKind::FieldAccess(b, f) => {
+            ExprKind::FieldAccess(Box::new(subst_expr(b, bindings)), f.clone())
+        }
+        ExprKind::FuncApply { base, args } => ExprKind::FuncApply {
+            base: Box::new(subst_expr(base, bindings)),
+            args: args.iter().map(|a| subst_expr(a, bindings)).collect(),
+        },
+        ExprKind::Except { base, updates } => ExprKind::Except {
+            base: Box::new(subst_expr(base, bindings)),
+            updates: updates
+                .iter()
+                .map(|u| ExceptUpdate {
+                    path: u
+                        .path
+                        .iter()
+                        .map(|s| match s {
+                            ExceptStep::Index(args) => ExceptStep::Index(
+                                args.iter().map(|a| subst_expr(a, bindings)).collect(),
+                            ),
+                            ExceptStep::Field(f) => ExceptStep::Field(f.clone()),
+                        })
+                        .collect(),
+                    value: subst_expr(&u.value, bindings),
+                })
+                .collect(),
+        },
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => ExprKind::If {
+            cond: Box::new(subst_expr(cond, bindings)),
+            then_br: Box::new(subst_expr(then_br, bindings)),
+            else_br: Box::new(subst_expr(else_br, bindings)),
+        },
+        ExprKind::Quant { kind, bounds, body } => {
+            let mut inner = bindings.clone();
+            let new_bounds = bounds
+                .iter()
+                .map(|b| {
+                    let nb = QuantBound {
+                        pats: b.pats.clone(),
+                        domain: subst_expr(&b.domain, &inner),
+                    };
+                    for p in &b.pats {
+                        for n in p.names() {
+                            inner.remove(n);
+                        }
+                    }
+                    nb
+                })
+                .collect();
+            ExprKind::Quant {
+                kind: *kind,
+                bounds: new_bounds,
+                body: Box::new(subst_expr(body, &inner)),
+            }
+        }
+        ExprKind::Let { defs, body } => {
+            let mut inner = bindings.clone();
+            let new_defs = defs
+                .iter()
+                .map(|d| {
+                    let mut nd = d.clone();
+                    nd.body = subst_expr(&d.body, &inner);
+                    inner.remove(&d.name);
+                    nd
+                })
+                .collect();
+            ExprKind::Let {
+                defs: new_defs,
+                body: Box::new(subst_expr(body, &inner)),
+            }
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            let mut inner = bindings.clone();
+            let nb = QuantBound {
+                pats: bound.pats.clone(),
+                domain: subst_expr(&bound.domain, &inner),
+            };
+            for p in &bound.pats {
+                for n in p.names() {
+                    inner.remove(n);
+                }
+            }
+            ExprKind::SetFilter {
+                bound: Box::new(nb),
+                filter: Box::new(subst_expr(filter, &inner)),
+            }
+        }
+        ExprKind::SetMap { expr: e, bounds } => {
+            let mut inner = bindings.clone();
+            let new_bounds = bounds
+                .iter()
+                .map(|b| {
+                    let nb = QuantBound {
+                        pats: b.pats.clone(),
+                        domain: subst_expr(&b.domain, &inner),
+                    };
+                    for p in &b.pats {
+                        for n in p.names() {
+                            inner.remove(n);
+                        }
+                    }
+                    nb
+                })
+                .collect();
+            ExprKind::SetMap {
+                expr: Box::new(subst_expr(e, &inner)),
+                bounds: new_bounds,
+            }
+        }
+        other => other.clone(),
+    };
+    Expr::new(kind, sp)
+}
+
+/// Analyze whether any `Set<TaggedEnum>` state variable benefits from **Tag-Set Splitting**
+/// (e.g., splitting Paxos's `msgs: Set<Message>` into per-tag typed sets `msgs_1a`, `msgs_1b`,
+/// `msgs_2a`, `msgs_2b`, matching hand-crafted `specs/paxos.spock`).
+pub fn analyze_tag_set_splitting(
+    module: &TlaModule,
+    env: &TypeEnv,
+    optimize: bool,
+) -> HashMap<String, SplitTagVar> {
+    let mut splits = HashMap::new();
+    if !optimize {
+        return splits;
+    }
+
+    for (var_name, ty) in &env.vars {
+        let crate::infer::Ty::Set(inner) = ty else {
+            continue;
+        };
+        let crate::infer::Ty::TaggedEnum(enum_name) = inner.as_ref() else {
+            continue;
+        };
+        let Some(te) = env.tagged_enums.get(enum_name) else {
+            continue;
+        };
+        // Only split if at least 2 variants have non-empty payload fields (e.g. Paxos messages).
+        // For simple enums like TwoPhase (1 payload variant + 2 unit variants), a single
+        // `Set<Message>` is cleaner and already fast.
+        let payload_variants = te.variants.iter().filter(|v| !v.fields.is_empty()).count();
+        if payload_variants < 2 {
+            continue;
+        }
+
+        let mut tags = BTreeMap::new();
+        for v in &te.variants {
+            let field_name = format!("{}_{}", to_snake(var_name), to_snake(&v.tla_tag));
+            let struct_name = if v.fields.is_empty() {
+                None
+            } else {
+                Some(to_pascal(&format!("{}_{}", enum_name, v.ctor_name)))
+            };
+            tags.insert(
+                v.tla_tag.clone(),
+                SplitTagBucket {
+                    tla_tag: v.tla_tag.clone(),
+                    field_name,
+                    struct_name,
+                    fields: v.fields.clone(),
+                },
+            );
+        }
+        splits.insert(
+            var_name.clone(),
+            SplitTagVar {
+                tla_var: var_name.clone(),
+                enum_name: enum_name.clone(),
+                tag_field: te.tag_field.clone(),
+                tags,
+            },
+        );
+    }
+
+    let _ = module;
+    splits
+}
+
+/// Extract a tag filter `m.tag_field = "Tag"` from a conjunction, returning `(tag, remaining_conjuncts)`.
+pub fn extract_tag_guard<'a>(
+    expr: &'a Expr,
+    var_name: &str,
+    tag_field: &str,
+) -> Option<(String, Vec<&'a Expr>)> {
+    let conjs = split_conjuncts(expr);
+    let mut found_tag = None;
+    let mut rest = Vec::new();
+    for c in conjs {
+        if found_tag.is_none()
+            && let ExprKind::Infix(InfixOp::Eq, lhs, rhs) = &c.kind
+        {
+            if let ExprKind::FieldAccess(base, f) = &lhs.kind
+                && matches!(&base.kind, ExprKind::Ident(n) if n == var_name)
+                && f == tag_field
+                && let ExprKind::Str(tag) = &rhs.kind
+            {
+                found_tag = Some(tag.clone());
+                continue;
+            }
+            if let ExprKind::FieldAccess(base, f) = &rhs.kind
+                && matches!(&base.kind, ExprKind::Ident(n) if n == var_name)
+                && f == tag_field
+                && let ExprKind::Str(tag) = &lhs.kind
+            {
+                found_tag = Some(tag.clone());
+                continue;
+            }
+        }
+        rest.push(c);
+    }
+    found_tag.map(|t| (t, rest))
+}
+
+/// Extract the free variable names referenced in an expression (for guard hoisting & topo-sorting).
+pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(n) => {
+            out.insert(n.clone());
+        }
+        ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) | ExprKind::FieldAccess(e, _) => {
+            free_idents(e, out);
+        }
+        ExprKind::Infix(_, a, b) => {
+            free_idents(a, out);
+            free_idents(b, out);
+        }
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => {
+            for x in xs {
+                free_idents(x, out);
+            }
+        }
+        ExprKind::Apply { callee, args } => {
+            free_idents(callee, out);
+            for a in args {
+                free_idents(a, out);
+            }
+        }
+        ExprKind::Quant { bounds, body, .. } => {
+            let mut bound_names = HashSet::new();
+            for b in bounds {
+                free_idents(&b.domain, out);
+                for p in &b.pats {
+                    for n in p.names() {
+                        bound_names.insert(n.to_string());
+                    }
+                }
+            }
+            let mut inner = HashSet::new();
+            free_idents(body, &mut inner);
+            for n in inner {
+                if !bound_names.contains(&n) {
+                    out.insert(n);
+                }
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            free_idents(cond, out);
+            free_idents(then_br, out);
+            free_idents(else_br, out);
+        }
+        ExprKind::Case { arms, other } => {
+            for (g, v) in arms {
+                free_idents(g, out);
+                free_idents(v, out);
+            }
+            if let Some(o) = other {
+                free_idents(o, out);
+            }
+        }
+        ExprKind::Let { defs, body } => {
+            let mut inner = HashSet::new();
+            let mut bound = HashSet::new();
+            for d in defs {
+                free_idents(&d.body, &mut inner);
+                bound.insert(d.name.clone());
+            }
+            free_idents(body, &mut inner);
+            for n in inner {
+                if !bound.contains(&n) {
+                    out.insert(n);
+                }
+            }
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            free_idents(&bound.domain, out);
+            let mut inner = HashSet::new();
+            free_idents(filter, &mut inner);
+            for p in &bound.pats {
+                for n in p.names() {
+                    inner.remove(n);
+                }
+            }
+            out.extend(inner);
+        }
+        ExprKind::SetMap { expr: e, bounds } | ExprKind::FuncLit { bounds, body: e } => {
+            let mut bound_names = HashSet::new();
+            for b in bounds {
+                free_idents(&b.domain, out);
+                for p in &b.pats {
+                    for n in p.names() {
+                        bound_names.insert(n.to_string());
+                    }
+                }
+            }
+            let mut inner = HashSet::new();
+            free_idents(e, &mut inner);
+            for n in inner {
+                if !bound_names.contains(&n) {
+                    out.insert(n);
+                }
+            }
+        }
+        ExprKind::FuncApply { base, args } => {
+            free_idents(base, out);
+            for a in args {
+                free_idents(a, out);
+            }
+        }
+        ExprKind::RecordLit(fs) => {
+            for (_, v) in fs {
+                free_idents(v, out);
+            }
+        }
+        ExprKind::Except { base, updates } => {
+            free_idents(base, out);
+            for u in updates {
+                for s in &u.path {
+                    if let ExceptStep::Index(args) = s {
+                        for a in args {
+                            free_idents(a, out);
+                        }
+                    }
+                }
+                free_idents(&u.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect primed state variable names referenced in an expression (`x'`).
+pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Postfix(PostfixOp::Prime, inner) => {
+            if let ExprKind::Ident(n) = &inner.kind {
+                out.insert(n.clone());
+            }
+        }
+        ExprKind::Prefix(_, e) | ExprKind::FieldAccess(e, _) => primed_refs(e, out),
+        ExprKind::Infix(_, a, b) => {
+            primed_refs(a, out);
+            primed_refs(b, out);
+        }
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => {
+            for x in xs {
+                primed_refs(x, out);
+            }
+        }
+        ExprKind::Apply { callee, args } => {
+            primed_refs(callee, out);
+            for a in args {
+                primed_refs(a, out);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            primed_refs(cond, out);
+            primed_refs(then_br, out);
+            primed_refs(else_br, out);
+        }
+        ExprKind::FuncApply { base, args } => {
+            primed_refs(base, out);
+            for a in args {
+                primed_refs(a, out);
+            }
+        }
+        ExprKind::Except { base, updates } => {
+            primed_refs(base, out);
+            for u in updates {
+                primed_refs(&u.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Check if an expression is a pure disjunctive action dispatcher (like `Next == A \/ B \/ \E x \in S : C(x)`).
+pub fn is_action_disjunction(expr: &Expr, env: &TypeEnv) -> bool {
+    let arms = split_disjuncts(expr);
+    arms.len() >= 2 && arms.iter().any(|a| is_action_expr(a, env))
+}
+
+pub fn is_action_expr(expr: &Expr, env: &TypeEnv) -> bool {
+    if expr_has_prime(expr) {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Ident(n) => env.ops.get(n).is_some_and(|s| s.is_action),
+        ExprKind::Apply { callee, .. } => {
+            matches!(&callee.kind, ExprKind::Ident(n) if env.ops.get(n).is_some_and(|s| s.is_action))
+        }
+        ExprKind::Quant {
+            kind: QuantKind::Exists,
+            body,
+            ..
+        } => is_action_expr(body, env),
+        ExprKind::DisjList(xs) | ExprKind::ConjList(xs) => xs.iter().any(|x| is_action_expr(x, env)),
+        ExprKind::Infix(InfixOp::Or | InfixOp::And, a, b) => {
+            is_action_expr(a, env) || is_action_expr(b, env)
+        }
+        ExprKind::Let { body, .. } => is_action_expr(body, env),
+        ExprKind::If { then_br, else_br, .. } => {
+            is_action_expr(then_br, env) || is_action_expr(else_br, env)
+        }
+        _ => false,
+    }
+}
+
+/// Extract symmetry atom type names from a TLA+ symmetry operator like
+/// `Permutations(Acceptor) \cup Permutations(Value)`.
+pub fn extract_symmetry_types(expr: &Expr, env: &TypeEnv) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_symmetry_types(expr, env, &mut out);
+    out
+}
+
+fn collect_symmetry_types(expr: &Expr, env: &TypeEnv, out: &mut Vec<String>) {
+    match &expr.kind {
+        ExprKind::Apply { callee, args } => {
+            if let ExprKind::Ident(f) = &callee.kind
+                && f == "Permutations"
+                && args.len() == 1
+                && let ExprKind::Ident(arg) = &args[0].kind
+            {
+                // Resolve `MCAcceptor` -> `Acceptor` via cfg_overrides if needed.
+                let base_name = env
+                    .cfg_overrides
+                    .iter()
+                    .find_map(|(k, v)| if v == arg { Some(k.as_str()) } else { None })
+                    .unwrap_or(arg.as_str());
+                if let Some(at) = env.atom_types.get(base_name)
+                    && !out.contains(&at.spock_name)
+                {
+                    out.push(at.spock_name.clone());
+                }
+            }
+        }
+        ExprKind::Infix(InfixOp::Cup, a, b) => {
+            collect_symmetry_types(a, env, out);
+            collect_symmetry_types(b, env, out);
+        }
+        _ => {}
+    }
+}

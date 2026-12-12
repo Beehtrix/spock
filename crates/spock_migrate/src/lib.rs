@@ -1,0 +1,64 @@
+//! Migrate TLA+ (`.tla` and `.cfg`) specifications into idiomatic, statically typed Spock
+//! (`.spock`) files with static type inference and semantics-preserving optimizations.
+
+pub mod action;
+pub mod ast;
+pub mod cfg;
+pub mod emit;
+pub mod infer;
+pub mod parse;
+
+use std::path::Path;
+
+pub use cfg::TlcConfig;
+pub use emit::{EmitOptions as MigrateOptions, EmitOutput as MigrateResult};
+pub use infer::{Diagnostic, TypeEnv};
+
+/// Migrate a single in-memory TLA+ source string and optional `.cfg` string into idiomatic Spock.
+pub fn migrate_str(
+    tla_src: &str,
+    cfg_src: Option<&str>,
+    opts: &MigrateOptions,
+) -> Result<MigrateResult, String> {
+    let module = parse::parse_tla(tla_src)?;
+    let cfg = match cfg_src {
+        Some(s) => cfg::parse_cfg(s)?,
+        None => TlcConfig::default(),
+    };
+    let env = infer::infer_module(&module, &cfg);
+    Ok(emit::emit_spock(&module, &cfg, &env, opts))
+}
+
+/// Migrate a `.tla` file on disk (resolving local `EXTENDS` modules in the same directory)
+/// with an optional `.cfg` file (auto-discovered as `<stem>.cfg` if `cfg_path` is `None`).
+pub fn migrate_file(
+    tla_path: &Path,
+    cfg_path: Option<&Path>,
+    opts: &MigrateOptions,
+) -> Result<MigrateResult, String> {
+    let modules = parse::load_module_graph(tla_path)?;
+    let merged = parse::merge_extended_modules(modules);
+
+    let inferred_cfg = tla_path.with_extension("cfg");
+    let cfg = if let Some(cp) = cfg_path {
+        let s = std::fs::read_to_string(cp).map_err(|e| format!("{}: {e}", cp.display()))?;
+        cfg::parse_cfg(&s)?
+    } else if inferred_cfg.exists() {
+        let s = std::fs::read_to_string(&inferred_cfg)
+            .map_err(|e| format!("{}: {e}", inferred_cfg.display()))?;
+        cfg::parse_cfg(&s)?
+    } else {
+        TlcConfig::default()
+    };
+
+    let mut effective_opts = opts.clone();
+    if effective_opts.source_name.is_none() {
+        effective_opts.source_name = tla_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(String::from);
+    }
+
+    let env = infer::infer_module(&merged, &cfg);
+    Ok(emit::emit_spock(&merged, &cfg, &env, &effective_opts))
+}

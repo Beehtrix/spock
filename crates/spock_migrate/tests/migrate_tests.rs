@@ -1,0 +1,403 @@
+//! End-to-end migration, optimization, and exact state-count parity tests for `spock_migrate`.
+
+use std::path::{Path, PathBuf};
+
+use spock_engine::{Options, Outcome, check};
+use spock_migrate::{MigrateOptions, cfg::parse_cfg, migrate_file, migrate_str};
+
+fn check_migrated(code: &str) -> spock_engine::Report {
+    let program = spock_types::load_all("migrated.spock", code, None)
+        .unwrap_or_else(|errs| panic!("typecheck failed:\n{code}\nerrors: {errs:?}"));
+    check(&program, &Options::exact())
+}
+
+#[test]
+fn cfg_parser_handles_all_keywords_and_comments() {
+    let cfg_src = r#"
+\* Line comment
+(* Nested (* block *) comment *)
+SPECIFICATION Spec
+CONSTANTS
+    RM = {r1, r2, r3}
+    N = 4
+    None = None
+    Ballot <- MCBallot
+    Ballot <-[Voting] MCBallot
+INVARIANTS TypeOK Safe
+PROPERTIES Live1 Live2
+CONSTRAINT Bound
+ACTION_CONSTRAINT StepBound
+SYMMETRY Perms
+VIEW StateView
+CHECK_DEADLOCK FALSE
+ALIAS MyAlias
+"#;
+    let cfg = parse_cfg(cfg_src).expect("parse_cfg should succeed");
+    assert_eq!(cfg.specification.as_deref(), Some("Spec"));
+    assert_eq!(cfg.constants.len(), 5);
+    assert_eq!(cfg.invariants, vec!["TypeOK", "Safe"]);
+    assert_eq!(cfg.properties, vec!["Live1", "Live2"]);
+    assert_eq!(cfg.constraints, vec!["Bound"]);
+    assert_eq!(cfg.action_constraints, vec!["StepBound"]);
+    assert_eq!(cfg.symmetry.as_deref(), Some("Perms"));
+    assert_eq!(cfg.view.as_deref(), Some("StateView"));
+    assert_eq!(cfg.check_deadlock, Some(false));
+    assert_eq!(cfg.alias.as_deref(), Some("MyAlias"));
+}
+
+#[test]
+fn die_hard_exact_parity_and_primed_topo_sort() {
+    let tla = r#"
+---- MODULE DieHard ----
+EXTENDS Naturals
+VARIABLES big, small
+
+TypeOK == /\ small \in 0..3
+          /\ big \in 0..5
+
+Init == /\ big = 0
+        /\ small = 0
+
+Min(m, n) == IF m < n THEN m ELSE n
+
+FillSmall == /\ small' = 3 /\ big' = big
+FillBig   == /\ big' = 5 /\ small' = small
+EmptySmall == /\ small' = 0 /\ big' = big
+EmptyBig   == /\ big' = 0 /\ small' = small
+SmallToBig == /\ big' = Min(big + small, 5)
+              /\ small' = small - (big' - big)
+BigToSmall == /\ small' = Min(big + small, 3)
+              /\ big' = big - (small' - small)
+
+Next == FillSmall \/ FillBig \/ EmptySmall \/ EmptyBig \/ SmallToBig \/ BigToSmall
+Spec == Init /\ [][Next]_<<big, small>>
+NotSolved == big # 4
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANTS TypeOK NotSolved\n";
+    let res = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(res.formatted, "output must format cleanly");
+    assert!(
+        res.typecheck_errors.is_empty(),
+        "errors: {:?}\n{}",
+        res.typecheck_errors,
+        res.code
+    );
+    assert!(res.code.contains("big: 0..=5"));
+    assert!(res.code.contains("small: 0..=3"));
+    assert!(
+        !res.code.contains("State::type_ok"),
+        "TypeOK should be elided statically"
+    );
+
+    let report = check_migrated(&res.code);
+    assert_eq!(report.distinct, 14);
+    assert_eq!(report.depth, 7);
+    match report.outcome {
+        Outcome::InvariantViolated { name, trace } => {
+            assert_eq!(name, "State::not_solved");
+            assert_eq!(trace.len(), 7);
+        }
+        other => panic!("expected InvariantViolated, got {other:?}"),
+    }
+}
+
+#[test]
+fn two_phase_enums_tagged_messages_and_exact_parity() {
+    let tla = r#"
+---- MODULE TwoPhase ----
+CONSTANT RM
+VARIABLES rmState, tmState, tmPrepared, msgs
+
+Message == [type : {"Prepared"}, rm : RM] \cup [type : {"Commit", "Abort"}]
+
+TPTypeOK ==
+  /\ rmState \in [RM -> {"working", "prepared", "committed", "aborted"}]
+  /\ tmState \in {"init", "committed", "aborted"}
+  /\ tmPrepared \subseteq RM
+  /\ msgs \subseteq Message
+
+TPInit ==
+  /\ rmState = [rm \in RM |-> "working"]
+  /\ tmState = "init"
+  /\ tmPrepared = {}
+  /\ msgs = {}
+
+TMRcvPrepared(rm) ==
+  /\ tmState = "init"
+  /\ [type |-> "Prepared", rm |-> rm] \in msgs
+  /\ tmPrepared' = tmPrepared \cup {rm}
+  /\ UNCHANGED <<rmState, tmState, msgs>>
+
+TMCommit ==
+  /\ tmState = "init"
+  /\ tmPrepared = RM
+  /\ tmState' = "committed"
+  /\ msgs' = msgs \cup {[type |-> "Commit"]}
+  /\ UNCHANGED <<rmState, tmPrepared>>
+
+TMAbort ==
+  /\ tmState = "init"
+  /\ tmState' = "aborted"
+  /\ msgs' = msgs \cup {[type |-> "Abort"]}
+  /\ UNCHANGED <<rmState, tmPrepared>>
+
+RMPrepare(rm) ==
+  /\ rmState[rm] = "working"
+  /\ rmState' = [rmState EXCEPT ![rm] = "prepared"]
+  /\ msgs' = msgs \cup {[type |-> "Prepared", rm |-> rm]}
+  /\ UNCHANGED <<tmState, tmPrepared>>
+
+RMChooseToAbort(rm) ==
+  /\ rmState[rm] = "working"
+  /\ rmState' = [rmState EXCEPT ![rm] = "aborted"]
+  /\ UNCHANGED <<tmState, tmPrepared, msgs>>
+
+RMRcvCommitMsg(rm) ==
+  /\ [type |-> "Commit"] \in msgs
+  /\ rmState' = [rmState EXCEPT ![rm] = "committed"]
+  /\ UNCHANGED <<tmState, tmPrepared, msgs>>
+
+RMRcvAbortMsg(rm) ==
+  /\ [type |-> "Abort"] \in msgs
+  /\ rmState' = [rmState EXCEPT ![rm] = "aborted"]
+  /\ UNCHANGED <<tmState, tmPrepared, msgs>>
+
+TPNext ==
+  \/ TMCommit \/ TMAbort
+  \/ \E rm \in RM :
+       TMRcvPrepared(rm) \/ RMPrepare(rm) \/ RMChooseToAbort(rm)
+         \/ RMRcvCommitMsg(rm) \/ RMRcvAbortMsg(rm)
+
+TPSpec == TPInit /\ [][TPNext]_<<rmState, tmState, tmPrepared, msgs>>
+====
+"#;
+    let cfg = "CONSTANT RM = {r1, r2, r3}\nINVARIANT TPTypeOK\nSPECIFICATION TPSpec\n";
+    let res = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(
+        res.typecheck_errors.is_empty(),
+        "errors: {:?}\n{}",
+        res.typecheck_errors,
+        res.code
+    );
+    assert!(res.code.contains("type Message ="));
+    assert!(res.code.contains("all rm: RM"));
+
+    let report = check_migrated(&res.code);
+    assert!(matches!(report.outcome, Outcome::Ok), "{:?}", report.outcome);
+    assert_eq!(report.distinct, 288);
+    assert_eq!(report.depth, 11);
+}
+
+#[test]
+fn sentinel_option_and_tag_set_splitting_opt_vs_no_opt() {
+    let tla = r#"
+---- MODULE MiniPaxos ----
+EXTENDS Integers
+CONSTANT Value, Acceptor
+Ballot == 0..1
+None == CHOOSE v : v \notin Value
+
+Message ==
+       [type : {"1a"}, bal : Ballot]
+  \cup [type : {"1b"}, acc : Acceptor, bal : Ballot, mval : Value \cup {None}]
+
+VARIABLES maxBal, maxVal, msgs
+
+TypeOK ==
+  /\ maxBal \in [Acceptor -> Ballot \cup {-1}]
+  /\ maxVal \in [Acceptor -> Value \cup {None}]
+  /\ msgs \subseteq Message
+
+Init ==
+  /\ maxBal = [a \in Acceptor |-> -1]
+  /\ maxVal = [a \in Acceptor |-> None]
+  /\ msgs = {}
+
+Send(m) == msgs' = msgs \cup {m}
+
+Phase1a(b) ==
+  /\ Send([type |-> "1a", bal |-> b])
+  /\ UNCHANGED <<maxBal, maxVal>>
+
+Phase1b(a) ==
+  /\ \E m \in msgs :
+       /\ m.type = "1a"
+       /\ m.bal > maxBal[a]
+       /\ maxBal' = [maxBal EXCEPT ![a] = m.bal]
+       /\ Send([type |-> "1b", acc |-> a, bal |-> m.bal, mval |-> maxVal[a]])
+  /\ UNCHANGED maxVal
+
+Next == (\E b \in Ballot : Phase1a(b)) \/ (\E a \in Acceptor : Phase1b(a))
+Spec == Init /\ [][Next]_<<maxBal, maxVal, msgs>>
+====
+"#;
+    let cfg = "CONSTANTS Acceptor = {a1, a2}\nValue = {v1}\nSPECIFICATION Spec\nINVARIANT TypeOK\n";
+
+    // Optimized: tag-set splitting + sentinel collapse to Option<Value>
+    let opt_res = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
+    assert!(
+        opt_res.typecheck_errors.is_empty(),
+        "opt errors: {:?}\n{}",
+        opt_res.typecheck_errors,
+        opt_res.code
+    );
+    assert!(opt_res.code.contains("msgs_1a: Set<"));
+    assert!(opt_res.code.contains("msgs_1b: Set<"));
+    assert!(opt_res.code.contains("Option<Value>"));
+    let opt_report = check_migrated(&opt_res.code);
+
+    // Unoptimized: single tagged enum `Set<Message>` with `require let`
+    let raw_opts = MigrateOptions {
+        optimize: false,
+        ..MigrateOptions::default()
+    };
+    let raw_res = migrate_str(tla, Some(cfg), &raw_opts).unwrap();
+    assert!(
+        raw_res.typecheck_errors.is_empty(),
+        "raw errors: {:?}\n{}",
+        raw_res.typecheck_errors,
+        raw_res.code
+    );
+    assert!(raw_res.code.contains("msgs: Set<Message>"));
+    let raw_report = check_migrated(&raw_res.code);
+
+    // Optimization must preserve exact distinct state count and depth!
+    assert_eq!(opt_report.distinct, raw_report.distinct);
+    assert_eq!(opt_report.depth, raw_report.depth);
+}
+
+#[test]
+fn tlaplus_examples_corpus_exact_parity() {
+    let examples_dir = PathBuf::from(
+        std::env::var("HOME").unwrap_or_default(),
+    )
+    .join("Developer/github.com/tlaplus/Examples/main/specifications");
+    if !examples_dir.exists() {
+        // CI without local tlaplus/Examples checkout skips cleanly.
+        return;
+    }
+
+    // (tla_rel, cfg_rel, expected_ok, expected_distinct, expected_depth)
+    let cases: &[(&str, &str, bool, u64, u32)] = &[
+        ("DieHard/DieHard.tla", "DieHard/DieHard.cfg", false, 14, 7),
+        (
+            "SpecifyingSystems/HourClock/HourClock.tla",
+            "SpecifyingSystems/HourClock/HourClock.cfg",
+            true,
+            12,
+            1,
+        ),
+        (
+            "transaction_commit/TCommit.tla",
+            "transaction_commit/TCommit.cfg",
+            true,
+            34,
+            7,
+        ),
+        (
+            "transaction_commit/TwoPhase.tla",
+            "transaction_commit/TwoPhase.cfg",
+            true,
+            288,
+            11,
+        ),
+        ("ewd840/EWD840.tla", "ewd840/EWD840.cfg", true, 302, 9),
+        (
+            "locks_auxiliary_vars/Peterson.tla",
+            "locks_auxiliary_vars/Peterson.cfg",
+            true,
+            42,
+            11,
+        ),
+        (
+            "locks_auxiliary_vars/Lock.tla",
+            "locks_auxiliary_vars/Lock.cfg",
+            true,
+            12,
+            5,
+        ),
+        (
+            "MissionariesAndCannibals/MissionariesAndCannibals.tla",
+            "MissionariesAndCannibals/MissionariesAndCannibals.cfg",
+            false,
+            61,
+            12,
+        ),
+        (
+            "DiningPhilosophers/DiningPhilosophers.tla",
+            "DiningPhilosophers/DiningPhilosophers.cfg",
+            true,
+            58,
+            6,
+        ),
+        (
+            "SpecifyingSystems/AsynchronousInterface/Channel.tla",
+            "SpecifyingSystems/AsynchronousInterface/Channel.cfg",
+            true,
+            12,
+            2,
+        ),
+        (
+            "allocator/SimpleAllocator.tla",
+            "allocator/SimpleAllocator.cfg",
+            true,
+            400,
+            6,
+        ),
+        (
+            "ewd426/TokenRing.tla",
+            "ewd426/TokenRing.cfg",
+            true,
+            46656,
+            1,
+        ),
+        (
+            "GameOfLife/GameOfLife.tla",
+            "GameOfLife/GameOfLife.cfg",
+            true,
+            65536,
+            1,
+        ),
+        (
+            "CoffeeCan/CoffeeCan.tla",
+            "CoffeeCan/CoffeeCan100Beans.cfg",
+            true,
+            5150,
+            1,
+        ),
+        (
+            "Paxos/MCVoting.tla",
+            "Paxos/MCVoting.cfg",
+            true,
+            77,
+            11,
+        ),
+    ];
+
+    for &(tla_rel, cfg_rel, expect_ok, exp_distinct, exp_depth) in cases {
+        let tla_path = examples_dir.join(tla_rel);
+        let cfg_path = examples_dir.join(cfg_rel);
+        assert!(Path::new(&tla_path).exists(), "missing {}", tla_path.display());
+        let res = migrate_file(&tla_path, Some(&cfg_path), &MigrateOptions::default())
+            .unwrap_or_else(|e| panic!("{tla_rel}: migrate_file failed: {e}"));
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "{tla_rel}: typecheck errors: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
+        );
+        let report = check_migrated(&res.code);
+        assert_eq!(
+            matches!(report.outcome, Outcome::Ok),
+            expect_ok,
+            "{tla_rel}: unexpected outcome {:?}",
+            report.outcome
+        );
+        assert_eq!(
+            (report.distinct, report.depth),
+            (exp_distinct, exp_depth),
+            "{tla_rel}: state/depth mismatch"
+        );
+    }
+}

@@ -35,6 +35,7 @@ spock_engine = { workspace = true }
 spock_gpu = { workspace = true }
 spock_ir = { workspace = true }
 spock_lsp = { workspace = true }
+spock_migrate = { workspace = true }
 spock_report = { workspace = true }
 spock_smt = { workspace = true }
 spock_syntax = { workspace = true }
