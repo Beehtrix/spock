@@ -145,26 +145,51 @@ fn contains_temporal_or_stutter(expr: &Expr) -> bool {
     }
 }
 
-/// Detect sub-actions (like `Send(m) == msgs' = msgs \cup {m}`) that only update a strict subset
-/// of state variables and never mention `UNCHANGED` for the rest. These should be inlined into
-/// their callers when normalizing actions!
-pub fn detect_inline_subactions(module: &TlaModule, env: &TypeEnv) -> HashSet<String> {
+/// Detect sub-actions (like `Send(m) == msgs' = msgs \cup {m}` or `InChan_Rcv` from `INSTANCE Channel`)
+/// that only update a strict subset of state variables and never mention `UNCHANGED` for the rest.
+/// These should be inlined into their callers when normalizing actions!
+pub fn detect_inline_subactions(
+    module: &TlaModule,
+    env: &TypeEnv,
+    spec: &SpecStructure,
+) -> HashSet<String> {
     let var_set: HashSet<&str> = module.variables.iter().map(String::as_str).collect();
     let mut out = HashSet::new();
     if var_set.len() <= 1 {
         return out;
     }
+    // Collect names called directly as top-level arms of `Next` so we don't inline top-level actions.
+    let mut top_next_arms = HashSet::new();
+    if let Some(nn) = &spec.next_op
+        && let Some(ndef) = module.defs.iter().find(|d| &d.name == nn)
+    {
+        for arm in split_disjuncts(&ndef.body) {
+            if let ExprKind::Ident(n) = &arm.kind {
+                top_next_arms.insert(n.clone());
+            } else if let ExprKind::Apply { callee, .. } = &arm.kind
+                && let ExprKind::Ident(n) = &callee.kind
+            {
+                top_next_arms.insert(n.clone());
+            }
+        }
+    }
+
     for def in &module.defs {
+        if spec.init_op.as_deref() == Some(&def.name)
+            || spec.next_op.as_deref() == Some(&def.name)
+            || top_next_arms.contains(&def.name)
+        {
+            continue;
+        }
         if let Some(sig) = env.ops.get(&def.name)
             && sig.is_action
             && !sig.is_temporal
-            && !def.params.is_empty()
         {
             let mut mentioned = HashSet::new();
             collect_primed_or_unchanged(&def.body, &var_set, &mut mentioned);
             // If it touches fewer than all state variables, has NO UNCHANGED (meaning caller
             // supplies UNCHANGED for the rest), and has no disjunction/action-calls, it's a
-            // partial update helper like `Send(m)`!
+            // partial update helper like `Send(m)` or `InChan_Rcv`!
             if !mentioned.is_empty()
                 && mentioned.len() < var_set.len()
                 && !expr_has_unchanged(&def.body)
@@ -483,7 +508,7 @@ pub fn analyze_tag_set_splitting(
 
         let mut tags = BTreeMap::new();
         for v in &te.variants {
-            let field_name = format!("{}_{}", to_snake(var_name), to_snake(&v.tla_tag));
+            let field_name = to_snake(&format!("{}_{}", var_name, v.tla_tag));
             let struct_name = if v.fields.is_empty() {
                 None
             } else {

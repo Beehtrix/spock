@@ -373,6 +373,76 @@ fn tlaplus_examples_corpus_exact_parity() {
             77,
             11,
         ),
+        (
+            "Paxos/MCPaxos.tla",
+            "Paxos/MCPaxos.cfg",
+            true,
+            25,
+            9,
+        ),
+        (
+            "Paxos/MCConsensus.tla",
+            "Paxos/MCConsensus.cfg",
+            true,
+            4,
+            1,
+        ),
+        (
+            "SpecifyingSystems/FIFO/MCInnerFIFO.tla",
+            "SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
+            true,
+            3864,
+            11,
+        ),
+        (
+            "SpecifyingSystems/AsynchronousInterface/AsynchInterface.tla",
+            "SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg",
+            true,
+            12,
+            2,
+        ),
+        (
+            "SpecifyingSystems/TLC/ABCorrectness.tla",
+            "SpecifyingSystems/TLC/ABCorrectness.cfg",
+            true,
+            20,
+            3,
+        ),
+        (
+            "ReadersWriters/MC.tla",
+            "ReadersWriters/MC.cfg",
+            true,
+            21527,
+            13,
+        ),
+        (
+            "TeachingConcurrency/Simple.tla",
+            "TeachingConcurrency/Simple.cfg",
+            true,
+            723,
+            11,
+        ),
+        (
+            "SpanningTree/SpanTree.tla",
+            "SpanningTree/SpanTree.cfg",
+            true,
+            1236,
+            5,
+        ),
+        (
+            "DiningPhilosophers/DiningPhilosophersPCal.tla",
+            "DiningPhilosophers/DiningPhilosophersPCal.cfg",
+            true,
+            67,
+            29,
+        ),
+        (
+            "byihive/VoucherLifeCycle.tla",
+            "byihive/VoucherLifeCycle.cfg",
+            true,
+            64,
+            7,
+        ),
     ];
 
     for &(tla_rel, cfg_rel, expect_ok, exp_distinct, exp_depth) in cases {
@@ -398,6 +468,24 @@ fn tlaplus_examples_corpus_exact_parity() {
             (report.distinct, report.depth),
             (exp_distinct, exp_depth),
             "{tla_rel}: state/depth mismatch"
+        );
+    }
+
+    // Large-state specs verified for clean zero-error migration + typechecking.
+    for &(tla_rel, cfg_rel) in &[
+        ("Bakery-Boulangerie/MCBakery.tla", "Bakery-Boulangerie/MCBakery.cfg"),
+        ("TeachingConcurrency/SimpleRegular.tla", "TeachingConcurrency/SimpleRegular.cfg"),
+        ("barriers/Barriers.tla", "barriers/Barriers.cfg"),
+    ] {
+        let tla_path = examples_dir.join(tla_rel);
+        let cfg_path = examples_dir.join(cfg_rel);
+        let res = migrate_file(&tla_path, Some(&cfg_path), &MigrateOptions::default())
+            .unwrap_or_else(|e| panic!("{tla_rel}: migrate_file failed: {e}"));
+        assert!(
+            res.typecheck_errors.is_empty(),
+            "{tla_rel}: typecheck errors: {:?}\n{}",
+            res.typecheck_errors,
+            res.code
         );
     }
 }

@@ -37,7 +37,9 @@ pub fn migrate_file(
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
     let modules = parse::load_module_graph(tla_path)?;
-    let merged = parse::merge_extended_modules(modules);
+    let mut merged = parse::merge_extended_modules(modules);
+    let dir = tla_path.parent().unwrap_or_else(|| Path::new("."));
+    parse::expand_aliased_instances(&mut merged, dir);
 
     let inferred_cfg = tla_path.with_extension("cfg");
     let cfg = if let Some(cp) = cfg_path {

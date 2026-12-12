@@ -181,6 +181,8 @@ pub struct TypeEnv {
     pub consts: BTreeMap<String, ConstInfo>,
     /// Constant overrides from `.cfg` (`C <- MCOp`), mapping base name -> override op name.
     pub cfg_overrides: HashMap<String, String>,
+    /// If `.cfg` overrides `Nat <- NatOverride` (e.g. `0..MAX_NAT`), stores the overridden type.
+    pub nat_override: Option<Ty>,
     /// State variable types (keyed by TLA+ variable name).
     pub vars: BTreeMap<String, Ty>,
     /// State variables that have a tight range or enum enforced statically by `TypeOK`.
@@ -435,7 +437,11 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             .iter()
             .map(|p| (p.name.clone(), solver.fresh()))
             .collect();
-        let ret = solver.fresh();
+        let ret = if is_type_invariant_name(&def.name) {
+            Ty::Bool
+        } else {
+            solver.fresh()
+        };
         op_raw_sigs.insert(def.name.clone(), (params, ret));
     }
 
@@ -634,6 +640,36 @@ fn classify_constants(
         match &a.kind {
             AssignKind::Value(CfgVal::Set(items))
                 if !items.is_empty()
+                    && items.iter().all(|x| matches!(x, CfgVal::Str(_))) =>
+            {
+                let strs: Vec<String> = items
+                    .iter()
+                    .filter_map(|x| match x {
+                        CfgVal::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let ename = to_pascal(&a.name);
+                let variants: Vec<(String, String)> = strs
+                    .into_iter()
+                    .map(|s| {
+                        let v = to_variant_name(&s);
+                        (s, v)
+                    })
+                    .collect();
+                env.enums.insert(
+                    ename.clone(),
+                    EnumDef {
+                        name: ename.clone(),
+                        variants,
+                    },
+                );
+                env.set_def_types
+                    .insert(a.name.clone(), Ty::Enum(ename));
+                handled.insert(a.name.clone());
+            }
+            AssignKind::Value(CfgVal::Set(items))
+                if !items.is_empty()
                     && items.iter().all(|x| matches!(x, CfgVal::ModelValue(_))) =>
             {
                 let atoms: Vec<String> = items
@@ -699,21 +735,46 @@ fn classify_constants(
                         handled.insert(a.name.clone());
                         continue;
                     }
-                    // Check for range override like `MCBallot == 0..MCMaxBallot`
-                    if let ExprKind::Infix(InfixOp::Range, lo, hi) = &def.body.kind {
-                        let lo_s = render_const_int_expr(lo, defs_by_name, env);
-                        let hi_s = render_const_int_expr(hi, defs_by_name, env);
-                        let alias = to_pascal(&a.name);
-                        env.aliases.insert(
-                            alias.clone(),
-                            Ty::Range {
-                                lo: lo_s,
-                                hi: hi_s,
-                                inclusive: true,
+                    if let Some(strs) = extract_string_set(&def.body) {
+                        let ename = to_pascal(&a.name);
+                        let variants: Vec<(String, String)> = strs
+                            .into_iter()
+                            .map(|s| {
+                                let v = to_variant_name(&s);
+                                (s, v)
+                            })
+                            .collect();
+                        env.enums.insert(
+                            ename.clone(),
+                            EnumDef {
+                                name: ename.clone(),
+                                variants,
                             },
                         );
                         env.set_def_types
-                            .insert(a.name.clone(), Ty::Alias(alias));
+                            .insert(a.name.clone(), Ty::Enum(ename.clone()));
+                        env.set_def_types
+                            .insert(target.clone(), Ty::Enum(ename));
+                        handled.insert(a.name.clone());
+                        continue;
+                    }
+                    // Check for range override like `MCBallot == 0..MCMaxBallot` or `Nat <- NatOverride`
+                    if let ExprKind::Infix(InfixOp::Range, lo, hi) = &def.body.kind {
+                        let lo_s = render_const_int_expr(lo, defs_by_name, env);
+                        let hi_s = render_const_int_expr(hi, defs_by_name, env);
+                        let range_ty = Ty::Range {
+                            lo: lo_s,
+                            hi: hi_s,
+                            inclusive: true,
+                        };
+                        if a.name == "Nat" {
+                            env.nat_override = Some(range_ty.clone());
+                        } else {
+                            let alias = to_pascal(&a.name);
+                            env.aliases.insert(alias.clone(), range_ty);
+                            env.set_def_types
+                                .insert(a.name.clone(), Ty::Alias(alias));
+                        }
                         handled.insert(a.name.clone());
                         continue;
                     }
@@ -865,7 +926,17 @@ fn infer_const_expr_ty(
     match &expr.kind {
         ExprKind::Int(_) => Ty::Int,
         ExprKind::Bool(_) => Ty::Bool,
-        ExprKind::Str(_) => Ty::Str,
+        ExprKind::Str(s) => env
+            .resolve_enum_lit(s, None)
+            .map(|(en, _)| Ty::Enum(en))
+            .unwrap_or(Ty::Str),
+        ExprKind::Infix(InfixOp::MapTo, k, v) => Ty::Map(
+            Box::new(infer_const_expr_ty(k, defs, env, solver)),
+            Box::new(infer_const_expr_ty(v, defs, env, solver)),
+        ),
+        ExprKind::Infix(InfixOp::FuncOverride, l, _) => {
+            infer_const_expr_ty(l, defs, env, solver)
+        }
         ExprKind::Ident(s) => {
             if let Some(at) = env.atom_members.get(s) {
                 Ty::Atom(at.clone())
@@ -1144,7 +1215,7 @@ fn type_from_set_expr(
 ) -> Ty {
     match &expr.kind {
         ExprKind::BoolSet => Ty::Bool,
-        ExprKind::NatSet => Ty::Nat,
+        ExprKind::NatSet => env.nat_override.clone().unwrap_or(Ty::Nat),
         ExprKind::IntSet => Ty::Int,
         ExprKind::StrSet => Ty::Str,
         ExprKind::Ident(name) => {
@@ -1267,12 +1338,19 @@ fn type_from_set_expr(
             solver.fresh()
         }
         ExprKind::RecordSet(fields) => {
-            let sname = to_pascal(hint_name);
             let mut sfields = Vec::new();
             for (fname, fset) in fields {
                 let fty = type_from_set_expr(fset, fname, defs, env, solver);
                 sfields.push((fname.clone(), fty));
             }
+            // Reuse an existing struct if its field names & types match identically (e.g.
+            // InnerFIFO's `in` and `out` channels both have `{ val: Message, rdy: 0..=1, ack: 0..=1 }`).
+            for (existing_name, existing_def) in &env.structs {
+                if existing_def.fields == sfields {
+                    return Ty::Struct(existing_name.clone());
+                }
+            }
+            let sname = to_pascal(hint_name);
             env.structs.insert(
                 sname.clone(),
                 StructDef {
@@ -1405,6 +1483,14 @@ fn extract_typeok_constraints(
 ) {
     for c in split_conjuncts(expr) {
         match &c.kind {
+            // Recursively expand sub-type-invariants (e.g. `InChan_TypeInvariant` in `InnerFIFO`).
+            ExprKind::Ident(name) if is_type_invariant_name(name) => {
+                if let Some(sub_def) = defs.get(name)
+                    && sub_def.params.is_empty()
+                {
+                    extract_typeok_constraints(&sub_def.body, defs, var_set, env, solver);
+                }
+            }
             ExprKind::Infix(InfixOp::In, lhs, rhs) => {
                 if let ExprKind::Ident(v) = &lhs.kind
                     && var_set.contains(v)
@@ -1648,6 +1734,24 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &Ty::Int);
                         solver.unify(&arg_tys[2], &Ty::Int);
                         return solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
+                    }
+                    "SelectSeq" if arg_tys.len() == 2 => {
+                        let e = solver.fresh();
+                        let seq_ty = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e.clone())));
+                        let elem = match solver.resolve(&seq_ty) {
+                            Ty::Seq(inner) => *inner,
+                            _ => solver.resolve(&e),
+                        };
+                        // If 2nd arg is a predicate operator name (`read`), unify its param with elem!
+                        if let ExprKind::Ident(pred_name) = &args[1].kind
+                            && let Some((params, ret)) = op_sigs.get(pred_name)
+                        {
+                            if let Some((_, pt)) = params.first() {
+                                solver.unify(pt, &elem);
+                            }
+                            solver.unify(ret, &Ty::Bool);
+                        }
+                        return seq_ty;
                     }
                     "Seq" if arg_tys.len() == 1 => {
                         let e = solver.fresh();
@@ -2566,10 +2670,15 @@ pub fn to_pascal(s: &str) -> String {
             out.push(ch);
         }
     }
-    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    let res = if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("T{out}")
     } else {
         out
+    };
+    if res == "State" {
+        "StateKind".into()
+    } else {
+        res
     }
 }
 
@@ -2616,7 +2725,11 @@ pub fn to_snake(s: &str) -> String {
             out.push(ch);
         }
     }
-    escape_spock_keyword(&out)
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("m_{out}")
+    } else {
+        escape_spock_keyword(&out)
+    }
 }
 
 pub fn escape_spock_keyword(s: &str) -> String {
