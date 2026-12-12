@@ -10,6 +10,7 @@ export const V0_17: ReleasePost = {
   title: 'Exact rationals, sized floats, higher-order functions, and ghost state',
   summary:
     'Spock 0.17.0 expands what you can model cleanly — adding exact Rational numbers, sized IEEE/OCP floats (f8, f16, f32, f64), UTF-8 text, built-in graph reachability, non-interfering ghost state, higher-order functions, and Metal GPU support for numeric search — while keeping zero runtime overhead.',
+  ogImage: 'https://spock.leostera.dev/og/v0.17.png',
   intro: [
     'Spock 0.17.0 is out. Until now, modeling systems that deal in fractions, floating-point math, text protocols, or graph cycles meant reaching for awkward integer workarounds. This release brings those domains directly into `.spock` — along with everyday language tools like higher-order functions, generic helpers, `Result` + `?`, `match` guards, struct destructuring, and proof-only ghost state.',
     'All of it ships with zero runtime penalty on existing specs (a **0.98× geomean** vs. 0.16 across our regression suite), runs **33× to 60× faster** than TLC on rational models, and speeds up relational reachability by **23.5×**.',

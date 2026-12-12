@@ -49,6 +49,8 @@ export interface ReleasePost {
   readonly title: string;
   /** Short 1-2 sentence summary used in meta descriptions and the /changelog index */
   readonly summary: string;
+  /** Optional 1200×630 Open Graph / Twitter card image URL */
+  readonly ogImage?: string;
   /** Opening paragraphs shown before the table of contents */
   readonly intro: readonly string[];
   /** Primary install/upgrade command shown right in the intro, Rust-blog style */

@@ -271,6 +271,7 @@ export function pageShell(opts: {
   ogDescription?: string;
   ogType?: 'website' | 'article';
   ogUrl: string;
+  ogImage?: string;
   extraScripts?: readonly string[];
   body: string;
   wrapMain?: boolean;
@@ -278,6 +279,11 @@ export function pageShell(opts: {
   const scripts = (opts.extraScripts ?? [])
     .map((src) => `\n<script src="${esc(src)}?v=${ASSET_REV}" defer></script>`)
     .join('');
+  const ogTitle = esc(opts.ogTitle ?? opts.title);
+  const ogDesc = esc(opts.ogDescription ?? opts.description);
+  const ogImageTags = opts.ogImage
+    ? `\n<meta property="og:image" content="${esc(opts.ogImage)}">\n<meta property="og:image:width" content="1200">\n<meta property="og:image:height" content="630">\n<meta name="twitter:card" content="summary_large_image">\n<meta name="twitter:title" content="${ogTitle}">\n<meta name="twitter:description" content="${ogDesc}">\n<meta name="twitter:image" content="${esc(opts.ogImage)}">`
+    : `\n<meta name="twitter:card" content="summary">\n<meta name="twitter:title" content="${ogTitle}">\n<meta name="twitter:description" content="${ogDesc}">`;
   const main = opts.wrapMain === false ? opts.body : `<main class="subpage">\n${opts.body}\n</main>`;
   return `<!doctype html>
 <html lang="en">
@@ -287,10 +293,10 @@ export function pageShell(opts: {
 <meta name="theme-color" content="#f6f9fa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a171b" media="(prefers-color-scheme: dark)">
 <meta name="description" content="${esc(opts.description)}">
-<meta property="og:title" content="${esc(opts.ogTitle ?? opts.title)}">
-<meta property="og:description" content="${esc(opts.ogDescription ?? opts.description)}">
+<meta property="og:title" content="${ogTitle}">
+<meta property="og:description" content="${ogDesc}">
 <meta property="og:type" content="${opts.ogType ?? 'website'}">
-<meta property="og:url" content="${esc(opts.ogUrl)}">
+<meta property="og:url" content="${esc(opts.ogUrl)}">${ogImageTags}
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="preload" href="/fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/site.css?v=${ASSET_REV}">

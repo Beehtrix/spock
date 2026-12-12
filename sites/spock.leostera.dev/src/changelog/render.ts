@@ -135,6 +135,7 @@ export function changelogPost(
     ogTitle: post.title,
     ogType: 'article',
     ogUrl: `https://spock.leostera.dev/changelog/${post.slug}`,
+    ogImage: post.ogImage,
     description: post.summary,
     extraScripts: hasViz ? ['/changelog-viz.js'] : undefined,
     body: `<article class="cl-post" aria-labelledby="post-title">
