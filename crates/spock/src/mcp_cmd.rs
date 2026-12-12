@@ -238,7 +238,7 @@ struct TestListToolArgs {
     filter: Option<String>,
     /// Optional runtime filter (e.g. `rust`, `js`, `bun`, `beam`, `python`, `exec`).
     runtime: Option<String>,
-    /// Optional mode filter (`trace` or `drive`).
+    /// Optional mode filter (`dst` or `drive`).
     mode: Option<String>,
 }
 

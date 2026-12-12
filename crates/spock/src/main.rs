@@ -10,6 +10,7 @@ mod fmt_cmd;
 mod generate;
 mod init_cmd;
 mod mcp_cmd;
+mod migrate_cmd;
 mod proof_progress;
 mod prove;
 mod source;
@@ -79,10 +80,17 @@ enum Command {
     Generate(generate::Args),
     /// Discover and run `test name { .. }` blocks against real implementations (DST or model-driven).
     ///
-    /// Defaults to recursive `./spec`. Supports `mode = trace` (persistent deterministic simulation
-    /// workers for Rust, JS/Bun, BEAM, Python, Go, exec, or `spock-dst-*` plugins) and
-    /// `mode = drive` (closed-loop model-driven testing with automatic counterexample shrinking).
+    /// Defaults to recursive `./spec`. Supports `mode = dst` (persistent deterministic simulation
+    /// workers for Rust `spock_dst`, QuickJS `spock-dst-js`, Midgard `spock-dst-beam`, Python, Go,
+    /// exec, or `spock-dst-*` plugins) and `mode = drive` (closed-loop model-driven testing with
+    /// automatic counterexample shrinking).
     Test(test_cmd::TestArgs),
+    /// Migrate a TLA+ (.tla and .cfg) specification into an idiomatic, statically typed `.spock` file.
+    ///
+    /// Infers static types (atoms, enums, Option<T>, tagged variants, ranges), normalizes relational
+    /// actions into functional Spock actions, applies semantics-preserving optimizations, and optionally
+    /// verifies state-space parity (`--verify`).
+    Migrate(migrate_cmd::MigrateArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -164,6 +172,7 @@ fn main() -> ExitCode {
         Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
+        Some(Command::Migrate(args)) => migrate_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
             ExitCode::SUCCESS

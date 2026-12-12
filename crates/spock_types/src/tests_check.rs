@@ -10,18 +10,19 @@ use spock_syntax::{
 /// Execution mode for a `test` block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TestMode {
-    /// Spawn a persistent deterministic simulation worker that emits one NDJSON trace per seed.
+    /// Deterministic simulation testing: spawn a persistent DST runtime worker (`spock_dst`,
+    /// `spock-dst-js`, `spock-dst-beam`, etc.) across deterministic seeds with fault injection.
     #[default]
-    Trace,
-    /// Drive an implementation process interactively over JSON stdio (`reset`/`step`/`quit`),
-    /// checking every step live against the model and shrinking failures automatically.
+    Dst,
+    /// Closed-loop model-driven testing: drive an implementation process over JSON stdio
+    /// (`reset` / `step` / `quit`), checking every step live and shrinking failures automatically.
     Drive,
 }
 
 impl TestMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            TestMode::Trace => "trace",
+            TestMode::Dst => "dst",
             TestMode::Drive => "drive",
         }
     }
@@ -241,7 +242,7 @@ fn resolve_one<'a>(
     let mut runtime: Option<String> = None;
     let mut entry_point: Option<String> = None;
     let mut extra_args: Vec<String> = Vec::new();
-    let mut mode = TestMode::Trace;
+    let mut mode = TestMode::Dst;
     let mut strategy = DriveStrategy::Coverage;
     let mut shrink = true;
     let mut seeds: u64 = 100;
@@ -326,20 +327,17 @@ fn resolve_one<'a>(
             },
             "mode" => match &e.value {
                 TestValue::Path(p) if p.segments.len() == 1 => match p.segments[0].text.as_str() {
-                    "trace" => mode = TestMode::Trace,
+                    "dst" => mode = TestMode::Dst,
                     "drive" => mode = TestMode::Drive,
                     other => {
                         return Err(Diagnostic::new(
                             p.span,
-                            format!("unknown test mode `{other}`; expected `trace` or `drive`"),
+                            format!("unknown test mode `{other}`; expected `dst` or `drive`"),
                         ));
                     }
                 },
                 _ => {
-                    return Err(Diagnostic::new(
-                        e.value.span(),
-                        "`mode` expects `trace` or `drive`",
-                    ));
+                    return Err(Diagnostic::new(e.value.span(), "`mode` expects `dst` or `drive`"));
                 }
             },
             "strategy" => match &e.value {
@@ -577,7 +575,7 @@ test b {{
         let tests = resolve_tests(&file).expect("resolve");
         assert_eq!(tests.len(), 2);
         assert_eq!(tests[0].name, "a");
-        assert_eq!(tests[0].mode, TestMode::Trace);
+        assert_eq!(tests[0].mode, TestMode::Dst);
         assert_eq!(tests[0].seeds, 50);
         assert_eq!(tests[0].faults.drop, 10);
         assert_eq!(tests[0].faults.reorder, 25);

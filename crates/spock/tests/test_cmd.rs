@@ -229,7 +229,7 @@ test py_partial_cov_expected {{
     let items: Vec<Value> = serde_json::from_str(&listed.stdout).expect("list json");
     assert_eq!(items.len(), 3);
     assert_eq!(items[0]["name"], "py_good");
-    assert_eq!(items[0]["mode"], "trace");
+    assert_eq!(items[0]["mode"], "dst");
     assert_eq!(items[0]["runtime"], "python");
     assert_eq!(items[0]["faults"]["drop"], 10);
     assert_eq!(items[1]["name"], "py_buggy_expected");

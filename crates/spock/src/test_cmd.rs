@@ -1,14 +1,14 @@
 //! `spock test`: discover and run `test name { .. }` blocks in `.spock` files.
 //!
 //! Supports two first-class execution modes:
-//! - `mode = trace` (default): deterministic simulation testing. Spawns a persistent runtime
-//!   worker (Rust / `cargo`, JS/TS via Bun or Node, BEAM via Mix, Python 3, Go, direct
-//!   executable, or any `spock-dst-<runtime>` plugin), sweeps deterministic seeds, and validates
-//!   every emitted NDJSON trace against a warm Cranelift-compiled `Session`.
-//! - `mode = drive`: closed-loop model-driven testing. Speaks the `spock trace drive` JSON stdio
-//!   protocol (`reset` / `step` / `quit`) to any implementation process, checks every transition
-//!   live, enforces aggregate coverage, and automatically shrinks failing step sequences via
-//!   delta debugging (`ddmin`).
+//! - `mode = dst` (default): deterministic simulation testing. Spawns a persistent DST runtime
+//!   worker (Rust `spock_dst`, QuickJS `spock-dst-js`, Midgard `spock-dst-beam`, any
+//!   `spock-dst-<runtime>` plugin, or built-in runtime fallbacks), sweeps deterministic seeds with
+//!   fault injection, and validates every run against a warm Cranelift-compiled `Session`.
+//! - `mode = drive`: closed-loop model-driven testing. Speaks the JSON stdio driver protocol
+//!   (`reset` / `step` / `quit`) to any implementation process, checks every transition live,
+//!   enforces aggregate coverage, and automatically shrinks failing step sequences via delta
+//!   debugging (`ddmin`).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -37,7 +37,7 @@ pub struct TestArgs {
     /// Only run or list tests targeting this runtime (e.g. `rust`, `js`, `bun`, `beam`, `python`).
     #[arg(long, value_name = "RUNTIME")]
     runtime: Option<String>,
-    /// Only run or list tests with this mode (`trace` or `drive`).
+    /// Only run or list tests with this mode (`dst` or `drive`).
     #[arg(long, value_name = "MODE")]
     mode: Option<String>,
     /// Replay a single deterministic seed (overrides `seeds = N`).
@@ -228,9 +228,9 @@ pub(crate) fn discover_tests(
     color: bool,
 ) -> Result<Vec<DiscoveredTest>, String> {
     if let Some(m) = mode
-        && !matches!(m, "trace" | "drive")
+        && !matches!(m, "dst" | "drive")
     {
-        return Err(format!("unknown --mode `{m}`; expected `trace` or `drive`"));
+        return Err(format!("unknown --mode `{m}`; expected `dst` or `drive`"));
     }
     let files =
         if paths.is_empty() { specs::default_files()? } else { specs::discover_files(paths)? };
@@ -529,7 +529,7 @@ fn run_one(
     let steps = args.steps.unwrap_or(item.test.steps);
 
     match item.test.mode {
-        TestMode::Trace => run_trace_mode(
+        TestMode::Dst => run_dst_mode(
             &spec_str,
             &source,
             &program,
@@ -559,7 +559,7 @@ fn run_one(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_trace_mode(
+fn run_dst_mode(
     spec_str: &str,
     source: &str,
     program: &Program,
@@ -1428,14 +1428,12 @@ fn resolve_launch(
                 args.extend(test.args.iter().cloned());
                 return Ok(LaunchSpec { program: program.into(), args, cwd: Some(project_dir) });
             }
-            if test.runtime == "js" && command_exists("spock-dst-js") {
+            if test.runtime == "js"
+                && let Some(plugin) = find_dst_plugin("js")
+            {
                 let mut args = vec![entry_abs];
                 args.extend(test.args.iter().cloned());
-                return Ok(LaunchSpec {
-                    program: "spock-dst-js".into(),
-                    args,
-                    cwd: Some(project_dir),
-                });
+                return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             let is_ts = entry_abs.ends_with(".ts") || entry_abs.ends_with(".mts");
             if (test.runtime == "bun" || is_ts) && command_exists("bun") {
@@ -1464,14 +1462,10 @@ fn resolve_launch(
                 args.extend(test.args.iter().cloned());
                 return Ok(LaunchSpec { program: py.into(), args, cwd: Some(project_dir) });
             }
-            if command_exists("spock-dst-python") {
+            if let Some(plugin) = find_dst_plugin("python") {
                 let mut args = vec![entry_abs];
                 args.extend(test.args.iter().cloned());
-                return Ok(LaunchSpec {
-                    program: "spock-dst-python".into(),
-                    args,
-                    cwd: Some(project_dir),
-                });
+                return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             Ok(LaunchSpec {
                 program: py.into(),
@@ -1480,14 +1474,10 @@ fn resolve_launch(
             })
         }
         "go" => {
-            if command_exists("spock-dst-go") {
+            if let Some(plugin) = find_dst_plugin("go") {
                 let mut args = vec![test.entry.clone()];
                 args.extend(test.args.iter().cloned());
-                return Ok(LaunchSpec {
-                    program: "spock-dst-go".into(),
-                    args,
-                    cwd: Some(project_dir),
-                });
+                return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             let entry_abs = resolve_entry_path(&project_dir, &test.entry);
             let mut args = vec!["run".into(), entry_abs];
@@ -1495,14 +1485,10 @@ fn resolve_launch(
             Ok(LaunchSpec { program: "go".into(), args, cwd: Some(project_dir) })
         }
         "beam" => {
-            if command_exists("spock-dst-beam") {
+            if let Some(plugin) = find_dst_plugin("beam") {
                 let mut args = vec![test.entry.clone()];
                 args.extend(test.args.iter().cloned());
-                return Ok(LaunchSpec {
-                    program: "spock-dst-beam".into(),
-                    args,
-                    cwd: Some(project_dir),
-                });
+                return Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) });
             }
             Ok(LaunchSpec {
                 program: "mix".into(),
@@ -1518,7 +1504,7 @@ fn resolve_launch(
             })
         }
         other => {
-            let plugin = format!("spock-dst-{other}");
+            let plugin = find_dst_plugin(other).unwrap_or_else(|| format!("spock-dst-{other}"));
             let mut args = vec![test.entry.clone()];
             args.extend(test.args.iter().cloned());
             Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) })
@@ -1562,6 +1548,28 @@ fn resolve_entry_path(project_dir: &Path, entry: &str) -> String {
         return joined.to_string_lossy().into_owned();
     }
     entry.to_owned()
+}
+
+fn find_dst_plugin(runtime: &str) -> Option<String> {
+    let bin_name = if cfg!(windows) {
+        format!("spock-dst-{runtime}.exe")
+    } else {
+        format!("spock-dst-{runtime}")
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for candidate_dir in [Some(dir), dir.parent()].into_iter().flatten() {
+            let path = candidate_dir.join(&bin_name);
+            if path.is_file() {
+                return Some(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if command_exists(&bin_name) {
+        return Some(bin_name);
+    }
+    None
 }
 
 fn command_exists(name: &str) -> bool {
