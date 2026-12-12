@@ -7,31 +7,27 @@ export const V0_17: ReleasePost = {
   prevTag: 'v0.16.0',
   date: '2026-12-12',
   dateLabel: 'Dec. 12, 2026',
-  title: 'Higher-order functions, ghost state, exact rationals, sized floats, and GPU numeric search',
+  title: 'Exact rationals, sized floats, higher-order functions, and ghost state',
   summary:
-    'Spock 0.17.0 expands the language with defunctionalized higher-order functions, generic fn, relational .closure()/.reachable(), non-interfering #field ghost state, Result<T, E> and ?, match guards, struct destructuring, UTF-8 Char/String, sized IEEE/OCP floats (f8..f64), exact Rational numbers, and native Metal GPU acceleration for Rational, f32, f16, and Char — with zero runtime overhead and mechanized Z3/cvc5 soundness proofs.',
+    'Spock 0.17.0 expands what you can model cleanly — adding exact Rational numbers, sized IEEE/OCP floats (f8, f16, f32, f64), UTF-8 text, built-in graph reachability, non-interfering ghost state, higher-order functions, and Metal GPU support for numeric search — while keeping zero runtime overhead.',
   intro: [
-    'Spock 0.17.0 is out. This release makes `.spock` specs dramatically more expressive — adding higher-order functions, generic helpers, graph reachability invariants, non-interfering `#field` proof state, `Result<T, E>` + `?`, `match` guards, struct destructuring, UTF-8 text, sized IEEE/OCP floats (`f8`..`f64`), and exact `Rational` arithmetic — while running **33× to 60× faster** than TLC on rational models, **43× to 45× faster** than Dafny on unbounded rational proofs, and **up to 23.5× faster** on relational reachability, with **0.98× geomean** (no regression) across existing 0.16 specs.',
+    'Spock 0.17.0 is out. Until now, modeling systems that deal in fractions, floating-point math, text protocols, or graph cycles meant reaching for awkward integer workarounds. This release brings those domains directly into `.spock` — along with everyday language tools like higher-order functions, generic helpers, `Result` + `?`, `match` guards, struct destructuring, and proof-only ghost state.',
+    'All of it ships with zero runtime penalty on existing specs (a **0.98× geomean** vs. 0.16 across our regression suite), runs **33× to 60× faster** than TLC on rational models, and speeds up relational reachability by **23.5×**.',
     'If you already have Spock installed, you can upgrade to 0.17.0 with:',
   ],
   installCmd: 'curl -fsSL https://spock.leostera.dev/install.sh | sh',
   sections: [
     {
-      id: 'numbers-text',
-      heading: 'Exact Rational, sized IEEE/OCP floats, UTF-8 text, and Metal GPU support',
+      id: 'rationals',
+      heading: 'Exact fractions with Rational',
       blocks: [
         {
           kind: 'p',
-          text: 'Distributed protocols, financial ledgers, rate limiters, and control loops constantly hit the limits of plain integers: BFT supermajorities (`> 2/3 * n`), basis-point fee splits (`3/1000`), fractional token buckets (`5/3` refill), and floating-point drift or `NaN` bugs. Encoding fractions by hand as `[num, den]` tuples with manual GCD in every action bloats specs and crushes model-checking speed.',
+          text: 'Real systems constantly deal in ratios that integers handle poorly: a Byzantine quorum needs more than `2/3` of nodes, a payment ledger splits a `3/1000` fee across accounts, and a rate limiter refills at `5/3` tokens per tick. In an integer-only model checker, you have to carry `[numerator, denominator]` pairs around by hand and write your own GCD reduction in every action — which makes specs noisy and slows state exploration to a crawl.',
         },
         {
-          kind: 'bullets',
-          items: [
-            '**Exact `Rational`:** Canonical `gcd`-normalized fractions (`Rational::new(1, 3)`, `Rational::from_int(n)`, `n.to_rational()`, exact decimal inference `let half: Rational = 0.5;`, `.num()`, `.den()`, `.abs()`, `.floor()`, `.ceil()`, `.trunc()`, `.round()`, `.is_int()`). Small rationals (`|num| < 2^27`, `den < 2^28`) pack unboxed into a single 64-bit immediate `Word` (`Tag::SmallRat`) with zero heap allocation, spilling seamlessly to arbitrary precision when larger. Encodes directly to linear SMT `Real` (`LIRA`) in Z3/cvc5, with a soundness guard refusing nonlinear `x * x` where `Q != R`.',
-            '**Sized floats (`f8`, `f16`, `f32`, `f64`):** IEEE 754 binary16/32/64 plus OCP FP8 E4M3FN (`f8`) with canonical `NaN`, signed zero (`-0.0 == +0.0`), infinities, IEEE `round_ties_even()`, and SMT `FloatingPoint` support for `f16`/`f32`/`f64` so you can catch real `0.1 × 10` drift and overflow-to-`NaN` bugs.',
-            '**Unicode `Char` and UTF-8 `String`:** Full Unicode scalar values (`\'A\'`, `\'λ\'`, `\'🖖\'`), `.code()`, `.is_ascii()`, `.len_utf8()`, `.chars()`, `String::from_chars(...)`, `.len()`, `.starts_with`, `.ends_with`, `.concat`, `.slice`, and SMT `String` theory support.',
-            '**Native Metal GPU acceleration (`--gpu`):** `Rational`, `f32`, `f16`, and `Char` now run directly on Apple Silicon Metal GPUs with strict IEEE-754 compliance (`fast_math_enabled = false`, bit-level NaN checks, exact `rint()` ties-to-even rounding) and checked 64-bit `(i32, u32)` rational overflow detection that falls back cleanly to CPU rather than wrapping silently.',
-          ],
+          kind: 'p',
+          text: 'Spock 0.17 adds a built-in **`Rational`** type for exact, automatically reduced fractions. You can construct fractions with `Rational::new(2, 3)`, convert integers with `.to_rational()`, or write exact decimal literals like `let half: Rational = 0.5;` — and then add, subtract, multiply, divide, and compare them without rounding errors or manual cross-multiplication.',
         },
         {
           kind: 'code',
@@ -43,8 +39,16 @@ let threshold = Rational::new(2, 3) * n;
 require qa.len().to_rational() > threshold;`,
         },
         {
+          kind: 'p',
+          text: 'Under the hood, small rationals fit directly inside a single 64-bit machine word with zero heap allocation, spilling transparently to arbitrary-precision integers only if a numerator or denominator grows huge. When you run `spock prove` for an unbounded proof, linear rational constraints translate directly to Z3 and cvc5’s real-arithmetic solvers — while safely refusing nonlinear equations like `x * x == 2` where rational and real solutions could diverge.',
+        },
+        {
+          kind: 'p',
+          text: 'On explicit-state search, avoiding manual tuple-and-GCD encoding makes a huge difference. Here is Spock 0.17 compared against TLC on three rational models with exact state parity:',
+        },
+        {
           kind: 'table',
-          caption: 'Track 1 — Explicit-state Rational BFS vs. TLC hand-encoded [num, den] + GCD (Apple M4 Pro, --no-cache, exact parity)',
+          caption: 'Explicit-state Rational BFS vs. TLC hand-encoded [num, den] + GCD (Apple M4 Pro, --no-cache)',
           headers: ['Model', 'Exact states', 'Spock 0.17 (1w)', 'Spock 0.17 (12w)', 'TLC (1w)', 'TLC (12w)', 'Speedup (1w)'],
           numericCols: [1, 2, 3, 4, 5, 6],
           rows: [
@@ -54,8 +58,12 @@ require qa.len().to_rational() > threshold;`,
           ],
         },
         {
+          kind: 'p',
+          text: 'For unbounded inductive invariants — proving conservation laws or capacity bounds for *any* number of steps — `spock prove` discharges the same rational specs in ~22 ms on both Z3 and cvc5:',
+        },
+        {
           kind: 'table',
-          caption: 'Track 2 — Unbounded inductive Rational (LIRA) proofs vs. Dafny real (Apple M4 Pro)',
+          caption: 'Unbounded inductive Rational proofs vs. Dafny real (Apple M4 Pro)',
           headers: ['Model', 'Spock prove (Z3)', 'Spock prove (cvc5)', 'Dafny (real)', 'Raw Z3', 'Spock vs. Dafny'],
           numericCols: [1, 2, 3, 4, 5],
           rows: [
@@ -64,9 +72,27 @@ require qa.len().to_rational() > threshold;`,
             ['3-Way Revenue Split (1/6 + 1/3 + 1/2 = 1)', '21.3 ms', '22.3 ms', '949.8 ms', '7.9 ms', '44.5×'],
           ],
         },
+      ],
+    },
+    {
+      id: 'floats-text-gpu',
+      heading: 'Sized floats (f8, f16, f32, f64), UTF-8 text, and Metal GPU search',
+      blocks: [
+        {
+          kind: 'p',
+          text: 'Sometimes exact math is not what you want — you want to know what real hardware floating-point arithmetic will actually do in production. Spock 0.17 adds four sized float types: **`f8`**, **`f16`**, **`f32`**, and **`f64`**.',
+        },
+        {
+          kind: 'p',
+          text: '`f16`, `f32`, and `f64` match the IEEE 754 binary formats, complete with signed zero (`-0.0 == +0.0`), infinities, ties-to-even rounding, and canonical `NaN`. `f8` matches the OCP FP8 E4M3FN format commonly used in ML quantization. That means you can model control loops, sensor thresholds, or quantized math and let Spock catch real `0.1 × 10` rounding drift or overflow-to-`NaN` bugs — both through explicit search and through SMT floating-point proving (`f16`, `f32`, `f64`).',
+        },
+        {
+          kind: 'p',
+          text: 'Compared against CBMC’s floating-point verifier on three small `f32` models, Spock checks and finds bugs in single-digit milliseconds:',
+        },
         {
           kind: 'table',
-          caption: 'Track 3 — IEEE-754 f32 verification vs. CBMC float (Apple M4 Pro)',
+          caption: 'IEEE-754 f32 verification vs. CBMC float (Apple M4 Pro)',
           headers: ['Model', 'Verdict', 'Spock check (1w)', 'Spock prove (Z3)', 'CBMC (float)', 'Spock vs. CBMC'],
           numericCols: [2, 3, 4, 5],
           rows: [
@@ -74,6 +100,14 @@ require qa.len().to_rational() > threshold;`,
             ['IEEE f32 0.1×10 Drift', 'bug found', '6.8 ms', '—', '42.6 ms', '6.3×'],
             ['IEEE f32 Overflow → NaN', 'bug found', '7.2 ms', '—', '259.2 ms', '36.1×'],
           ],
+        },
+        {
+          kind: 'p',
+          text: 'Specs that model wire formats, route matching, or text protocols also no longer need to encode strings as arrays of integers. Spock 0.17 adds full Unicode **`Char`** (`\'A\'`, `\'λ\'`, `\'🖖\'`) and UTF-8 **`String`** values with standard string operations (slicing, prefix/suffix matching, concatenation, and character iteration), backed by SMT string theory for `spock prove`.',
+        },
+        {
+          kind: 'p',
+          text: 'Finally, `Rational`, `f32`, `f16`, and `Char` now run natively on Apple Silicon Metal GPUs (`--gpu`). The Metal backend disables fast-math shortcuts so `NaN` checks and ties-to-even rounding stay strictly IEEE-754 compliant, and uses checked 64-bit rational arithmetic that falls back cleanly to the CPU if a fraction ever overflows rather than wrapping silently:',
         },
         {
           kind: 'table',
@@ -93,24 +127,27 @@ require qa.len().to_rational() > threshold;`,
     },
     {
       id: 'hofs-generics',
-      heading: 'Higher-order functions, generic fn, and collection combinators',
+      heading: 'Higher-order functions and generic helpers',
       blocks: [
         {
           kind: 'p',
-          text: 'Functions and closures are now first-class values (`fn(A, B) -> R`) backed by whole-program defunctionalization, so every function value has decidable structural equality and hashing across BFS, Cranelift JIT, and SMT. Generic free functions (`fn map_seq<A, B>(...)`) support both turbofish (`id::<Int>`) and two-pass bidirectional type inference.',
+          text: 'As specs grow, you end up writing the same collection checks and transformations over and over — filtering sets of messages, folding sequences of sensor readings, or mapping values across a map. In Spock 0.17, functions and closures (`fn(x) { ... }`) are first-class values, and free functions can be generic (`fn map_seq<A, B>(...)`) with type inference.',
+        },
+        {
+          kind: 'p',
+          text: 'This makes specs much shorter without giving up model-checking guarantees:',
         },
         {
           kind: 'bullets',
           items: [
-            '**Collection HOFs:** `.map`, `.filter`, `.fold`, `.flat_map`, `.find`, `.any`, `.all`, `.count` on `Set<T>` and `Seq<T>`; `.map_values`, `.filter`, `.any`, `.all` on `Map<K, V>`.',
-            '**`Option<T>` & `Result<T, E>` combinators:** `.is_some`, `.is_none`, `.is_ok`, `.is_err`, `.unwrap_or`, `.map`, `.map_err`, `.and_then`, `.filter`.',
-            '**Zero-overhead beta-reduction & fusion:** Literal `fn(...) { ... }` callbacks in `Set`, `Map`, `Seq::{any,all}`, `Option`, and `Result` HOFs inline directly into native comprehensions/quantifiers, and chained `Set::{filter, map, any, all}` on `SetOf` receivers fuse into a single pass with zero intermediate `Set` allocations.',
+            '**Collection combinators everywhere:** `Set`, `Seq`, `Map`, `Option`, and `Result` all support familiar helpers like `.map`, `.filter`, `.fold`, `.any`, `.all`, `.find`, and `.and_then`.',
+            '**Still hashable, comparable, and fast:** The compiler defunctionalizes function values across the whole program so every state remains decidably comparable and hashable for BFS, JIT, and SMT. Literal closures inline directly, and chained `Set` operations fuse into a single pass without allocating intermediate sets.',
           ],
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'examples/generic_pipeline.spock',
+          caption: 'examples/generic_pipeline.spock — generic helpers and collection combinators',
           code: `fn map_seq<A, B>(xs: Seq<A>, f: fn(A) -> B) -> Seq<B> {
     xs.map(f)
 }
@@ -124,20 +161,20 @@ fn within_limits(self) -> Bool {
     },
     {
       id: 'relational',
-      heading: 'Relational & transitive-closure operators on Set<(A, B)>',
+      heading: 'Built-in graph reachability and relations',
       blocks: [
         {
           kind: 'p',
-          text: 'Binary relations stored as `Set<(A, B)>` and `Set<(A, A)>` now support `.domain()`, `.range()`, `.transpose()`, `.join(other)`, `.closure()` (non-reflexive transitive closure), `.rclosure()` (reflexive-transitive closure), and `.reachable(start)` directly — turning hand-written recursive fixpoints into readable one-liners.',
+          text: 'Many distributed-systems invariants are really graph questions: does a lock wait-for graph contain a cycle? Can every node still reach the leader? Previously, expressing transitive closure in a spec meant writing a recursive fixpoint by hand and paying for repeated set unions at every state.',
         },
         {
           kind: 'p',
-          text: 'Under the hood, `.closure()`, `.reachable()`, and `.join()` compile to dedicated native VM/JIT ops (`Op1::RelClosure`, `Op2::RelReachable`, and `Op2::RelJoin`) — executing 64-bit bit-parallel Floyd-Warshall and frontier BFS for graphs up to 64 vertices (with exact BFS fallback for larger graphs) and linear hash-join for relational composition. Rewriting `specs/reachability_test.spock` to use `.reachable()` cuts runtime from **1,072.6 ms down to 45.6 ms (23.5× faster)**.',
+          text: 'In Spock 0.17, any set of pairs (`Set<(A, B)>`) supports built-in relational operators — including `.closure()` and `.rclosure()` for transitive closure, `.reachable(start)` for graph reachability, `.join(other)` for relation composition, plus `.domain()`, `.range()`, and `.transpose()`. Deadlock-freedom over a wait-for graph becomes a three-line invariant:',
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'examples/wait_for_deadlock.spock',
+          caption: 'examples/wait_for_deadlock.spock — checking lock wait-for graphs for cycles',
           code: `fn acyclic_wait_for(self) -> Bool {
     let edges = self.wait_for_graph();
     let tr = edges.closure();
@@ -145,28 +182,40 @@ fn within_limits(self) -> Bool {
         && all (tx, holder) in edges { !(tx in edges.reachable(holder)) }
 }`,
         },
+        {
+          kind: 'p',
+          text: 'Instead of evaluating nested loops in bytecode, `.closure()`, `.reachable()`, and `.join()` compile to dedicated native engine operations — using 64-bit bit-parallel graph traversal for graphs up to 64 vertices (with an exact BFS fallback for larger ones) and a linear hash-join for composition. Switching `specs/reachability_test.spock` from a hand-written fixpoint to `.reachable()` drops runtime from **1,072.6 ms down to 45.6 ms (23.5× faster)**.',
+        },
       ],
     },
     {
       id: 'ghost-fields',
-      heading: 'Non-interfering #field ghost state',
+      heading: 'Ghost state for proofs without changing behavior',
       blocks: [
         {
           kind: 'p',
-          text: 'Prefix any `State` field with `#` (such as `#total_deposited` or `#history`) to declare **ghost / auxiliary proof state**. Spock statically proves non-interference at typecheck time: ghost fields can be read in invariants, constraints, and updates to other ghost fields, but can never influence action guards (`require`, `if`, `match`), choice domains, or observable fields.',
+          text: 'When writing an invariant, you often need to remember history that the real system never stores — like the total amount ever deposited into an escrow, or the set of every message ever sent. If you add that counter as a normal field on `State`, two things go wrong: an action guard could accidentally read it and alter how your protocol behaves, and trace checking breaks because your real implementation never logs proof-only fields.',
+        },
+        {
+          kind: 'p',
+          text: 'Spock 0.17 solves this with **ghost fields**. Prefix any field on `State` with `#` (such as `#total_deposited`), and the typechecker statically proves non-interference: ghost fields can be inspected by invariants and used to update other ghost fields, but can never influence action guards, nondeterministic choices, or observable state.',
+        },
+        {
+          kind: 'p',
+          text: 'Marking proof-only state with `#` gives you three practical benefits:',
         },
         {
           kind: 'bullets',
           items: [
-            '**Explicit everywhere:** Accessed as `self.#field`, updated in `State { ..self, #field: v }`, and bound via `let State { #field, .. } = self;` (binding `field`).',
-            '**Automatic trace evolution:** `spock trace` evolves omitted `#field` values automatically while checking real implementation traces that never log proof-only state.',
-            '**Ghost-aware COI, POR, and SMT:** Cone-of-Influence projection now eliminates unused `#field`s even on liveness, fairness, and symmetry models (pinning non-ghost fields live and guarding ghost-only transitions against introducing stuttering loops), Partial-Order Reduction masks `#field` reads out of Peled C1 enablement closure, and `spock prove` attempts COI-projected SMT proofs first so Z3/cvc5 never encode dead ghost histories.',
+            '**Visually unmistakable:** Ghost fields carry `#` everywhere you declare, read, update, or destructure them (`self.#total_deposited`), so readers immediately know what belongs to the system vs. the proof.',
+            '**Works seamlessly with real traces:** When `spock trace` validates logs from your production code, it automatically evolves omitted `#field` values alongside the trace.',
+            '**Skipped automatically when unused:** Spock’s state-reduction passes (Cone-of-Influence, Partial-Order Reduction, and `spock prove`) automatically drop `#field`s that don’t affect the property being checked — now even on liveness, fairness, and symmetry models.',
           ],
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'examples/escrow_ghost.spock',
+          caption: 'examples/escrow_ghost.spock — proving value conservation with #field ghost state',
           code: `struct State {
     held: Int,
     #total_deposited: Int,
@@ -182,24 +231,28 @@ fn conserved(self) -> Bool {
     },
     {
       id: 'ergonomics',
-      heading: 'Result<T, E>, ?, match guards, and struct destructuring',
+      heading: 'Cleaner validation with Result, ?, match guards, and destructuring',
       blocks: [
         {
           kind: 'p',
-          text: 'Multi-step validation and protocol handlers are now much cleaner without nested `match` pyramids — and compile down to the same tight code as hand-inlined specs:',
+          text: 'Real protocols spend a lot of code validating requests and unpacking state. Previously, chaining several checks meant nesting `match` expressions three or four levels deep.',
+        },
+        {
+          kind: 'p',
+          text: 'Spock 0.17 adds three familiar building blocks that keep multi-step logic flat without slowing down the engine:',
         },
         {
           kind: 'bullets',
           items: [
-            '**Built-in `Result<T, E>` (`Ok`/`Err`) & `?`:** Propagate errors across `Result<T, E>` and `Option<T>` functions (user-defined `type Result` cleanly shadows the built-in). Constructor-destructor `match` deforestation eliminates intermediate `Option`/`Result` heap allocations when matching on constructors returned directly or through `let`/`if`/non-recursive calls.',
-            '**`match` guards (`Pat if cond => expr`):** Arbitrary boolean guards on match arms, with adjacent guard coalescing collapsing `(P if g => a, P => b)` into a single pattern match plus `if g { a } else { b }`.',
-            '**Zero-copy struct destructuring:** `let State { x, y, .. } = self;` and nested struct patterns in `let`, `match`, `require let`, and `fn(...)` parameters keep destructured `State` fields lazy (`Bind::StateField`) so in-place slot updates (`CopyField` + `PutSlot`) still fire directly.',
+            '**Built-in `Result<T, E>` and `?`:** Return `Ok(value)` or `Err(reason)` and propagate errors with `?` (which also works on `Option<T>`). When a `match` immediately unpacks a freshly constructed `Result` or `Option`, the compiler skips allocating the wrapper altogether.',
+            '**`match` guards:** Attach boolean conditions directly to match arms (`Order { subtotal, discount } if discount > subtotal => ...`), with adjacent guarded arms coalescing cleanly into a single pattern match.',
+            '**Struct destructuring:** Unpack fields directly in `let`, `match`, `require let`, and function parameters (`let State { held, .. } = self;`). Destructuring `self` stays zero-copy under the hood so in-place state updates still fire directly.',
           ],
         },
         {
           kind: 'code',
           lang: 'spock',
-          caption: 'examples/order_pipeline.spock',
+          caption: 'examples/order_pipeline.spock — flat validation with Result, ?, guards, and destructuring',
           code: `fn check_discount(o: Order) -> Result<Int, Reject> {
     match o {
         Order { subtotal, discount } if discount < 0 || discount > subtotal => {
@@ -219,11 +272,15 @@ fn net_total(o: Order) -> Result<Int, Reject> {
     },
     {
       id: 'performance',
-      heading: 'Zero-cost abstractions — measured and mechanized',
+      heading: 'Zero-cost abstractions, checked by Z3 and cvc5',
       blocks: [
         {
           kind: 'p',
-          text: 'Every new language feature in 0.17 was benchmarked against unmodified 0.16 specs and backed by mechanized Z3 and cvc5 soundness proofs. Across 14 existing benchmark specs (5.20 million exact states, `--no-cache`, 1 worker), Spock 0.17.0 achieves a **0.981× geomean** vs. 0.16.0 (~2% faster). Rewriting seven real specs in idiomatic 0.17 style yields a **1.005× geomean** on the six algorithmic-equivalent specs and a **23.5× speedup** with `.reachable()`.',
+          text: 'Expressive syntax only helps if you don’t hesitate to use it on large state spaces. Across 14 unmodified benchmark specs from 0.16 (5.20 million exact states, `--no-cache`), Spock 0.17.0 runs slightly faster overall (**0.981× geomean**).',
+        },
+        {
+          kind: 'p',
+          text: 'We also rewrote seven real specs in idiomatic 0.17 style — using HOFs, generic helpers, `match` guards, struct destructuring, ghost fields, `Rational`, and `.reachable()` — and checked exact state parity against their 0.16 versions. The six algorithmically identical specs sit right at **1.005× geomean** (essentially zero overhead), while `.reachable()` is **23.5× faster**:',
         },
         {
           kind: 'table',
@@ -242,7 +299,7 @@ fn net_total(o: Order) -> Result<Int, Reject> {
         },
         {
           kind: 'p',
-          text: 'Every new compiler and runtime optimization is backed by **8 mechanized SMT theorems** discharged by both Z3 and cvc5 (`crates/spock_smt/tests/optimization_proofs.rs`): HOF beta-reduction equivalence, single-arm `__apply` collapse, ghost non-interference & liveness COI stutter guards, linear `Rational` `LIRA` soundness & nonlinear refusal, `SmallRat` `QF_BV`/`QF_NIA` bijection and overflow-free ordering, GPU 64-bit `Rational` XOR overflow guards, and bitset Warshall/BFS equivalence universally quantified over all 65,536 4-vertex graphs.',
+          text: 'Just as we proved 0.16’s state reductions sound in Lean 4, every new optimization in 0.17 is backed by **8 mechanized SMT theorems** verified by both Z3 and cvc5 (`crates/spock_smt/tests/optimization_proofs.rs`). Those proofs cover closure inlining, ghost non-interference and liveness-safe projection, linear rational soundness, unboxed small-rational packing and ordering, GPU 64-bit rational overflow checks, and bit-parallel graph reachability across all 65,536 four-vertex graphs — ensuring no fast path can silently hide a bug.',
         },
       ],
     },
@@ -252,37 +309,41 @@ fn net_total(o: Order) -> Result<Int, Reject> {
       blocks: [
         {
           kind: 'p',
-          text: 'Every new 0.17.0 feature ships with self-contained passing and intentionally failing models in `examples/`:',
+          text: 'If you want to see these features in action — or try Spock for the first time — nine new self-contained specs are ready to run in `examples/`, each with both passing and intentionally failing models:',
         },
         {
           kind: 'bullets',
           items: [
-            '`examples/wait_for_deadlock.spock` — relational `.closure()` and `.reachable()` lock-ordering check.',
-            '`examples/escrow_ghost.spock` — `#field` ghost state conservation and struct destructuring.',
-            '`examples/order_pipeline.spock` — `Result<T, E>`, `?`, `match` guards, and struct destructuring.',
-            '`examples/generic_pipeline.spock` — generic `fn<A, B>`, `fn(...)` closures, and collection HOFs.',
-            '`examples/protocol_frames.spock` — UTF-8 `String`/`Char` headers and `f32` thresholds.',
             '`examples/quorum_rational.spock` — BFT supermajority quorum intersection using exact `Rational` arithmetic.',
-            '`examples/token_bucket_rational.spock` — dual fractional token bucket (`5/3` & `7/4` refill) verified via BFS & `spock prove`.',
+            '`examples/token_bucket_rational.spock` — fractional rate limiter (`5/3` & `7/4` refill) verified with both BFS and `spock prove`.',
             '`examples/fee_split_rational.spock` — basis-point fee split conservation vs. integer rounding dust.',
-            '`examples/fp_drift_vs_rational.spock` — side-by-side IEEE `f32` `0.1 × 10` drift & `f16` overflow-to-`NaN` bugs vs. exact `Rational`.',
+            '`examples/fp_drift_vs_rational.spock` — side-by-side IEEE `f32` `0.1 × 10` drift and `f16` overflow-to-`NaN` bugs vs. exact `Rational`.',
+            '`examples/protocol_frames.spock` — UTF-8 `String`/`Char` headers paired with `f32` thresholds.',
+            '`examples/wait_for_deadlock.spock` — lock-ordering deadlock detection with `.closure()` and `.reachable()`.',
+            '`examples/escrow_ghost.spock` — escrow value conservation using `#field` ghost state and destructuring.',
+            '`examples/order_pipeline.spock` — multi-step validation with `Result<T, E>`, `?`, and `match` guards.',
+            '`examples/generic_pipeline.spock` — generic functions, closures, and collection combinators.',
           ],
         },
       ],
     },
     {
       id: 'upgrading',
-      heading: 'Upgrading to 0.17.0 (automatic migration: |...| → fn(...) { ... })',
+      heading: 'Upgrading to 0.17.0',
       blocks: [
         {
           kind: 'callout',
-          title: 'Single breaking syntax change — auto-migrated by spock fmt',
-          text: 'Spock 0.17.0 replaces legacy `|x| expr` and `|| expr` pipe closures with one uniform `fn(...) { ... }` syntax everywhere (HOFs, `eventually(...)`, `always(...)`, `leads_to(...)`, `weakly_fair(...)`, `strongly_fair(...)`, and `changes(...)`). Run `spock fmt` on your spec directory to rewrite every file automatically before running `spock check`.',
+          title: 'One breaking syntax change — auto-migrated by spock fmt',
+          text: 'To keep closures consistent everywhere, Spock 0.17.0 replaces legacy `|x| expr` and `|| expr` closures with `fn(...) { ... }`. Run `spock fmt` on your specs to migrate every file automatically before running `spock check`.',
+        },
+        {
+          kind: 'p',
+          text: 'Here is what `spock fmt` rewrites for you automatically:',
         },
         {
           kind: 'table',
-          caption: 'Before / after migration cheatsheet',
-          headers: ['0.16 syntax (rejected by spock check)', '0.17 syntax (auto-written by spock fmt)'],
+          caption: 'Closure migration cheatsheet',
+          headers: ['0.16 syntax', '0.17 syntax (auto-written by spock fmt)'],
           rows: [
             ['`eventually(\\|s: State\\| s.done)`', '`eventually(fn(s: State) { s.done })`'],
             ['`weakly_fair(\\|s: State\\| s.step(p))`', '`weakly_fair(fn(s: State) { s.step(p) })`'],
@@ -290,6 +351,10 @@ fn net_total(o: Order) -> Result<Int, Reject> {
             ['`\\|\\| default_value()`', '`fn() { default_value() }`'],
             ['`xs.map(\\|x\\| x * 2)`', '`xs.map(fn(x) { x * 2 })`'],
           ],
+        },
+        {
+          kind: 'p',
+          text: 'To upgrade and migrate an existing project:',
         },
         {
           kind: 'code',
@@ -301,7 +366,7 @@ $ curl -fsSL https://spock.leostera.dev/install.sh | sh
 $ cargo install --locked spock-cli --version 0.17.0
 $ npm install -D spock-cli@0.17.0
 
-# Auto-migrate legacy |...| closures and verify
+# Auto-migrate legacy |...| closures and check your specs
 $ spock fmt spec/ examples/
 $ spock check spec/`,
         },
