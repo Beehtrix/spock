@@ -1,0 +1,231 @@
+//! `spock daemon`: manage the local `spockd` JSON-RPC 2.0 daemon.
+
+use std::{path::PathBuf, process::ExitCode};
+
+use serde_json::json;
+use spock_cli::daemon::{
+    client::Client,
+    default_socket_path,
+    protocol::{PingInfo, StatusInfo, WatchParams, WatchResult},
+    server::{self, ServeOptions},
+};
+
+#[derive(clap::Args)]
+pub struct DaemonArgs {
+    /// Override the `spockd` Unix domain socket path.
+    #[arg(long, global = true, value_name = "PATH")]
+    socket: Option<PathBuf>,
+
+    /// Emit JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: DaemonCmd,
+}
+
+#[derive(clap::Subcommand)]
+enum DaemonCmd {
+    /// Start `spockd` in the background (idempotent if already running).
+    Start {
+        /// Directories or `.spock` files to watch and pre-warm immediately.
+        #[arg(long = "watch", value_name = "PATH")]
+        watch: Vec<PathBuf>,
+    },
+    /// Stop a running `spockd` daemon gracefully.
+    Stop,
+    /// Show daemon status, warm JIT cache, watched directories, active sessions, and violations.
+    Status,
+    /// Register a directory or `.spock` file with `spockd` for live pre-warming on save.
+    Watch {
+        /// Path to a `.spock` file or directory.
+        path: PathBuf,
+    },
+    /// Run `spockd` in the foreground (on Unix domain socket or `--stdio`).
+    Serve {
+        /// Serve JSON-RPC 2.0 over stdin/stdout instead of a Unix domain socket.
+        #[arg(long)]
+        stdio: bool,
+        /// Auto-exit after N seconds of inactivity (0 = run until stopped).
+        #[arg(long, default_value_t = 0)]
+        idle_secs: u64,
+        /// Initial paths to watch and pre-warm.
+        #[arg(long = "watch", value_name = "PATH")]
+        watch: Vec<PathBuf>,
+    },
+}
+
+pub fn run(args: DaemonArgs) -> ExitCode {
+    let socket = args.socket.unwrap_or_else(default_socket_path);
+    match args.cmd {
+        DaemonCmd::Start { watch } => {
+            let mut client = match Client::connect_or_start(Some(&socket)) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("spock daemon start: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let ping: PingInfo = match client.call("ping", &json!({})) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("spock daemon start: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut watched = Vec::new();
+            for p in watch {
+                let res: Result<WatchResult, String> =
+                    client.call("watch.add", &WatchParams { path: p.display().to_string() });
+                match res {
+                    Ok(w) => watched.push(w),
+                    Err(err) => eprintln!("spock daemon watch {}: {err}", p.display()),
+                }
+            }
+            if args.json {
+                println!(
+                    "{}",
+                    json!({
+                        "status": "running",
+                        "version": ping.version,
+                        "pid": ping.pid,
+                        "socket": socket.display().to_string(),
+                        "watched": watched,
+                    })
+                );
+            } else {
+                println!(
+                    "spockd {} running (pid {}, socket {})",
+                    ping.version,
+                    ping.pid,
+                    socket.display()
+                );
+                for w in watched {
+                    println!("  watching {} ({} model(s) pre-warmed)", w.path, w.prewarmed);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        DaemonCmd::Stop => {
+            let mut client = match Client::connect(Some(&socket)) {
+                Ok(c) => c,
+                Err(_) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            json!({ "status": "not_running", "socket": socket.display().to_string() })
+                        );
+                    } else {
+                        println!("spockd is not running ({})", socket.display());
+                    }
+                    return ExitCode::SUCCESS;
+                }
+            };
+            let _: Result<serde_json::Value, _> = client.call("shutdown", &json!({}));
+            if args.json {
+                println!(
+                    "{}",
+                    json!({ "status": "stopped", "socket": socket.display().to_string() })
+                );
+            } else {
+                println!("spockd stopped ({})", socket.display());
+            }
+            ExitCode::SUCCESS
+        }
+        DaemonCmd::Status => {
+            let mut client = match Client::connect(Some(&socket)) {
+                Ok(c) => c,
+                Err(err) => {
+                    if args.json {
+                        println!(
+                            "{}",
+                            json!({ "running": false, "socket": socket.display().to_string(), "error": err })
+                        );
+                    } else {
+                        println!("spockd is not running ({})", socket.display());
+                    }
+                    return ExitCode::FAILURE;
+                }
+            };
+            let info: StatusInfo = match client.call("status", &json!({})) {
+                Ok(i) => i,
+                Err(err) => {
+                    eprintln!("spock daemon status: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info).expect("status JSON"));
+            } else {
+                println!(
+                    "spockd {}  pid={}  uptime={}ms  requests={}  prewarmed={}",
+                    info.version,
+                    info.pid,
+                    info.uptime_ms,
+                    info.requests_served,
+                    info.prewarmed_count
+                );
+                println!("  socket: {}", info.socket);
+                println!(
+                    "  cache: {} warm model(s), {} watched dir(s), {} active session(s)",
+                    info.cached_models.len(),
+                    info.watched_dirs.len(),
+                    info.active_sessions
+                );
+                for m in &info.cached_models {
+                    println!(
+                        "    - {} [{}]  hits={}  compile={:.1}ms",
+                        m.spec, m.model, m.hits, m.compile_ms
+                    );
+                }
+                if !info.recent_violations.is_empty() {
+                    println!("  recent violations ({}):", info.recent_violations.len());
+                    for v in info.recent_violations.iter().rev().take(5) {
+                        println!(
+                            "    #{} [{}] {} ({}): {}",
+                            v.id, v.source, v.spec, v.model, v.outcome
+                        );
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        DaemonCmd::Watch { path } => {
+            let mut client = match Client::connect_or_start(Some(&socket)) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("spock daemon watch: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let res: WatchResult =
+                match client.call("watch.add", &WatchParams { path: path.display().to_string() }) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        eprintln!("spock daemon watch: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&res).expect("watch JSON"));
+            } else {
+                println!(
+                    "watching {} ({} model(s) pre-warmed, {} dir(s) watched)",
+                    res.path, res.prewarmed, res.watched_dirs
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        DaemonCmd::Serve { stdio, idle_secs, watch } => {
+            let opts = ServeOptions { socket, idle_timeout_secs: idle_secs, initial_watch: watch };
+            let res = if stdio { server::serve_stdio(opts) } else { server::serve_unix(opts) };
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("spockd: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
+}

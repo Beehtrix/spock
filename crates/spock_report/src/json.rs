@@ -77,6 +77,9 @@ fn state_field_paths(program: &Program) -> Vec<String> {
             && !fields.is_empty()
         {
             for f in fields {
+                if f.is_ghost() {
+                    continue;
+                }
                 let path =
                     if prefix.is_empty() { f.name.clone() } else { format!("{prefix}.{}", f.name) };
                 walk(program, f.ty, &path, out);
@@ -90,6 +93,9 @@ fn state_field_paths(program: &Program) -> Vec<String> {
     let mut out = Vec::new();
     if let TypeDefKind::Struct(fields) = &program.def(program.state).kind {
         for f in fields {
+            if f.is_ghost() {
+                continue;
+            }
             walk(program, f.ty, &f.name, &mut out);
         }
     }
@@ -726,6 +732,56 @@ impl Serialize for Fields<'_> {
 /// Encode a concrete value with the existing trace wire format, including typed words.
 pub fn value_json(program: &Program, value: &Value) -> serde_json::Value {
     serde_json::to_value(JsonValue { program, value }).expect("a value is JSON")
+}
+
+/// Encode a concrete [`State`] as a JSON object mapping each `State` field name to its wire value.
+/// When `include_ghost` is false, `#field` ghost state fields are omitted so generated traces
+/// match real-world implementation observations.
+pub fn state_json(
+    program: &Program,
+    state: &spock_engine::State,
+    include_ghost: bool,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (field, value) in program.state_fields().iter().zip(&state.fields) {
+        if field.is_ghost() && !include_ghost {
+            continue;
+        }
+        map.insert(field.name.clone(), value_json(program, value));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Encode a single trace event (`{"action": ..., "args": [...], "state": {...}}`) in Spock's
+/// canonical NDJSON trace format (RFD0008).
+pub fn trace_event_json(
+    program: &Program,
+    state: &spock_engine::State,
+    include_ghost: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    if let Some(action_id) = state.action {
+        let name = program
+            .actions
+            .get(action_id.index())
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| format!("action_{}", action_id.0));
+        obj.insert("action".into(), serde_json::Value::String(name));
+        if !state.args.is_empty() {
+            let args: Vec<serde_json::Value> =
+                state.args.iter().map(|v| value_json(program, v)).collect();
+            obj.insert("args".into(), serde_json::Value::Array(args));
+        }
+    } else {
+        let init_name = program
+            .actions
+            .get(program.model.init.index())
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "init".into());
+        obj.insert("action".into(), serde_json::Value::String(init_name));
+    }
+    obj.insert("state".into(), state_json(program, state, include_ghost));
+    serde_json::Value::Object(obj)
 }
 
 struct JsonValue<'a> {

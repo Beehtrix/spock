@@ -5,9 +5,11 @@
 //! conformance by model expectations.
 
 mod config;
+mod daemon_cmd;
 mod fmt_cmd;
 mod generate;
 mod init_cmd;
+mod mcp_cmd;
 mod proof_progress;
 mod prove;
 mod source;
@@ -60,15 +62,16 @@ enum Command {
     /// Reports actual obligations, CTIs and unchecked requirements, and assesses each model's
     /// expectation. --ignore-expect preserves raw proof outcome exits.
     Prove(prove::ProveArgs),
-    /// Check a trace of a system's run against a model of a `.spock` file (RFD0008).
+    /// Check, generate, or interactively drive implementation traces against a `.spock` model.
     ///
-    /// The trace is JSON lines, as `spock check --json` writes a behavior's steps, or a
-    /// behavior as `spock check` prints one. What a state of the trace leaves out is unknown,
-    /// and so is `_` (`null` in JSON). The exit code is 0 when a behavior of the model matches
-    /// the trace, 12 or 13 when one does and an invariant or a property fails on it, 14 when
-    /// none does, 16 when it matches but misses a coverage gate, and 150 for an error in the
-    /// spec or the trace, or while checking it.
+    /// Subcommands: `check` (also accepted directly as `spock trace <spec> <trace>`),
+    /// `gen` (generate concrete valid NDJSON traces), and `drive` (model-driven testing of any
+    /// implementation process over JSON stdio, with automatic counterexample shrinking).
     Trace(trace::TraceArgs),
+    /// Manage the local `spockd` daemon (warm JIT cache, file-watching pre-warmer, live sessions).
+    Daemon(daemon_cmd::DaemonArgs),
+    /// Serve the Model Context Protocol (MCP) over stdio, backed by `spockd`.
+    Mcp(mcp_cmd::McpArgs),
     /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
     Types(types_cmd::TypesArgs),
     /// Discover model-derived test opportunities; search explicitly or select one ID.
@@ -156,6 +159,8 @@ fn main() -> ExitCode {
         Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
+        Some(Command::Daemon(args)) => daemon_cmd::run(args),
+        Some(Command::Mcp(args)) => mcp_cmd::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
         Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test { .. }) => removed_test(),

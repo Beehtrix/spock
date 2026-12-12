@@ -10,13 +10,25 @@ categories = ["development-tools", "command-line-utilities"]
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "spock_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "spock"
 path = "src/main.rs"
 
+[[bin]]
+name = "spockd"
+path = "src/bin/spockd.rs"
+
 [dependencies]
+blake3 = { workspace = true }
 clap = { workspace = true }
 indicatif = { workspace = true }
+jsonrpc-core = "18"
+notify = "8.2"
+rmcp = { version = "3.13", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 spock_cache = { workspace = true }
 spock_check = { workspace = true }
 spock_engine = { workspace = true }
@@ -30,4 +42,8 @@ spock_types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
 toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

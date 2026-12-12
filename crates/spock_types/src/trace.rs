@@ -56,6 +56,21 @@ pub fn trace(program: &Program, path: &str, text: &str) -> Result<Trace, Vec<Dia
     Err(errors.into_iter().map(|d| d.in_file(path)).collect())
 }
 
+/// Reads a single JSON trace event line in explicit initial (`initial == true`) or step
+/// (`initial == false`) context for live/streaming sessions (e.g. `spockd` `session.push`).
+pub fn trace_json_event(
+    program: &Program,
+    path: &str,
+    text: &str,
+    line_number: u32,
+    initial: bool,
+) -> Result<Event, Diagnostic> {
+    let trimmed = text.trim();
+    let line = Line { text: trimmed, at: 0, number: line_number };
+    let reader = Reader { program };
+    reader.json_line(&line, initial).map_err(|d| d.in_file(path))
+}
+
 /// A line of a trace, trimmed, and where it is.
 struct Line<'t> {
     text: &'t str,
