@@ -23,6 +23,7 @@ function renderHtml(p: {
   title: string;
   summary: string;
 }): string {
+  const titleSize = p.title.length <= 66 ? 58 : p.title.length <= 78 ? 51 : 45;
   return `<!doctype html>
 <html>
 <head>
@@ -86,15 +87,16 @@ function renderHtml(p: {
     font-weight: 600;
   }
   .middle {
-    max-width: 980px;
+    max-width: 1032px;
   }
   h1 {
     font-family: 'Bricolage', sans-serif;
-    font-size: 62px;
+    font-size: ${titleSize}px;
     font-weight: 700;
-    line-height: 1.08;
+    line-height: 1.1;
     letter-spacing: -0.032em;
     color: #0f1a1d;
+    text-wrap: balance;
   }
   .summary {
     margin-top: 24px;
