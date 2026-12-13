@@ -2964,6 +2964,7 @@ impl<'a> Emitter<'a> {
             }
         } else if let Some(exp_ty) = expected
             && !matches!(exp_ty, Ty::Unknown(_) | Ty::Sum(_) | Ty::Option(_))
+            && !raw.starts_with(&format!("(choose _fv: {}", exp_ty.render()))
             && let Some(Ty::Sum(sn)) = self.guess_expr_ty(expr, scope)
             && let Some((ctor, vty)) = self.env.find_sum_variant(&sn, exp_ty)
         {
@@ -2994,7 +2995,7 @@ impl<'a> Emitter<'a> {
 
         // Auto-wrap plain value into `Some(v)` when expected type is `Option<T>` and expr isn't
         // already `None` or an `Option<T>` variable!
-        if let Some(Ty::Option(_)) = expected {
+        if let Some(Ty::Option(opt_inner)) = expected {
             let already_option = matches!(&expr.kind, ExprKind::Ident(n) if self.env.sentinels.contains_key(n))
                 || matches!(&expr.kind, ExprKind::Ident(n) if matches!(scope.local_tys.get(n), Some(Ty::Option(_))))
                 || matches!(&expr.kind, ExprKind::Ident(n) if matches!(self.env.vars.get(n), Some(Ty::Option(_))))
@@ -3005,6 +3006,14 @@ impl<'a> Emitter<'a> {
                 || raw == "None"
                 || raw.starts_with("Some(");
             if !already_option {
+                if let Ty::Sum(sum_name) = opt_inner.as_ref()
+                    && let Some(got_ty) = self.guess_expr_ty(expr, scope)
+                    && !matches!(got_ty, Ty::Sum(_))
+                    && let Some((ctor, _)) = self.env.find_sum_variant(sum_name, &got_ty)
+                {
+                    let fq = self.env.format_ctor(sum_name, &ctor);
+                    return format!("Some({fq} {{ val: {raw} }})");
+                }
                 return format!("Some({raw})");
             }
         } else if let Some(exp_ty) = expected
@@ -4101,11 +4110,28 @@ impl<'a> Emitter<'a> {
                             .collect();
                         return format!("(match {b} {{ {} }})", arms.join(", "));
                     }
-                    if let Some(fty) = te
+                    let field_tys: Vec<&Ty> = te
                         .variants
                         .iter()
-                        .find_map(|v| v.fields.iter().find(|(k, _)| k == field).map(|(_, t)| t))
-                    {
+                        .filter_map(|v| v.fields.iter().find(|(k, _)| k == field).map(|(_, t)| t))
+                        .collect();
+                    let best_fty = field_tys
+                        .iter()
+                        .copied()
+                        .find(|t| matches!(t, Ty::Sum(_)))
+                        .or_else(|| field_tys.first().copied());
+                    if let Some(fty) = best_fty {
+                        let lift_field = |vft: &Ty| -> String {
+                            if let Ty::Sum(sn) = fty
+                                && vft != fty
+                                && let Some((sc, _)) = self.env.find_sum_variant(sn, vft)
+                            {
+                                let fq = self.env.format_ctor(sn, &sc);
+                                format!("{fq} {{ val: {sp_f} }}")
+                            } else {
+                                sp_f.clone()
+                            }
+                        };
                         if matches!(fty, Ty::Option(_) | Ty::Int | Ty::Nat | Ty::Bool) {
                             let default_val = match fty {
                                 Ty::Option(_) => "None",
@@ -4115,29 +4141,62 @@ impl<'a> Emitter<'a> {
                             let mut arms: Vec<String> = te
                                 .variants
                                 .iter()
-                                .filter(|v| v.fields.iter().any(|(k, _)| k == field))
-                                .map(|v| {
+                                .filter_map(|v| {
+                                    let (_, vft) = v.fields.iter().find(|(k, _)| k == field)?;
                                     let ctor = self.env.format_ctor(&te.name, &v.ctor_name);
-                                    format!("{ctor} {{ {sp_f}, .. }} => {sp_f}")
+                                    Some(format!("{ctor} {{ {sp_f}, .. }} => {}", lift_field(vft)))
                                 })
                                 .collect();
                             arms.push(format!("_ => {default_val}"));
                             return format!("(match {b} {{ {} }})", arms.join(", "));
                         }
                         if fty.is_finite_type(self.env) {
+                            // If caller explicitly expects a concrete member of a `Ty::Sum` field
+                            // (e.g. `expected = Values` on `m.value: ValueVal` in FastPaxos),
+                            // choose `_fv` directly at `exp_ty` and wrap `_fv` on Sum variants!
+                            let (choose_ty, target_sum_ctor): (&Ty, Option<(String, String)>) =
+                                if let (Ty::Sum(sn), Some(raw_exp)) = (fty, expected)
+                                    && let exp_ty = match raw_exp {
+                                        Ty::Option(inn) => inn.as_ref(),
+                                        other => other,
+                                    }
+                                    && exp_ty != fty
+                                    && exp_ty.is_finite_type(self.env)
+                                    && let Some((sc, _)) = self.env.find_sum_variant(sn, exp_ty)
+                                {
+                                    (exp_ty, Some((sn.clone(), sc)))
+                                } else {
+                                    (fty, None)
+                                };
                             let mut arms: Vec<String> = te
                                 .variants
                                 .iter()
-                                .filter(|v| v.fields.iter().any(|(k, _)| k == field))
-                                .map(|v| {
+                                .filter_map(|v| {
+                                    let (_, vft) = v.fields.iter().find(|(k, _)| k == field)?;
                                     let ctor = self.env.format_ctor(&te.name, &v.ctor_name);
-                                    format!("{ctor} {{ {sp_f}, .. }} => {sp_f} == _fv")
+                                    if let Some((ref sn, ref sc)) = target_sum_ctor {
+                                        if vft == fty {
+                                            let fq = self.env.format_ctor(sn, sc);
+                                            Some(format!(
+                                                "{ctor} {{ {sp_f}, .. }} => {sp_f} == {fq} {{ val: _fv }}"
+                                            ))
+                                        } else if vft == choose_ty {
+                                            Some(format!("{ctor} {{ {sp_f}, .. }} => {sp_f} == _fv"))
+                                        } else {
+                                            Some(format!("{ctor} {{ .. }} => false"))
+                                        }
+                                    } else {
+                                        Some(format!(
+                                            "{ctor} {{ {sp_f}, .. }} => {} == _fv",
+                                            lift_field(vft)
+                                        ))
+                                    }
                                 })
                                 .collect();
                             arms.push("_ => false".into());
                             return format!(
                                 "(choose _fv: {} {{ match {b} {{ {} }} }})",
-                                fty.render(),
+                                choose_ty.render(),
                                 arms.join(", ")
                             );
                         }
@@ -4556,6 +4615,13 @@ impl<'a> Emitter<'a> {
                     && let Some((ctor, _)) = self.env.find_sum_variant(&sn, et)
                 {
                     let l = self.emit_expr(lhs, scope, None);
+                    if is_opt && l == "None" {
+                        return if matches!(op, InfixOp::NotIn) {
+                            "true".into()
+                        } else {
+                            "false".into()
+                        };
+                    }
                     let r = self.emit_set_value(rhs, scope);
                     let fq = self.env.format_ctor(&sn, &ctor);
                     let check = if is_opt {
@@ -4683,6 +4749,28 @@ impl<'a> Emitter<'a> {
             }
             let r = self.emit_expr(rhs, scope, Some(&Ty::Int));
             return format!("{l}..={r}");
+        }
+
+        // Disjoint Atom types compared for equality/inequality (e.g. `cur_ptr == Other` where
+        // `cur_ptr: Option<NODE>` and `Other: NODEExtra`) -> statically false / true!
+        if matches!(op, InfixOp::Eq | InfixOp::Neq) {
+            fn atom_of(t: &Option<Ty>) -> Option<&str> {
+                match t {
+                    Some(Ty::Atom(a)) => Some(a.as_str()),
+                    Some(Ty::Option(inn)) => match inn.as_ref() {
+                        Ty::Atom(a) => Some(a.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            let lt = self.guess_expr_ty(lhs, scope);
+            let rt = self.guess_expr_ty(rhs, scope);
+            if let (Some(la), Some(ra)) = (atom_of(&lt), atom_of(&rt))
+                && la != ra
+            {
+                return if matches!(op, InfixOp::Neq) { "true".into() } else { "false".into() };
+            }
         }
 
         // `A \cap B = {}` when `A` and `B` are distinct Atom types -> statically disjoint (`true`)!
@@ -4982,6 +5070,29 @@ impl<'a> Emitter<'a> {
         }
 
         if matches!(op, InfixOp::In | InfixOp::NotIn) {
+            // Disjoint Atom membership (e.g. `any \notin Values \cup {none}` where
+            // `any: ValuesExtra` and `Values \cup {none}: Set<Option<Values>>`) -> statically disjoint!
+            if let Some(Ty::Atom(la)) = self.guess_expr_ty(lhs, scope)
+                && let Some(Ty::Set(rhs_el)) = self.guess_expr_ty(rhs, scope)
+            {
+                let ra = match rhs_el.as_ref() {
+                    Ty::Atom(b) => Some(b.as_str()),
+                    Ty::Option(inn) => match inn.as_ref() {
+                        Ty::Atom(b) => Some(b.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(rb) = ra
+                    && la != rb
+                {
+                    return if matches!(op, InfixOp::NotIn) {
+                        "true".into()
+                    } else {
+                        "false".into()
+                    };
+                }
+            }
             // `None \notin S` / `Other \notin NODE` when LHS is a sentinel or disjoint bare model value
             // and `S` is a non-Option set -> statically disjoint!
             if let ExprKind::Ident(sn) = &lhs.kind

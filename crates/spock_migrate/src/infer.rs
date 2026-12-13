@@ -665,6 +665,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                     | "NIL"
                     | "NoVal"
                     | "NoValue"
+                    | "NoData"
                     | "NoNode"
                     | "NoPrnt"
                     | "NoParent"
@@ -2159,7 +2160,7 @@ fn type_from_set_expr(
                         Ty::TaggedEnum(_) | Ty::Struct(_) | Ty::Sum(_)
                     ) | (Ty::Alias(_) | Ty::Range { .. } | Ty::Int | Ty::Nat, Ty::Atom(_))
                         | (Ty::Atom(_), Ty::Alias(_) | Ty::Range { .. } | Ty::Int | Ty::Nat)
-                )
+                ) || matches!((a, b), (Ty::Atom(x), Ty::Atom(y)) if x != y)
             };
             if is_heterogeneous_pair(&lt, &rt) {
                 return find_or_create_sum_type(&lt, &rt, hint_name, env);
@@ -2254,6 +2255,12 @@ fn type_from_set_expr(
                 && matches!(first.kind, ExprKind::Bool(_))
             {
                 return Ty::Bool;
+            }
+            if let Some(ExprKind::Ident(n)) = items.first().map(|e| &e.kind)
+                && let Some(ci) = env.consts.get(n)
+                && !matches!(ci.ty, Ty::Var(_) | Ty::Unknown(_))
+            {
+                return ci.ty.clone();
             }
             solver.fresh()
         }
@@ -2364,9 +2371,14 @@ fn try_option_cup(
             if !non_sentinels.is_empty() {
                 for ns in &non_sentinels {
                     if let ExprKind::Ident(kn) = &ns.kind
-                        && let Some(ci) = env.consts.get(kn)
+                        && let Some(ci_ty) = env.consts.get(kn).map(|c| c.ty.clone())
                     {
-                        inner = solver.unify(&inner, &ci.ty);
+                        let resolved_in = solver.resolve(&inner);
+                        if matches!((&resolved_in, &ci_ty), (Ty::Atom(a), Ty::Atom(b)) if a != b) {
+                            inner = find_or_create_sum_type(&resolved_in, &ci_ty, &sname, env);
+                        } else {
+                            inner = solver.unify(&inner, &ci_ty);
+                        }
                     }
                 }
             }
@@ -4133,11 +4145,88 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
         walk_mv(&a.expr, &bare_mvs, env, &mut mv_sets, &mut atom_attachments);
     }
 
+    // Collect atom-set names declared symmetric in `.cfg` (`SYMMETRY Symmetry == Permutations(NODE)`):
+    // NEVER merge fixed sentinel model values (like `Other` or `any`) into a symmetric atom type,
+    // because Spock's `symmetry = [T]` permutes all atoms of `T`! Instead keep `T` pure (preserving
+    // `symmetry = [T]`) and put the extra fixed model values in a separate non-symmetric `AtomType`
+    // (`{T}Extra`), so `T \cup {Other}` lowers to a disjoint `Ty::Sum(T | TExtra)`.
+    let mut sym_tla_sets: HashSet<String> = HashSet::new();
+    if let Some(sym_op) = &cfg.symmetry
+        && let Some(sdef) = module.defs.iter().find(|d| d.name == *sym_op)
+    {
+        fn collect_perm_args(e: &Expr, env: &TypeEnv, out: &mut HashSet<String>) {
+            match &e.kind {
+                ExprKind::Apply { callee, args } => {
+                    if let ExprKind::Ident(f) = &callee.kind
+                        && f == "Permutations"
+                        && args.len() == 1
+                        && let ExprKind::Ident(arg) = &args[0].kind
+                    {
+                        let base = env
+                            .cfg_overrides
+                            .iter()
+                            .find_map(|(k, v)| if v == arg { Some(k.as_str()) } else { None })
+                            .unwrap_or(arg.as_str());
+                        out.insert(base.to_string());
+                    }
+                }
+                ExprKind::Infix(InfixOp::Cup, a, b) => {
+                    collect_perm_args(a, env, out);
+                    collect_perm_args(b, env, out);
+                }
+                _ => {}
+            }
+        }
+        collect_perm_args(&sdef.body, env, &mut sym_tla_sets);
+    }
+
     // 1. Handle bare model values unioned with an existing AtomType (e.g. `NODE \cup {Other}`):
-    //    promote `NODE` to a `const NODE: Set<NodeAtom> = {n1, n2}` and `const OTHER: NodeAtom = other`
-    //    under a unified `type NodeAtom = {n1, n2, other}`.
+    //    For symmetric atom types, keep the symmetric type pure and give the extras their own
+    //    non-symmetric `{Name}Extra` atom type; otherwise promote to a unified `{Name}Atom`.
     let mut attached_mvs: HashSet<String> = HashSet::new();
     for (atom_tla, extras) in atom_attachments {
+        if sym_tla_sets.contains(&atom_tla)
+            && let Some(orig_info) = env.atom_types.get(&atom_tla).cloned()
+        {
+            let extra_name = format!("{}Extra", orig_info.spock_name);
+            let mut extra_atoms = Vec::new();
+            for ex in &extras {
+                attached_mvs.insert(ex.clone());
+                if let Some(mv) = bare_mvs.get(ex) {
+                    let spock_const = to_const_name(ex);
+                    let atom_ident = if spock_const == *mv {
+                        format!("{}_atom", mv.to_lowercase())
+                    } else {
+                        mv.clone()
+                    };
+                    if !extra_atoms.contains(&atom_ident) {
+                        extra_atoms.push(atom_ident.clone());
+                    }
+                    env.atom_members.insert(atom_ident.clone(), extra_name.clone());
+                    env.consts.insert(
+                        ex.clone(),
+                        ConstInfo {
+                            tla_name: ex.clone(),
+                            spock_name: spock_const,
+                            ty: Ty::Atom(extra_name.clone()),
+                            derived_expr: None,
+                            model_value: Some(atom_ident),
+                        },
+                    );
+                }
+            }
+            if !extra_atoms.is_empty() {
+                env.atom_types.insert(
+                    extra_name.clone(),
+                    AtomTypeInfo {
+                        tla_name: extra_name.clone(),
+                        spock_name: extra_name,
+                        model_atoms: extra_atoms,
+                    },
+                );
+            }
+            continue;
+        }
         let Some(orig_info) = env.atom_types.remove(&atom_tla) else { continue };
         let unified_name = format!("{}Atom", orig_info.spock_name);
         let mut all_atoms = orig_info.model_atoms.clone();
