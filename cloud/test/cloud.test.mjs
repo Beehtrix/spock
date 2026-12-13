@@ -418,6 +418,61 @@ export function run(ctx) {
     }).then((r) => r.json());
     assert.deepEqual(checkSnap.present, [fakeSnapId]);
     assert.deepEqual(checkSnap.missing, ["0".repeat(64)]);
+
+    // 4. Tar bundle extraction (`extract: true`) + traversal rejection
+    function makeTarEntry(name, content) {
+      const data = Buffer.from(content, "utf8");
+      const header = Buffer.alloc(512, 0);
+      Buffer.from(name, "utf8").copy(header, 0, 0, Math.min(100, Buffer.byteLength(name)));
+      Buffer.from("0000644\0").copy(header, 100);
+      Buffer.from("0000000\0").copy(header, 108);
+      Buffer.from("0000000\0").copy(header, 116);
+      Buffer.from(data.length.toString(8).padStart(11, "0") + "\0").copy(header, 124);
+      Buffer.from("00000000000\0").copy(header, 136);
+      header.fill(0x20, 148, 156);
+      header[156] = 48; // '0' regular file
+      Buffer.from("ustar\0").copy(header, 257);
+      Buffer.from("00").copy(header, 263);
+      let cksum = 0;
+      for (let i = 0; i < 512; i++) cksum += header[i];
+      Buffer.from(cksum.toString(8).padStart(6, "0") + "\0 ").copy(header, 148);
+      const pad = Buffer.alloc((512 - (data.length % 512)) % 512, 0);
+      return Buffer.concat([header, data, pad]);
+    }
+    const tarBuf = Buffer.concat([
+      makeTarEntry("bundled/counter.spock", specSource),
+      Buffer.alloc(1024, 0),
+    ]);
+    const tarHash = createHash("sha256").update(tarBuf).digest("hex");
+    const putTar = await fetch(`${baseUrl}/internal/artifacts/${tarHash}`, {
+      method: "PUT",
+      body: tarBuf,
+    });
+    assert.equal(putTar.status, 200);
+    const bundledCheck = await fetch(`${baseUrl}/internal/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        files: [{ path: ".", hash: tarHash, extract: true }],
+        paths: ["bundled/counter.spock"],
+        json: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(bundledCheck.exit_code, 0, bundledCheck.stderr);
+
+    // Malicious traversal inside tar must be rejected with 400
+    const badTarBuf = Buffer.concat([makeTarEntry("../escape.txt", "nope"), Buffer.alloc(1024, 0)]);
+    const badTarHash = createHash("sha256").update(badTarBuf).digest("hex");
+    await fetch(`${baseUrl}/internal/artifacts/${badTarHash}`, { method: "PUT", body: badTarBuf });
+    const badTarRes = await fetch(`${baseUrl}/internal/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        files: [{ path: ".", hash: badTarHash, extract: true }],
+        paths: ["spec.spock"],
+      }),
+    });
+    assert.equal(badTarRes.status, 400);
   });
 });
 
@@ -445,6 +500,22 @@ describe("KeystoneDB storage: artifacts, jobs, logs, tokens, snapshots", () => {
     assert.ok(loaded);
     assert.equal(loaded.byteLength, big.byteLength);
     assert.equal(await sha256Hex(loaded), bigHash);
+
+    // R2-backed large artifact metadata
+    const r2Hash = "d".repeat(64);
+    const r2Saved = await storage.putArtifactR2Meta(
+      r2Hash,
+      "wasm",
+      "ruby.wasm",
+      33 * 1024 * 1024,
+      `artifacts/${r2Hash}`,
+    );
+    assert.equal(r2Saved.storage, "r2");
+    assert.equal(await storage.hasArtifact(r2Hash), true);
+    const r2Meta = await storage.getArtifactMeta(r2Hash);
+    assert.equal(r2Meta?.storage, "r2");
+    assert.equal(r2Meta?.r2Key, `artifacts/${r2Hash}`);
+    assert.equal(r2Meta?.size, 33 * 1024 * 1024);
 
     // Jobs + logs
     await storage.createJob({

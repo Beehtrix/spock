@@ -4,6 +4,8 @@
 export interface ArtifactRef {
   path: string;
   hash: string;
+  /** When true, the artifact is a POSIX ustar `.tar` bundle extracted into `jobDir` (under `path` if not "."). */
+  extract?: boolean;
 }
 
 export interface TestShardRequest {
@@ -18,6 +20,8 @@ export interface TestShardRequest {
   instance_type?: string;
   snapshot_id?: string | null;
   cwasm_snapshot_id?: string | null;
+  entry_bins?: string[];
+  runtime_cmds?: string[];
 }
 
 export interface CloudTestRequest {
@@ -37,11 +41,17 @@ export interface CloudTestRequest {
   single_seed?: boolean;
   instance_type?: string;
   snapshot_id?: string | null;
+  entry_bins?: string[];
+  runtime_cmds?: string[];
+  /** Optional isolation pool tag for concurrent campaigns (default shares warm per-instance-type pool). */
+  pool?: string;
+  /** Run asynchronously in background (202 Accepted + poll `GET /v1/jobs/:id`) to avoid edge HTTP timeouts. */
+  async?: boolean;
 }
 
 export interface SnapshotCaptureRequest {
-  files: ArtifactRef[];
-  wasm_path: string;
+  files?: ArtifactRef[];
+  wasm_path?: string;
   wasm_hash: string;
   kind?: "wasi-state" | "cwasm";
   seed?: number;

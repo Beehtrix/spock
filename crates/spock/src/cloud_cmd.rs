@@ -87,6 +87,20 @@ enum CloudCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Upload a `.wasm` (WASI P1 module or WASI P2 component) and pre-compile it into an R2 `.cwasm` snapshot.
+    Precompile {
+        /// Path to the `.wasm` module or component.
+        wasm: PathBuf,
+        /// Container instance type for Cranelift compilation (e.g. `standard-1`, `standard-2`).
+        #[arg(long, value_name = "TYPE")]
+        instance_type: Option<String>,
+        /// Optional human-readable label stored with the R2 snapshot metadata.
+        #[arg(long, value_name = "LABEL")]
+        label: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// View or update live KeystoneDB runner configuration (limits, shards, instance type, timeout).
     Config {
         /// Max concurrent container instances, or `unlimited` (stored as null in DB).
@@ -166,6 +180,8 @@ pub(crate) struct HealthResponse {
 pub(crate) struct ArtifactRef {
     pub(crate) path: String,
     pub(crate) hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) extract: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +189,8 @@ pub(crate) struct LocalArtifact {
     pub(crate) rel_path: String,
     pub(crate) disk_path: PathBuf,
     pub(crate) kind: &'static str,
+    pub(crate) extract: bool,
+    pub(crate) bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +220,16 @@ pub(crate) struct CloudTestRequest {
     pub(crate) single_seed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) instance_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) entry_bins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) runtime_cmds: Vec<String>,
+    #[serde(rename = "async", skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) r#async: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -325,6 +353,9 @@ pub fn run(args: CloudArgs) -> ExitCode {
         CloudCommand::Jobs { running, json } => run_jobs(running, json),
         CloudCommand::Logs { job_id, json } => run_logs(&job_id, json),
         CloudCommand::Snapshots { json } => run_snapshots(json),
+        CloudCommand::Precompile { wasm, instance_type, label, json } => {
+            run_precompile(&wasm, instance_type, label, json)
+        }
         CloudCommand::Config {
             max_instances,
             default_shards,
@@ -686,7 +717,7 @@ fn run_jobs(running_only: bool, as_json: bool) -> ExitCode {
         }
     };
     let mut client = CloudClient::new(&cfg);
-    let path = if running_only { "/admin/api/jobs?status=running" } else { "/admin/api/jobs" };
+    let path = if running_only { "/v1/jobs?status=running" } else { "/v1/jobs" };
     match client.get_json(path) {
         Ok(val) => {
             if as_json {
@@ -729,7 +760,7 @@ fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
         }
     };
     let mut client = CloudClient::new(&cfg);
-    match client.get_json(&format!("/admin/api/jobs/{job_id}/logs")) {
+    match client.get_json(&format!("/v1/jobs/{job_id}/logs")) {
         Ok(val) => {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
@@ -782,6 +813,84 @@ fn run_snapshots(as_json: bool) -> ExitCode {
                         s["wasmHash"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
                     );
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_precompile(
+    wasm_path: &Path,
+    instance_type: Option<String>,
+    label: Option<String>,
+    as_json: bool,
+) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    if !wasm_path.is_file() {
+        emit_error(as_json, &format!("wasm file not found: {}", wasm_path.display()));
+        return ExitCode::from(2);
+    }
+    let file_name = wasm_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("module.wasm")
+        .to_owned();
+    let art = LocalArtifact {
+        rel_path: file_name.clone(),
+        disk_path: wasm_path.to_path_buf(),
+        kind: "wasm",
+        extract: false,
+        bytes: None,
+    };
+    let mut client = CloudClient::new(&cfg);
+    let refs = match client.sync_artifacts(&[art]) {
+        Ok(r) => r,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let wasm_hash = refs[0].hash.clone();
+    let mut payload = serde_json::json!({
+        "kind": "cwasm",
+        "wasm_hash": wasm_hash,
+        "wasm_path": file_name,
+        "files": refs,
+    });
+    if let Some(it) = instance_type {
+        payload["instance_type"] = serde_json::Value::String(it);
+    }
+    if let Some(lbl) = label {
+        payload["label"] = serde_json::Value::String(lbl);
+    }
+    match client.post_json("/v1/snapshots", &payload) {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let snap = &val["snapshot"];
+                let cached = val["cached"].as_bool().unwrap_or(false);
+                println!(
+                    "precompiled {} -> {} ({} bytes{})",
+                    wasm_path.display(),
+                    snap["id"].as_str().unwrap_or("?"),
+                    snap["size"].as_u64().unwrap_or(0),
+                    if cached { ", cached" } else { "" },
+                );
             }
             ExitCode::SUCCESS
         }
@@ -1079,6 +1188,22 @@ impl CloudClient {
         serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {path}: {e}"))
     }
 
+    pub(crate) fn post_json<T: Serialize>(
+        &mut self,
+        path: &str,
+        payload: &T,
+    ) -> Result<serde_json::Value, String> {
+        let req = self.agent.post(&self.url(path));
+        let mut resp =
+            self.apply_auth(req).send_json(payload).map_err(|e| format!("HTTP error: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", extract_error_message(&body)));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {path}: {e}"))
+    }
+
     pub(crate) fn health(&mut self) -> Result<HealthResponse, String> {
         let req = self.agent.get(&self.url("/health"));
         let mut resp = self.apply_auth(req).call().map_err(|e| format!("HTTP error: {e}"))?;
@@ -1093,7 +1218,8 @@ impl CloudClient {
         serde_json::from_str(&body).map_err(|e| format!("invalid /health JSON: {e}"))
     }
 
-    /// Hash local files with SHA-256, query `/v1/artifacts/check`, and upload only missing blobs.
+    /// Hash local files (or in-memory tar bundles) with SHA-256, query `/v1/artifacts/check`,
+    /// and upload only missing blobs (sending `x-spock-sha256` for streaming R2 uploads).
     pub(crate) fn sync_artifacts(
         &mut self,
         artifacts: &[LocalArtifact],
@@ -1102,10 +1228,17 @@ impl CloudClient {
         let mut by_hash: BTreeMap<String, (&LocalArtifact, Vec<u8>)> = BTreeMap::new();
 
         for art in artifacts {
-            let bytes = fs::read(&art.disk_path)
-                .map_err(|e| format!("failed to read {}: {e}", art.disk_path.display()))?;
+            let bytes = match &art.bytes {
+                Some(b) => b.clone(),
+                None => fs::read(&art.disk_path)
+                    .map_err(|e| format!("failed to read {}: {e}", art.disk_path.display()))?,
+            };
             let hash = sha256_hex(&bytes);
-            refs.push(ArtifactRef { path: art.rel_path.clone(), hash: hash.clone() });
+            refs.push(ArtifactRef {
+                path: art.rel_path.clone(),
+                hash: hash.clone(),
+                extract: art.extract,
+            });
             by_hash.entry(hash).or_insert((art, bytes));
         }
 
@@ -1138,6 +1271,7 @@ impl CloudClient {
                 let mut up = self
                     .apply_auth(up_req)
                     .header("content-type", "application/octet-stream")
+                    .header("x-spock-sha256", &missing_hash)
                     .header("x-spock-hash", &missing_hash)
                     .header("x-spock-kind", art.kind)
                     .header("x-spock-name", &art.rel_path)
@@ -1174,7 +1308,78 @@ impl CloudClient {
                 extract_error_message(&body)
             ));
         }
+
+        // Async job submission (`202 Accepted`): poll `/v1/jobs/:id` until finished so long
+        // multi-seed campaigns never hit Cloudflare's ~100s synchronous edge HTTP timeout.
+        if status == 202 {
+            let val: serde_json::Value = serde_json::from_str(&body)
+                .map_err(|e| format!("invalid async /v1/test JSON: {e}"))?;
+            let job_id = val["job_id"]
+                .as_str()
+                .ok_or_else(|| "async /v1/test missing job_id".to_owned())?
+                .to_owned();
+            let poll_path = val["poll_url"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("/v1/jobs/{job_id}"));
+            return self.poll_test_job(&poll_path);
+        }
+
         serde_json::from_str(&body).map_err(|e| format!("invalid /v1/test JSON: {e}"))
+    }
+
+    fn poll_test_job(&mut self, poll_path: &str) -> Result<CloudTestResponse, String> {
+        let mut consecutive_errors = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_millis(1200));
+            let val = match self.get_json(poll_path) {
+                Ok(v) => {
+                    consecutive_errors = 0;
+                    v
+                }
+                Err(e) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 5 {
+                        return Err(format!("polling {poll_path} failed: {e}"));
+                    }
+                    continue;
+                }
+            };
+            let job = &val["job"];
+            let status = job["status"].as_str().unwrap_or("running");
+            if status == "running" {
+                continue;
+            }
+            if status == "error" {
+                let msg = job["summary"]
+                    .as_str()
+                    .or_else(|| job["output"]["error"].as_str())
+                    .unwrap_or("cloud job failed");
+                return Err(msg.to_owned());
+            }
+            let output = &job["output"];
+            if let Ok(full) = serde_json::from_value::<CloudTestResponse>(output.clone()) {
+                return Ok(full);
+            }
+            // Fallback when job.output stores raw TestResultJson directly.
+            return Ok(CloudTestResponse {
+                result: output.clone(),
+                cloud: CloudTestMeta {
+                    shards_requested: job["shardsRequested"].as_u64().unwrap_or(1),
+                    shards_completed: job["shardsCompleted"].as_u64().unwrap_or(1),
+                    stopped_early: false,
+                    wall_ms: job["wallMs"].as_u64().unwrap_or(0),
+                    runner_ids: job["runnerIds"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                },
+            });
+        }
     }
 
     pub(crate) fn run_check(
@@ -1306,7 +1511,7 @@ pub(crate) fn collect_suite_artifacts(
         .into_iter()
         .map(|(disk_path, kind)| {
             let rel_path = relative_slash_path(&base_dir, &disk_path)?;
-            Ok(LocalArtifact { rel_path, disk_path, kind })
+            Ok(LocalArtifact { rel_path, disk_path, kind, extract: false, bytes: None })
         })
         .collect::<Result<_, String>>()?;
 
@@ -1334,19 +1539,31 @@ pub(crate) fn collect_suite_artifacts(
     Ok(CollectedSuite { artifacts, remote_paths, remote_root })
 }
 
-/// Collect `.spock` files and referenced entry artifact (e.g. `.wasm`, `.js`, `.py`) for a
-/// single `spock test` target.
+pub(crate) struct CollectedTestArtifacts {
+    pub(crate) artifacts: Vec<LocalArtifact>,
+    pub(crate) remote_spec: String,
+    pub(crate) remote_root: Option<String>,
+    pub(crate) remote_entry_bins: Vec<String>,
+}
+
+/// Collect `.spock` files, entry artifacts, `--vfs-dir` / `--vfs-mount` / `--bundle` directories
+/// (packed into a deterministic POSIX ustar `.tar` bundle), and script args for a single `spock test`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_test_artifacts(
     spec_path: &Path,
     project_dir: &Path,
     entry: &str,
     runtime: &str,
+    test_args: &[String],
+    extra_bundles: &[PathBuf],
+    entry_bins: &std::collections::HashMap<String, String>,
     root: Option<&Path>,
-) -> Result<(Vec<LocalArtifact>, String, Option<String>), String> {
+) -> Result<CollectedTestArtifacts, String> {
     let abs_spec = canonical_or_abs(spec_path)?;
     let abs_project = canonical_or_abs(project_dir)?;
 
     let mut disk_files: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
+    let mut bundle_dirs: Vec<PathBuf> = Vec::new();
     disk_files.insert(abs_spec.clone(), "spock");
 
     // Include `spock.toml` if present so project_root_for() resolves identically in the container.
@@ -1376,35 +1593,115 @@ pub(crate) fn collect_test_artifacts(
         }
     }
 
-    // Include the test entry file (e.g., `.wasm`, `.js`, `.py`, binary) when it exists on disk.
-    let entry_candidate = {
-        let p = Path::new(entry);
-        if p.is_absolute() { p.to_path_buf() } else { abs_project.join(p) }
+    let mut register_candidate = |raw: &Path, default_kind: &'static str| -> Result<(), String> {
+        let candidate = if raw.is_absolute() { raw.to_path_buf() } else { abs_project.join(raw) };
+        if candidate.is_file() {
+            let abs = canonical_or_abs(&candidate)?;
+            let kind = if default_kind == "wasm"
+                || abs.extension().and_then(|e| e.to_str()) == Some("wasm")
+            {
+                "wasm"
+            } else {
+                default_kind
+            };
+            disk_files.insert(abs, kind);
+        } else if candidate.is_dir() {
+            let abs = canonical_or_abs(&candidate)?;
+            if !bundle_dirs.contains(&abs) {
+                bundle_dirs.push(abs);
+            }
+        }
+        Ok(())
     };
-    if entry_candidate.is_file() {
-        let abs_entry = canonical_or_abs(&entry_candidate)?;
-        let kind = if runtime == "wasm"
-            || abs_entry.extension().and_then(|e| e.to_str()) == Some("wasm")
-        {
-            "wasm"
-        } else {
-            "file"
+
+    // Include the test entry file (e.g. `.wasm`, `.js`, `.py`, binary).
+    let entry_kind = if runtime == "wasm" { "wasm" } else { "file" };
+    register_candidate(Path::new(entry), entry_kind)?;
+
+    // Auto-collect host files & directories referenced in test `args` (e.g. `--vfs-dir=...`,
+    // `--vfs-mount=HOST:GUEST`, or script paths like `app.py`, `sim.rb`, `bundle.avm`, `app.js`).
+    let mut i = 0usize;
+    while i < test_args.len() {
+        let arg = &test_args[i];
+        if let Some(dir) = arg.strip_prefix("--vfs-dir=") {
+            register_candidate(Path::new(dir), "file")?;
+        } else if arg == "--vfs-dir" && i + 1 < test_args.len() {
+            i += 1;
+            register_candidate(Path::new(&test_args[i]), "file")?;
+        } else if let Some(spec_val) = arg.strip_prefix("--vfs-mount=") {
+            if let Some((host, _guest)) = spec_val.split_once(':') {
+                register_candidate(Path::new(host), "file")?;
+            }
+        } else if arg == "--vfs-mount" && i + 1 < test_args.len() {
+            i += 1;
+            if let Some((host, _guest)) = test_args[i].split_once(':') {
+                register_candidate(Path::new(host), "file")?;
+            }
+        } else if !arg.starts_with('-') {
+            register_candidate(Path::new(arg), "file")?;
+        }
+        i += 1;
+    }
+
+    // Explicit `--bundle <PATH>` files or directories.
+    for extra in extra_bundles {
+        register_candidate(extra, "file")?;
+    }
+
+    // Any `--entry-bin` overrides.
+    let mut remapped_entry_bins: Vec<(String, PathBuf)> = Vec::new();
+    for (name, path_str) in entry_bins {
+        let candidate = {
+            let p = Path::new(path_str);
+            if p.is_absolute() { p.to_path_buf() } else { abs_project.join(p) }
         };
-        disk_files.insert(abs_entry, kind);
+        if candidate.is_file() {
+            let abs = canonical_or_abs(&candidate)?;
+            let kind = if abs.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                "wasm"
+            } else {
+                "file"
+            };
+            disk_files.insert(abs.clone(), kind);
+            remapped_entry_bins.push((name.clone(), abs));
+        }
     }
 
     let mut anchor_paths: Vec<PathBuf> = disk_files.keys().cloned().collect();
+    anchor_paths.extend(bundle_dirs.iter().cloned());
     anchor_paths.push(abs_project);
     if let Some(r) = root {
         anchor_paths.push(canonical_or_abs(r)?);
     }
     let base_dir = common_ancestor_dir(&anchor_paths)?;
 
-    let artifacts: Vec<LocalArtifact> = disk_files
+    let mut artifacts: Vec<LocalArtifact> = disk_files
         .into_iter()
         .map(|(disk_path, kind)| {
             let rel_path = relative_slash_path(&base_dir, &disk_path)?;
-            Ok(LocalArtifact { rel_path, disk_path, kind })
+            Ok(LocalArtifact { rel_path, disk_path, kind, extract: false, bytes: None })
+        })
+        .collect::<Result<_, String>>()?;
+
+    // Pack any referenced directories into a single deterministic POSIX ustar tar archive.
+    if !bundle_dirs.is_empty() {
+        let tar_bytes = build_directories_tar(&base_dir, &bundle_dirs)?;
+        if !tar_bytes.is_empty() {
+            artifacts.push(LocalArtifact {
+                rel_path: ".".to_owned(),
+                disk_path: base_dir.clone(),
+                kind: "tar",
+                extract: true,
+                bytes: Some(tar_bytes),
+            });
+        }
+    }
+
+    let remote_entry_bins: Vec<String> = remapped_entry_bins
+        .into_iter()
+        .map(|(name, abs)| {
+            let rel = relative_slash_path(&base_dir, &abs)?;
+            Ok(format!("{name}={rel}"))
         })
         .collect::<Result<_, String>>()?;
 
@@ -1414,7 +1711,125 @@ pub(crate) fn collect_test_artifacts(
         None => None,
     };
 
-    Ok((artifacts, remote_spec, remote_root))
+    Ok(CollectedTestArtifacts { artifacts, remote_spec, remote_root, remote_entry_bins })
+}
+
+fn should_skip_bundle_entry(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | ".hg" | ".svn" | "target" | "__pycache__" | ".DS_Store" | ".venv" | ".cache"
+    ) || name == ".env"
+        || name.starts_with(".env.")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+}
+
+/// Pack one or more directories into a deterministic POSIX ustar `.tar` archive relative to `base_dir`
+/// (sorted paths, zeroed timestamps/uid/gid for content-addressed R2 deduplication; skips secrets/VCS).
+fn build_directories_tar(base_dir: &Path, dirs: &[PathBuf]) -> Result<Vec<u8>, String> {
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("failed reading bundle directory {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read_dir entry error: {e}"))?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if should_skip_bundle_entry(&name_str) {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("file_type error on {}: {e}", path.display()))?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = relative_slash_path(base_dir, &path)?;
+                files.insert(rel, path);
+            }
+        }
+    }
+
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    for (rel, disk_path) in files {
+        let data = fs::read(&disk_path)
+            .map_err(|e| format!("failed reading bundled file {}: {e}", disk_path.display()))?;
+        append_tar_file(&mut out, &rel, &data)?;
+    }
+    // End-of-archive: two 512-byte zero blocks.
+    out.resize(out.len() + 1024, 0);
+    Ok(out)
+}
+
+fn append_tar_file(out: &mut Vec<u8>, rel_path: &str, data: &[u8]) -> Result<(), String> {
+    // Emit PAX extended header ('x') if path > 100 bytes.
+    let path_bytes = rel_path.as_bytes();
+    if path_bytes.len() > 100 {
+        let mut rec = format!(" path={rel_path}\n");
+        let len = rec.len() + 1;
+        let digits = len.to_string().len();
+        let total_len = rec.len() + digits;
+        let final_len = if total_len.to_string().len() > digits {
+            total_len + 1
+        } else {
+            total_len
+        };
+        rec = format!("{final_len}{rec}");
+        write_ustar_header(out, "PaxHeaders/path", b'x', rec.len() as u64)?;
+        out.extend_from_slice(rec.as_bytes());
+        let pad = (512 - (rec.len() % 512)) % 512;
+        out.resize(out.len() + pad, 0);
+    }
+
+    let short_name = if path_bytes.len() > 100 {
+        &rel_path[rel_path.len().saturating_sub(99)..]
+    } else {
+        rel_path
+    };
+    write_ustar_header(out, short_name, b'0', data.len() as u64)?;
+    out.extend_from_slice(data);
+    let pad = (512 - (data.len() % 512)) % 512;
+    out.resize(out.len() + pad, 0);
+    Ok(())
+}
+
+fn write_ustar_header(
+    out: &mut Vec<u8>,
+    name: &str,
+    typeflag: u8,
+    size: u64,
+) -> Result<(), String> {
+    let mut header = [0u8; 512];
+    let nb = name.as_bytes();
+    let nlen = nb.len().min(100);
+    header[..nlen].copy_from_slice(&nb[..nlen]);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{size:011o}\0");
+    if size_oct.len() != 12 {
+        return Err(format!("file too large for ustar tar: {size} bytes"));
+    }
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    let ck_str = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(ck_str.as_bytes());
+    out.extend_from_slice(&header);
+    Ok(())
 }
 
 fn canonical_or_abs(path: &Path) -> Result<PathBuf, String> {

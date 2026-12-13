@@ -58,6 +58,15 @@ pub struct TestArgs {
     /// R2 snapshot ID (on `spock cloud`) or local `.snap` file path to branch WASI DST search from.
     #[arg(long, value_name = "ID_OR_PATH")]
     snapshot: Option<String>,
+    /// Override Cloudflare Container instance type on `spock cloud` (`lite`, `basic`, `standard-1`..`standard-4`).
+    #[arg(long, value_name = "TYPE")]
+    instance_type: Option<String>,
+    /// Optional container isolation pool tag on `spock cloud` for concurrent campaigns.
+    #[arg(long, value_name = "TAG")]
+    pool: Option<String>,
+    /// Extra local file or directory to upload into the cloud job workspace (repeatable).
+    #[arg(long = "bundle", value_name = "PATH")]
+    bundles: Vec<PathBuf>,
     #[command(flatten)]
     cloud: crate::cloud_cmd::CloudTargetArgs,
     /// List discovered `test` blocks without executing them.
@@ -227,7 +236,7 @@ pub fn run(args: TestArgs) -> ExitCode {
 
     for item in &discovered {
         let res = if let Some(client) = cloud_client.as_mut() {
-            run_one_cloud(item, &args, client)
+            run_one_cloud(item, &args, &entry_bins, client)
         } else {
             run_one(item, &args, &entry_bins, &runtime_cmds, color)
         };
@@ -530,22 +539,31 @@ struct DrivenStep {
 fn run_one_cloud(
     item: &DiscoveredTest,
     args: &TestArgs,
+    entry_bins: &HashMap<String, String>,
     client: &mut crate::cloud_cmd::CloudClient,
 ) -> TestResultJson {
     let spec_str = item.spec.to_string_lossy().into_owned();
     let started = Instant::now();
     let project_dir = project_root_for(&item.spec);
 
-    let (artifacts, remote_spec, remote_root) = match crate::cloud_cmd::collect_test_artifacts(
-        &item.spec,
-        &project_dir,
-        &item.test.entry,
-        &item.test.runtime,
-        args.root.as_deref(),
-    ) {
-        Ok(v) => v,
-        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
-    };
+    let crate::cloud_cmd::CollectedTestArtifacts {
+        artifacts,
+        remote_spec,
+        remote_root,
+        remote_entry_bins,
+    } = match crate::cloud_cmd::collect_test_artifacts(
+            &item.spec,
+            &project_dir,
+            &item.test.entry,
+            &item.test.runtime,
+            &item.test.args,
+            &args.bundles,
+            entry_bins,
+            args.root.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+        };
 
     let files = match client.sync_artifacts(&artifacts) {
         Ok(f) => f,
@@ -577,6 +595,11 @@ fn run_one_cloud(
         coverage: item.test.coverage.as_str().to_owned(),
         single_seed,
         snapshot_id: args.snapshot.clone(),
+        instance_type: args.instance_type.clone(),
+        pool: args.pool.clone(),
+        entry_bins: remote_entry_bins,
+        runtime_cmds: args.runtime_cmds.clone(),
+        r#async: true,
     };
 
     let resp = match client.run_test(&req) {

@@ -54,6 +54,8 @@ export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, Keystone
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
+const R2_ARTIFACT_THRESHOLD_BYTES = 1024 * 1024; // Store artifacts > 1 MiB in R2 (streamed, zero DO RAM spike).
+const SAFE_POOL_TAG = /^[A-Za-z0-9_-]{1,32}$/;
 
 function resolveInstanceType(
   raw: string | undefined,
@@ -83,13 +85,10 @@ type AppVariables = {
 type AppEnv = { Bindings: Env; Variables: AppVariables };
 type AppContext = Context<AppEnv>;
 
-function decodeBase64(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
+function sanitizePoolTag(raw: string | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  return SAFE_POOL_TAG.test(trimmed) ? `${trimmed}-` : "";
 }
 
 function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): SpockStorage {
@@ -260,15 +259,39 @@ export class SpockRunner extends DurableObject<Env> {
     const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
     await Promise.all(
       missing.map(async (hash) => {
-        const bytes = await storage.getArtifact(hash);
-        if (!bytes) {
+        const meta = await storage.getArtifactMeta(hash);
+        if (!meta) {
           throw new Error(`artifact ${hash} missing from KeystoneDB`);
         }
-        const putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
-          method: "PUT",
-          headers: { "content-type": "application/octet-stream" },
-          body: bytes,
-        });
+        let putRes: Response;
+        if (meta.storage === "r2" && meta.r2Key) {
+          if (!this.env.SNAPSHOTS) {
+            throw new Error(`SNAPSHOTS R2 bucket is not bound for R2 artifact ${hash}`);
+          }
+          const obj = await this.env.SNAPSHOTS.get(meta.r2Key);
+          if (!obj) {
+            throw new Error(`artifact ${hash} missing from R2 (${meta.r2Key})`);
+          }
+          // Stream directly from R2 to the container HTTP port (zero DO memory buffering).
+          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+            method: "PUT",
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": String(obj.size),
+            },
+            body: obj.body,
+          });
+        } else {
+          const bytes = await storage.getArtifact(hash);
+          if (!bytes) {
+            throw new Error(`artifact ${hash} missing from KeystoneDB`);
+          }
+          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+            method: "PUT",
+            headers: { "content-type": "application/octet-stream" },
+            body: bytes,
+          });
+        }
         if (!putRes.ok) {
           const text = await putRes.text();
           throw new Error(`failed pushing artifact ${hash} to container: ${putRes.status} ${text}`);
@@ -310,11 +333,14 @@ export class SpockRunner extends DurableObject<Env> {
         if (!obj) {
           throw new Error(`snapshot ${id} missing from R2 (${r2Key})`);
         }
-        const buf = await obj.arrayBuffer();
+        // Stream directly from R2 to container (supports large .cwasm & memory snapshots without DO OOM).
         const putRes = await port.fetch(`http://container/internal/snapshots/${id}`, {
           method: "PUT",
-          headers: { "content-type": "application/octet-stream" },
-          body: buf,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-length": String(obj.size),
+          },
+          body: obj.body,
         });
         if (!putRes.ok) {
           const text = await putRes.text();
@@ -355,11 +381,23 @@ export class SpockRunner extends DurableObject<Env> {
           instance_type?: string;
         };
         const port = await this.ensureReady(payload.instance_type);
-        await this.syncArtifacts(port, [{ path: "module.wasm", hash: payload.wasm_hash }]);
+        const files: ArtifactRef[] =
+          Array.isArray(payload.files) && payload.files.length > 0
+            ? payload.files
+            : [{ path: payload.wasm_path || "module.wasm", hash: payload.wasm_hash }];
+        if (!files.some((f) => f.hash === payload.wasm_hash)) {
+          files.unshift({ path: payload.wasm_path || "module.wasm", hash: payload.wasm_hash });
+        }
+        await this.syncArtifacts(port, files);
+        const normalized = {
+          ...payload,
+          files,
+          wasm_path: payload.wasm_path || files[0].path,
+        };
         return port.fetch("http://container/internal/snapshots/capture", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(normalized),
         });
       }
 
@@ -787,10 +825,13 @@ app.get("/api/overview", handleOverview);
 app.get("/admin/api/overview", handleOverview);
 app.get("/api/jobs", handleListJobs);
 app.get("/admin/api/jobs", handleListJobs);
+app.get("/v1/jobs", handleListJobs);
 app.get("/api/jobs/:id", handleGetJob);
 app.get("/admin/api/jobs/:id", handleGetJob);
+app.get("/v1/jobs/:id", handleGetJob);
 app.get("/api/jobs/:id/logs", handleGetJobLogs);
 app.get("/admin/api/jobs/:id/logs", handleGetJobLogs);
+app.get("/v1/jobs/:id/logs", handleGetJobLogs);
 
 app.get("/api/snapshots", async (c) => {
   const wasmHash = c.req.query("wasm_hash") ?? undefined;
@@ -902,15 +943,78 @@ app.post("/v1/artifacts/check", async (c) => {
 });
 
 app.post("/v1/artifacts", async (c) => {
+  const storage = c.get("storage");
+  const declaredHash = c.req.header("x-spock-sha256")?.trim().toLowerCase();
+  const kind = c.req.header("x-spock-kind") ?? "blob";
+  const name = c.req.header("x-spock-name") ?? declaredHash ?? "artifact";
+  const contentLength = Number(c.req.header("content-length") ?? "0");
+
+  // Fast streaming path for large artifacts (> 1 MiB) when caller provides `x-spock-sha256`:
+  // stream directly into R2 with native edge SHA-256 verification (zero Worker RAM buffering!).
+  if (
+    c.env.SNAPSHOTS &&
+    declaredHash &&
+    /^[0-9a-f]{64}$/.test(declaredHash) &&
+    contentLength > R2_ARTIFACT_THRESHOLD_BYTES &&
+    c.req.raw.body
+  ) {
+    if (await storage.hasArtifact(declaredHash)) {
+      const existing = await storage.getArtifactMeta(declaredHash);
+      await c.req.raw.body.cancel().catch(() => undefined);
+      return c.json({
+        hash: declaredHash,
+        size: existing?.size ?? contentLength,
+        existed: true,
+        storage: existing?.storage ?? "r2",
+      });
+    }
+    const r2Key = `artifacts/${declaredHash}`;
+    try {
+      const putObj = await c.env.SNAPSHOTS.put(r2Key, c.req.raw.body, {
+        sha256: declaredHash,
+        customMetadata: { kind, name },
+      });
+      if (!putObj) {
+        return c.json({ error: "failed writing artifact to R2" }, 500);
+      }
+      const saved = await storage.putArtifactR2Meta(
+        declaredHash,
+        kind,
+        name,
+        putObj.size,
+        r2Key,
+      );
+      return c.json(saved);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/checksum|sha-?256|mismatch/i.test(msg)) {
+        return c.json({ error: `sha256 mismatch for declared ${declaredHash}: ${msg}` }, 400);
+      }
+      throw err;
+    }
+  }
+
   const raw = await c.req.arrayBuffer();
   const actualHash = await sha256Hex(raw);
-  const declaredHash = c.req.header("x-spock-sha256")?.trim().toLowerCase();
   if (declaredHash && declaredHash !== actualHash) {
     return c.json({ error: `sha256 mismatch: declared ${declaredHash}, actual ${actualHash}` }, 400);
   }
-  const kind = c.req.header("x-spock-kind") ?? "blob";
-  const name = c.req.header("x-spock-name") ?? actualHash;
-  const saved = await c.get("storage").putArtifact(actualHash, kind, name, raw);
+  if (c.env.SNAPSHOTS && raw.byteLength > R2_ARTIFACT_THRESHOLD_BYTES) {
+    const r2Key = `artifacts/${actualHash}`;
+    await c.env.SNAPSHOTS.put(r2Key, raw, {
+      sha256: actualHash,
+      customMetadata: { kind, name },
+    });
+    const saved = await storage.putArtifactR2Meta(
+      actualHash,
+      kind,
+      name,
+      raw.byteLength,
+      r2Key,
+    );
+    return c.json(saved);
+  }
+  const saved = await storage.putArtifact(actualHash, kind, name, raw);
   return c.json(saved);
 });
 
@@ -961,49 +1065,82 @@ app.post("/v1/snapshots", async (c) => {
     if (!body.wasm_hash || !(await storage.hasArtifact(body.wasm_hash))) {
       return c.json({ error: "wasm_hash artifact missing; upload it via /v1/artifacts first" }, 422);
     }
+    if (Array.isArray(body.files) && body.files.length > 0) {
+      const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
+      if (missing.length > 0) {
+        return c.json({ error: "missing snapshot bundle artifacts", missing }, 422);
+      }
+    }
     const kind = body.kind === "cwasm" ? "cwasm" : "wasi-state";
     if (kind === "cwasm") {
       const existing = await storage.findCwasmSnapshot(body.wasm_hash);
       if (existing) return c.json({ snapshot: existing, cached: true });
     }
-    const stub = c.env.SPOCK_RUNNER.getByName(`snapshot-${body.wasm_hash.slice(0, 8)}`);
+    const runnerCfg = await storage.getRunnerConfig();
+    const effectiveInstanceType = resolveInstanceType(
+      body.instance_type,
+      // Prefer at least standard-1 for Cranelift AOT precompile of large interpreters unless explicitly overridden.
+      body.instance_type ? runnerCfg.defaultInstanceType : runnerCfg.defaultInstanceType,
+    );
+    const stub = c.env.SPOCK_RUNNER.getByName(
+      `snapshot-${effectiveInstanceType}-${body.wasm_hash.slice(0, 8)}`,
+    );
     const res = await stub.fetch("http://runner/internal/snapshots/capture", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, kind, instance_type: effectiveInstanceType }),
     });
     if (!res.ok) {
       return c.json({ error: `snapshot capture failed: ${await res.text()}` }, 502);
     }
-    const captured = (await res.json()) as {
-      snapshot_id: string;
-      kind: "cwasm" | "wasi-state";
-      wasm_hash: string;
-      size: number;
-      data_base64: string;
-      meta?: { seed?: number; steps?: number; virtual_ns?: number; memory_bytes?: number };
-    };
-    const bytes = decodeBase64(captured.data_base64);
-    const r2Key = `snapshots/${captured.snapshot_id}`;
-    await c.env.SNAPSHOTS.put(r2Key, bytes, {
-      customMetadata: { kind: captured.kind, wasmHash: captured.wasm_hash, user: identity.user },
-    });
+    let meta: {
+      seed?: number;
+      steps?: number;
+      virtual_ns?: number;
+      memory_bytes?: number;
+      cwasm_bytes?: number;
+      kind?: string;
+    } = {};
+    const metaHdr = res.headers.get("x-spock-snapshot-meta");
+    if (metaHdr) {
+      try {
+        meta = JSON.parse(metaHdr);
+      } catch {
+        // ignore malformed metadata header
+      }
+    }
+    const snapId =
+      kind === "cwasm"
+        ? `cwasm-${body.wasm_hash.slice(0, 32)}`
+        : `snap-${body.wasm_hash.slice(0, 16)}-${crypto.randomUUID().slice(0, 12)}`;
+    const r2Key = `snapshots/${snapId}`;
+    let size = Number(res.headers.get("content-length") ?? "0");
+    if (res.body) {
+      const putObj = await c.env.SNAPSHOTS.put(r2Key, res.body, {
+        customMetadata: { kind, wasmHash: body.wasm_hash, user: identity.user },
+      });
+      if (putObj) size = putObj.size;
+    } else {
+      const raw = await res.arrayBuffer();
+      size = raw.byteLength;
+      await c.env.SNAPSHOTS.put(r2Key, raw, {
+        customMetadata: { kind, wasmHash: body.wasm_hash, user: identity.user },
+      });
+    }
     const rec = {
-      id: captured.snapshot_id,
-      kind: captured.kind,
-      wasmHash: captured.wasm_hash,
+      id: snapId,
+      kind,
+      wasmHash: body.wasm_hash,
       r2Key,
-      size: bytes.byteLength,
-      ...(captured.meta?.seed !== undefined ? { seed: captured.meta.seed } : {}),
-      ...(captured.meta?.steps !== undefined ? { steps: captured.meta.steps } : {}),
-      ...(captured.meta?.virtual_ns !== undefined ? { virtualNs: captured.meta.virtual_ns } : {}),
-      ...(captured.meta?.memory_bytes !== undefined
-        ? { memoryBytes: captured.meta.memory_bytes }
-        : {}),
+      size,
+      ...(meta.seed !== undefined ? { seed: meta.seed } : {}),
+      ...(meta.steps !== undefined ? { steps: meta.steps } : {}),
+      ...(meta.virtual_ns !== undefined ? { virtualNs: meta.virtual_ns } : {}),
+      ...(meta.memory_bytes !== undefined ? { memoryBytes: meta.memory_bytes } : {}),
       ...(body.label ? { label: body.label } : {}),
       user: identity.user,
       createdAt: Date.now(),
-    };
+    } as const;
     await storage.saveSnapshotMeta(rec);
     publish({ type: "snapshot:created", snapshot: rec });
     return c.json({ snapshot: rec, cached: false });
@@ -1034,7 +1171,7 @@ app.post("/v1/snapshots", async (c) => {
   return c.json({ snapshot: rec });
 });
 
-// Sharded `spock test` fan-out across Cloudflare Containers.
+// Sharded `spock test` fan-out across Cloudflare Containers (supports both sync and async modes).
 app.post("/v1/test", async (c) => {
   const storage = c.get("storage");
   const identity = c.get("identity");
@@ -1064,11 +1201,17 @@ app.post("/v1/test", async (c) => {
   }
 
   const runnerCfg = await storage.getRunnerConfig();
+  const effectiveInstanceType = resolveInstanceType(
+    body.instance_type,
+    runnerCfg.defaultInstanceType,
+  );
+  const poolTag = sanitizePoolTag(body.pool);
   const requestedShards = body.shards ?? runnerCfg.defaultShards;
   const shards = partitionSeeds(seedStart, seedEnd, requestedShards, runnerCfg.maxInstances);
   const stopOnFail = body.stop_on_fail !== false;
+  const isAsync = body.async === true || c.req.query("async") === "1" || c.req.query("async") === "true";
 
-  const wasmFile = body.files.find((f) => f.path.endsWith(".wasm"));
+  const wasmFile = body.files.find((f) => !f.extract && f.path.endsWith(".wasm"));
   const cwasmSnap = wasmFile ? await storage.findCwasmSnapshot(wasmFile.hash) : null;
 
   const jobId = crypto.randomUUID();
@@ -1082,112 +1225,159 @@ app.post("/v1/test", async (c) => {
   });
   publish({ type: "job:created", job: created });
 
-  const controller = new AbortController();
-  let stoppedEarly = false;
-  const completed: ShardResponse[] = [];
-  const errors: string[] = [];
+  const execute = async (): Promise<
+    | { ok: true; payload: Record<string, unknown> }
+    | { ok: false; status: number; payload: Record<string, unknown> }
+  > => {
+    const controller = new AbortController();
+    let stoppedEarly = false;
+    const completed: ShardResponse[] = [];
+    const errors: string[] = [];
 
-  await Promise.all(
-    shards.map(async (shard) => {
-      if (controller.signal.aborted) return;
-      const runnerName = `shard-${shard.index}`;
-      const stub = c.env.SPOCK_RUNNER.getByName(runnerName);
-      const shardReq: TestShardRequest = {
-        files: body.files,
-        spec: body.spec,
-        test_name: body.test_name,
-        seed_start: shard.seed_start,
-        seed_end: shard.seed_end,
-        steps: body.steps,
-        root: body.root,
-        single_seed: body.single_seed && shards.length === 1,
-        ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
-        ...(cwasmSnap ? { cwasm_snapshot_id: cwasmSnap.id } : {}),
-      };
-      await appendAndBroadcastLog(
-        storage,
-        publish,
-        jobId,
-        "info",
-        runnerName,
-        `dispatching seeds [${shard.seed_start}, ${shard.seed_end})${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnap ? ` cwasm=${cwasmSnap.id.slice(0, 12)}` : ""}`,
-      );
-      try {
-        const res = await stub.fetch("http://runner/internal/test", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(shardReq),
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          const text = await res.text();
-          errors.push(`shard ${shard.index}: runner HTTP ${res.status}: ${text}`);
-          await appendAndBroadcastLog(
-            storage,
-            publish,
-            jobId,
-            "error",
-            runnerName,
-            `HTTP ${res.status}: ${text}`,
-          );
-          return;
-        }
-        const data = (await res.json()) as ShardResponse;
-        completed.push(data);
-        await storage.updateJobProgress(jobId, {
-          shardsCompleted: completed.length,
-          runnerIds: completed.map((s) => s.runner_id),
-        });
-        const updatedJob = await storage.getJob(jobId);
-        if (updatedJob) publish({ type: "job:updated", job: updatedJob });
+    await Promise.all(
+      shards.map(async (shard) => {
+        if (controller.signal.aborted) return;
+        const runnerName = `shard-${effectiveInstanceType}-${poolTag}${shard.index}`;
+        const stub = c.env.SPOCK_RUNNER.getByName(runnerName);
+        const shardReq: TestShardRequest = {
+          files: body.files,
+          spec: body.spec,
+          test_name: body.test_name,
+          seed_start: shard.seed_start,
+          seed_end: shard.seed_end,
+          steps: body.steps,
+          root: body.root,
+          single_seed: body.single_seed && shards.length === 1,
+          instance_type: effectiveInstanceType,
+          ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
+          ...(cwasmSnap ? { cwasm_snapshot_id: cwasmSnap.id } : {}),
+          ...(Array.isArray(body.entry_bins) && body.entry_bins.length > 0
+            ? { entry_bins: body.entry_bins }
+            : {}),
+          ...(Array.isArray(body.runtime_cmds) && body.runtime_cmds.length > 0
+            ? { runtime_cmds: body.runtime_cmds }
+            : {}),
+        };
         await appendAndBroadcastLog(
           storage,
           publish,
           jobId,
-          isSemanticFailure(data.result) ? "warn" : "info",
-          data.runner_id,
-          `shard [${shard.seed_start}, ${shard.seed_end}) -> ${data.result.actual} (${data.result.seeds_run} seeds in ${data.elapsed_ms}ms${data.result.failed_seed !== null ? `, failed_seed=${data.result.failed_seed}` : ""})`,
+          "info",
+          runnerName,
+          `dispatching seeds [${shard.seed_start}, ${shard.seed_end}) on ${effectiveInstanceType}${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnap ? ` cwasm=${cwasmSnap.id.slice(0, 12)}` : ""}`,
         );
-        if (stopOnFail && isSemanticFailure(data.result)) {
-          stoppedEarly = true;
-          controller.abort();
+        try {
+          const res = await stub.fetch("http://runner/internal/test", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(shardReq),
+            signal: controller.signal,
+          });
+          if (!res.ok) {
+            const text = await res.text();
+            errors.push(`shard ${shard.index}: runner HTTP ${res.status}: ${text}`);
+            await appendAndBroadcastLog(
+              storage,
+              publish,
+              jobId,
+              "error",
+              runnerName,
+              `HTTP ${res.status}: ${text}`,
+            );
+            return;
+          }
+          const data = (await res.json()) as ShardResponse;
+          completed.push(data);
+          await storage.updateJobProgress(jobId, {
+            shardsCompleted: completed.length,
+            runnerIds: completed.map((s) => s.runner_id),
+          });
+          const updatedJob = await storage.getJob(jobId);
+          if (updatedJob) publish({ type: "job:updated", job: updatedJob });
+          await appendAndBroadcastLog(
+            storage,
+            publish,
+            jobId,
+            isSemanticFailure(data.result) ? "warn" : "info",
+            data.runner_id,
+            `shard [${shard.seed_start}, ${shard.seed_end}) -> ${data.result.actual} (${data.result.seeds_run} seeds in ${data.elapsed_ms}ms${data.result.failed_seed !== null ? `, failed_seed=${data.result.failed_seed}` : ""})`,
+          );
+          if (stopOnFail && isSemanticFailure(data.result)) {
+            stoppedEarly = true;
+            controller.abort();
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            const msg = err instanceof Error ? err.message : String(err);
+            errors.push(`shard ${shard.index}: ${msg}`);
+            await appendAndBroadcastLog(storage, publish, jobId, "error", runnerName, msg);
+          }
         }
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(`shard ${shard.index}: ${msg}`);
-          await appendAndBroadcastLog(storage, publish, jobId, "error", runnerName, msg);
-        }
-      }
-    }),
-  );
+      }),
+    );
 
-  const wallMs = Date.now() - started;
-  if (completed.length === 0) {
-    const msg = errors.join("; ") || "all shards failed";
+    const wallMs = Date.now() - started;
+    if (completed.length === 0) {
+      const msg = errors.join("; ") || "all shards failed";
+      const finished = await storage.finishJob(jobId, {
+        status: "error",
+        shardsCompleted: 0,
+        wallMs,
+        runnerIds: [],
+        summary: msg,
+        output: { error: msg } as unknown as JsonValue,
+      });
+      if (finished) publish({ type: "job:finished", job: finished });
+      return { ok: false, status: 502, payload: { error: msg, job_id: jobId } };
+    }
+
+    const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);
+    const fullPayload = { ...aggregated, job_id: jobId };
     const finished = await storage.finishJob(jobId, {
-      status: "error",
-      shardsCompleted: 0,
+      status: aggregated.result.passed ? "passed" : "failed",
+      shardsCompleted: completed.length,
       wallMs,
-      runnerIds: [],
-      summary: msg,
+      runnerIds: completed.map((s) => s.runner_id),
+      failedSeed: aggregated.result.failed_seed,
+      summary: `${aggregated.result.actual} (${aggregated.result.seeds_run} seeds, ${aggregated.result.actions_covered}/${aggregated.result.actions_total} actions)`,
+      output: fullPayload as unknown as JsonValue,
     });
     if (finished) publish({ type: "job:finished", job: finished });
-    return c.json({ error: msg, job_id: jobId }, 502);
+    return { ok: true, payload: fullPayload };
+  };
+
+  if (isAsync) {
+    c.executionCtx.waitUntil(
+      execute().catch(async (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const finished = await storage.finishJob(jobId, {
+          status: "error",
+          shardsCompleted: 0,
+          wallMs: Date.now() - started,
+          runnerIds: [],
+          summary: msg,
+          output: { error: msg } as unknown as JsonValue,
+        });
+        if (finished) publish({ type: "job:finished", job: finished });
+      }),
+    );
+    return c.json(
+      {
+        job_id: jobId,
+        status: "running",
+        shards: shards.length,
+        instance_type: effectiveInstanceType,
+        poll_url: `/v1/jobs/${jobId}`,
+      },
+      202,
+    );
   }
 
-  const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);
-  const finished = await storage.finishJob(jobId, {
-    status: aggregated.result.passed ? "passed" : "failed",
-    shardsCompleted: completed.length,
-    wallMs,
-    runnerIds: completed.map((s) => s.runner_id),
-    failedSeed: aggregated.result.failed_seed,
-    summary: `${aggregated.result.actual} (${aggregated.result.seeds_run} seeds, ${aggregated.result.actions_covered}/${aggregated.result.actions_total} actions)`,
-    output: aggregated.result as unknown as JsonValue,
-  });
-  if (finished) publish({ type: "job:finished", job: finished });
-  return c.json({ ...aggregated, job_id: jobId });
+  const outcome = await execute();
+  if (!outcome.ok) {
+    return c.json(outcome.payload, outcome.status as 502);
+  }
+  return c.json(outcome.payload);
 });
 
 app.post("/v1/check", async (c) => {

@@ -144,6 +144,80 @@ function safeRelPath(p) {
   return norm;
 }
 
+function parseTarOctal(buf, start, len) {
+  const slice = buf.subarray(start, start + len).toString("utf8").replace(/\0.*$/, "").trim();
+  if (!slice) return 0;
+  return parseInt(slice, 8) || 0;
+}
+
+/** Safe zero-dep POSIX ustar tar extractor (regular files + directories only; rejects symlinks/traversal). */
+function extractTarArchive(tarPath, targetDir) {
+  const buf = readFileSync(tarPath);
+  let offset = 0;
+  let paxPath = null;
+  while (offset + 512 <= buf.length) {
+    const header = buf.subarray(offset, offset + 512);
+    // Two consecutive zero blocks mark end-of-archive.
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
+    const typeFlag = header[156];
+    const size = parseTarOctal(header, 124, 12);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    const paddedSize = Math.ceil(size / 512) * 512;
+    offset = dataStart + paddedSize;
+    if (dataEnd > buf.length) {
+      throw new HttpError(400, "truncated tar archive");
+    }
+
+    // PAX extended header ('x') for long filenames > 255 bytes
+    if (typeFlag === 120) {
+      const paxText = buf.subarray(dataStart, dataEnd).toString("utf8");
+      for (const line of paxText.split("\n")) {
+        const eq = line.indexOf(" path=");
+        if (eq !== -1) paxPath = line.slice(eq + 6);
+      }
+      continue;
+    }
+    // GNU LongLink ('L')
+    if (typeFlag === 76) {
+      paxPath = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
+      continue;
+    }
+
+    const entryName = paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    paxPath = null;
+
+    // Only allow regular files ('0' or 0) and directories ('5'); ignore symlinks/devices.
+    if (typeFlag !== 0 && typeFlag !== 48 && typeFlag !== 53) {
+      continue;
+    }
+    const cleaned = entryName.replace(/^\.?\//, "").replace(/\/+$/, "");
+    if (!cleaned || cleaned === ".") continue;
+    const rel = safeRelPath(cleaned);
+    const dest = resolve(targetDir, rel);
+    const checkRel = relative(targetDir, dest);
+    if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
+      throw new HttpError(400, `tar entry escapes workspace: ${entryName}`);
+    }
+    if (typeFlag === 53) {
+      mkdirSync(dest, { recursive: true });
+    } else {
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, buf.subarray(dataStart, dataEnd));
+    }
+  }
+}
+
 function materializeWorkspace(files) {
   if (!Array.isArray(files) || files.length === 0) {
     throw new HttpError(400, "files array must be non-empty");
@@ -152,11 +226,24 @@ function materializeWorkspace(files) {
   mkdirSync(jobDir, { recursive: true });
   try {
     for (const file of files) {
-      const rel = safeRelPath(file.path);
       const src = artifactPath(file.hash);
       if (!existsSync(src)) {
         throw new HttpError(422, `missing artifact ${file.hash} for ${file.path}`);
       }
+      if (file.extract === true) {
+        const targetSub =
+          !file.path || file.path === "." || file.path === "./"
+            ? jobDir
+            : resolve(jobDir, safeRelPath(file.path));
+        const checkRel = relative(jobDir, targetSub);
+        if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
+          throw new HttpError(400, `bundle path escapes workspace: ${file.path}`);
+        }
+        mkdirSync(targetSub, { recursive: true });
+        extractTarArchive(src, targetSub);
+        continue;
+      }
+      const rel = safeRelPath(file.path);
       const dest = resolve(jobDir, rel);
       const checkRel = relative(jobDir, dest);
       if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
@@ -280,6 +367,8 @@ async function handleTest(req, signal) {
     single_seed = false,
     snapshot_id = null,
     cwasm_snapshot_id = null,
+    entry_bins = [],
+    runtime_cmds = [],
   } = body;
 
   if (typeof spec !== "string" || typeof test_name !== "string") {
@@ -304,6 +393,20 @@ async function handleTest(req, signal) {
     }
     if (typeof root === "string" && root.length > 0) {
       cliArgs.push("--root", safeRelPath(root));
+    }
+    if (Array.isArray(entry_bins)) {
+      for (const eb of entry_bins) {
+        if (typeof eb === "string" && eb.includes("=")) {
+          cliArgs.push("--entry-bin", eb);
+        }
+      }
+    }
+    if (Array.isArray(runtime_cmds)) {
+      for (const rc of runtime_cmds) {
+        if (typeof rc === "string" && rc.includes("=")) {
+          cliArgs.push("--runtime-cmd", rc);
+        }
+      }
     }
 
     const extraEnv = {};
@@ -479,10 +582,16 @@ export function createRunnerServer() {
       if (method === "POST" && pathname === "/internal/snapshots/capture") {
         const body = await readJson(req);
         const kind = body.kind === "cwasm" ? "cwasm" : "wasi-state";
-        const jobDir = materializeWorkspace(body.files);
+        const files =
+          Array.isArray(body.files) && body.files.length > 0
+            ? body.files
+            : body.wasm_hash
+              ? [{ path: body.wasm_path || "module.wasm", hash: body.wasm_hash }]
+              : [];
+        const jobDir = materializeWorkspace(files);
         const outFile = join(jobDir, kind === "cwasm" ? "out.cwasm" : "out.snap");
         try {
-          const wasmRel = safeRelPath(body.wasm_path);
+          const wasmRel = safeRelPath(body.wasm_path || files[0]?.path || "module.wasm");
           const wasmAbs = resolve(jobDir, wasmRel);
           const wasmArgs =
             kind === "cwasm"

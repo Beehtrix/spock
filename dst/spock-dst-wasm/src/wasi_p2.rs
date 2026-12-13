@@ -1356,7 +1356,37 @@ async fn invoke_http_proxy(
     }
 }
 
+/// Pre-compile a WASI Preview 2 component into a serialized `.cwasm` artifact for R2 distribution.
+pub fn precompile_component(wasm_path: &Path, out_path: &Path) -> Result<usize> {
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    config.async_support(true);
+    config.consume_fuel(true);
+    let engine = Engine::new(&config)?;
+    let comp = Component::from_file(&engine, wasm_path)
+        .with_context(|| format!("failed to compile component {}", wasm_path.display()))?;
+    let bytes = comp.serialize()?;
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(out_path, &bytes)
+        .with_context(|| format!("failed writing {}", out_path.display()))?;
+    Ok(bytes.len())
+}
+
 fn load_or_compile_component(engine: &Engine, wasm_path: &Path) -> Result<(Component, bool)> {
+    if let Ok(cwasm_env) = std::env::var("SPOCK_CWASM_FILE")
+        && !cwasm_env.trim().is_empty()
+    {
+        let cwasm_path = PathBuf::from(cwasm_env.trim());
+        if cwasm_path.is_file() {
+            // SAFETY: `.cwasm` was produced by this exact `spock-dst-wasm` / wasmtime version.
+            if let Ok(comp) = unsafe { Component::deserialize_file(engine, &cwasm_path) } {
+                return Ok((comp, true));
+            }
+        }
+    }
+
     let meta = fs::metadata(wasm_path)
         .with_context(|| format!("failed to stat {}", wasm_path.display()))?;
     let mtime_ns = meta

@@ -1832,12 +1832,21 @@ fn main() -> Result<()> {
     register_spock_dst_extensions(&mut linker)?;
 
     // Pre-compile mode for R2 `.cwasm` artifact snapshots: `--precompile <in.wasm> <out.cwasm>`.
+    // Supports both WASI Preview 1 core modules and WASI Preview 2 components.
     if argv[0] == "--precompile" {
         if argv.len() < 3 {
             bail!("usage: spock-dst-wasm --precompile <MODULE.wasm> <OUT.cwasm>");
         }
         let wasm_path = PathBuf::from(&argv[1]);
         let out_path = PathBuf::from(&argv[2]);
+        if is_wasm_component(&wasm_path) {
+            let cwasm_bytes = wasi_p2::precompile_component(&wasm_path, &out_path)?;
+            println!(
+                "{}",
+                json!({ "ok": true, "kind": "component", "cwasm_bytes": cwasm_bytes })
+            );
+            return Ok(());
+        }
         let module = Module::from_file(&engine, &wasm_path)
             .with_context(|| format!("failed to compile {}", wasm_path.display()))?;
         let bytes = module.serialize()?;
@@ -1846,7 +1855,7 @@ fn main() -> Result<()> {
         }
         fs::write(&out_path, &bytes)
             .with_context(|| format!("failed writing {}", out_path.display()))?;
-        println!("{}", json!({ "ok": true, "cwasm_bytes": bytes.len() }));
+        println!("{}", json!({ "ok": true, "kind": "module", "cwasm_bytes": bytes.len() }));
         return Ok(());
     }
 

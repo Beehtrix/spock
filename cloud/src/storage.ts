@@ -74,6 +74,17 @@ export interface DeviceTokenRecord {
 
 export type SnapshotKind = "wasi-state" | "cwasm";
 
+export interface ArtifactMeta {
+  readonly hash: string;
+  readonly size: number;
+  readonly kind: string;
+  readonly name: string;
+  readonly storage: "keystone" | "r2";
+  readonly r2Key?: string;
+  readonly chunks?: number;
+  readonly createdAt: number;
+}
+
 export interface SnapshotRecord {
   readonly id: string;
   readonly kind: SnapshotKind;
@@ -182,6 +193,56 @@ export class SpockStorage {
     if (!HEX_SHA256.test(hash)) return false;
     const res = await this.artifacts.get(["meta", hash]);
     return res.found;
+  }
+
+  async getArtifactMeta(hash: string): Promise<ArtifactMeta | null> {
+    if (!HEX_SHA256.test(hash)) return null;
+    const res = await this.artifacts.get(["meta", hash]);
+    if (!res.found) return null;
+    const rec = asRecord(res.value);
+    if (!rec) return null;
+    const storage = rec.storage === "r2" ? "r2" : "keystone";
+    return {
+      hash,
+      size: Number(rec.size ?? 0),
+      kind: String(rec.kind ?? "blob"),
+      name: String(rec.name ?? hash),
+      storage,
+      ...(typeof rec.r2Key === "string" ? { r2Key: rec.r2Key } : {}),
+      ...(typeof rec.chunks === "number" ? { chunks: rec.chunks } : {}),
+      createdAt: Number(rec.createdAt ?? 0),
+    };
+  }
+
+  async putArtifactR2Meta(
+    hash: string,
+    kind: string,
+    name: string,
+    size: number,
+    r2Key: string,
+  ): Promise<{ hash: string; size: number; existed: boolean; storage: "r2" }> {
+    if (!HEX_SHA256.test(hash)) {
+      throw new Error(`invalid artifact hash: ${hash}`);
+    }
+    const existing = await this.artifacts.get(["meta", hash]);
+    if (existing.found) {
+      const rec = asRecord(existing.value);
+      return { hash, size: Number(rec?.size ?? size), existed: true, storage: "r2" };
+    }
+    await this.artifacts.put(
+      ["meta", hash],
+      {
+        hash,
+        size,
+        kind,
+        name,
+        storage: "r2",
+        r2Key,
+        createdAt: Date.now(),
+      },
+      { ifAbsent: true },
+    );
+    return { hash, size, existed: false, storage: "r2" };
   }
 
   async checkArtifacts(
