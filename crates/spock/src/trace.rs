@@ -1317,6 +1317,7 @@ fn push_and_check(
 
 /// Delta-debugging (`ddmin`) shrinker: replays model-valid candidate subsequences of `fail.steps`
 /// against fresh driver resets to find a minimal reproducer of the SAME failure class.
+/// Uses the shared `spock_cli::ddmin` engine verified by `specs/ddmin.spock`.
 fn shrink_failure(
     program: &Program,
     source: &str,
@@ -1325,26 +1326,11 @@ fn shrink_failure(
     driver: &mut DriverProc,
     initial: &RunFailure,
 ) -> Option<RunFailure> {
-    let mut best = initial.steps.clone();
-    let mut best_fail: Option<RunFailure> = None;
-    let mut chunk_size = (best.len() / 2).max(1);
-    let mut attempts = 0usize;
-    const MAX_SHRINK_ATTEMPTS: usize = 96;
-
-    while best.len() > 1 && attempts < MAX_SHRINK_ATTEMPTS {
-        let mut improved = false;
-        let mut start = 0usize;
-        while start < best.len() && attempts < MAX_SHRINK_ATTEMPTS {
-            let end = (start + chunk_size).min(best.len());
-            let mut candidate = Vec::with_capacity(best.len() - (end - start));
-            candidate.extend_from_slice(&best[..start]);
-            candidate.extend_from_slice(&best[end..]);
-            if candidate.is_empty() {
-                start += chunk_size;
-                continue;
-            }
-            attempts += 1;
-            if let Some(fail) = replay_steps(
+    let outcome = spock_cli::ddmin::shrink(
+        &initial.steps,
+        spock_cli::ddmin::DEFAULT_MAX_ATTEMPTS,
+        |candidate| {
+            replay_steps(
                 program,
                 source,
                 spec,
@@ -1353,26 +1339,15 @@ fn shrink_failure(
                 initial.run,
                 initial.seed,
                 &initial.outcome,
-                &candidate,
-            ) && fail.steps.len() < best.len()
-            {
-                best = fail.steps.clone();
-                best_fail = Some(fail);
-                improved = true;
-                break;
-            }
-            start += chunk_size;
-        }
-        if !improved {
-            if chunk_size == 1 {
-                break;
-            }
-            chunk_size = (chunk_size / 2).max(1);
-        } else {
-            chunk_size = (best.len() / 2).max(1);
-        }
-    }
-    best_fail
+                candidate,
+            )
+            .map(|fail| {
+                let len = fail.steps.len();
+                (len, fail)
+            })
+        },
+    );
+    outcome.witness
 }
 
 fn absolutize_path(raw: &str) -> String {

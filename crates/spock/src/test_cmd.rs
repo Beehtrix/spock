@@ -1375,6 +1375,7 @@ fn step_is_enabled(program: &Program, session: &mut Session, action: &str, args:
 /// Delta-debugging (`ddmin`) shrinker over a failing sequence of driven steps.
 /// Pre-validates every step against model preconditions, truncates to the exact failing prefix,
 /// preserves the original failure class, and respawns the driver if a probe crashes it.
+/// Uses the shared `spock_cli::ddmin` engine verified by `specs/ddmin.spock`.
 #[allow(clippy::too_many_arguments)]
 fn shrink_driven(
     program: &Program,
@@ -1386,52 +1387,12 @@ fn shrink_driven(
     failing: &[DrivenStep],
     target_outcome: &Outcome,
 ) -> Option<(Vec<DrivenStep>, String, spock_engine::trace::Report)> {
-    let mut best = failing.to_vec();
-    let mut best_result: Option<(String, spock_engine::trace::Report)> = None;
-    let mut chunk_size = (best.len() / 2).max(1);
-    let mut attempts = 0usize;
-    const MAX_SHRINK_ATTEMPTS: usize = 96;
-
-    while best.len() >= 2 && attempts < MAX_SHRINK_ATTEMPTS {
-        let mut improved = false;
-        let mut i = 0usize;
-        while i < best.len() && attempts < MAX_SHRINK_ATTEMPTS {
-            let end = (i + chunk_size).min(best.len());
-            let mut candidate = Vec::with_capacity(best.len() - (end - i));
-            candidate.extend_from_slice(&best[..i]);
-            candidate.extend_from_slice(&best[end..]);
-            if !candidate.is_empty() {
-                attempts += 1;
-                if let Some((prefix_len, ndjson, rep)) = replay_driven(
-                    program,
-                    session,
-                    driver,
-                    launch,
-                    seed,
-                    faults,
-                    &candidate,
-                    target_outcome,
-                ) && prefix_len < best.len()
-                {
-                    best = candidate[..prefix_len].to_vec();
-                    best_result = Some((ndjson, rep));
-                    improved = true;
-                    break;
-                }
-            }
-            i = end;
-        }
-        if !improved {
-            if chunk_size == 1 {
-                break;
-            }
-            chunk_size = (chunk_size / 2).max(1);
-        } else {
-            chunk_size = (best.len() / 2).max(1);
-        }
-    }
-
-    best_result.map(|(ndjson, rep)| (best, ndjson, rep))
+    let outcome =
+        spock_cli::ddmin::shrink(failing, spock_cli::ddmin::DEFAULT_MAX_ATTEMPTS, |candidate| {
+            replay_driven(program, session, driver, launch, seed, faults, candidate, target_outcome)
+                .map(|(prefix_len, ndjson, rep)| (prefix_len, (ndjson, rep)))
+        });
+    outcome.witness.map(|(ndjson, rep)| (outcome.best, ndjson, rep))
 }
 
 fn build_drive_event(
