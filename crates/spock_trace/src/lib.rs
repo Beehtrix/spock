@@ -45,6 +45,7 @@ pub use adapters::{
     OtelSpan, OtelSpanEvent, default_json_mapper, default_otel_span_mapper, from_json_logs,
     from_json_logs_default, from_otel_json, from_otel_json_default,
 };
+pub mod dst;
 mod event;
 pub use event::{CapturedRecord, CapturedSpan, Level, TargetFilter, TraceEvent};
 

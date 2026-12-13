@@ -11,6 +11,7 @@
 //!      `crypto_hmac_sha256`, `compress_deflate`, `decompress_inflate` in `spock_dst`.
 
 mod crypto;
+mod ctl;
 mod net;
 mod snapshot;
 mod sqlite_dev;
@@ -32,11 +33,13 @@ use serde_json::{Value, json};
 use wasmtime::{Caller, Config, Engine, Linker, Module, Store};
 
 use crate::{
+    ctl::{CTL_DEV_FD, CTL_DEV_PATH, CtlState, ctl_read, ctl_write},
     net::VirtualNet,
     snapshot::SnapshotRunner,
     sqlite_dev::{SQLITE_DEV_FD, SQLITE_DEV_PATH, SqliteDev},
     vfs::{
-        EBADF, EINVAL, ESUCCESS, FILETYPE_CHARACTER_DEVICE, FILETYPE_DIRECTORY, ROOT_FD, VirtualFs,
+        EBADF, EINVAL, EIO, ESUCCESS, FILETYPE_CHARACTER_DEVICE, FILETYPE_DIRECTORY, ROOT_FD,
+        VirtualFs,
     },
     warm::{WARM_DEV_FD, WARM_DEV_PATH, WarmCtrl, WarmRunner, warm_read, warm_write},
     wasi_p2::{ComponentRunner, is_wasm_component},
@@ -139,6 +142,8 @@ pub(crate) struct SandboxState {
     pub(crate) rng: SplitMix64,
     /// Monotonic virtual time in nanoseconds (starts at 1s so Go runtime never sees 0).
     pub(crate) virtual_ns: u64,
+    /// Signed offset applied only to wall clock (`CLOCK_REALTIME`) for NTP skew/backward jumps.
+    pub(crate) wall_offset_ns: i64,
     pub(crate) args: Vec<String>,
     pub(crate) envs: Vec<String>,
     pub(crate) stdout: Vec<u8>,
@@ -148,6 +153,7 @@ pub(crate) struct SandboxState {
     pub(crate) vfs: VirtualFs,
     pub(crate) net: VirtualNet,
     pub(crate) sqlite_dev: SqliteDev,
+    pub(crate) ctl: CtlState,
     pub(crate) warm_ctrl: Option<WarmCtrl>,
 }
 
@@ -176,6 +182,7 @@ impl SandboxState {
             rng: SplitMix64::new(seed),
             // Non-zero deterministic monotonic start (Go's runtime panics if nanotime() == 0).
             virtual_ns: 1_000_000_000,
+            wall_offset_ns: 0,
             args,
             envs,
             stdout: Vec::with_capacity(4096),
@@ -185,6 +192,7 @@ impl SandboxState {
             vfs,
             net: VirtualNet::from_faults(faults),
             sqlite_dev: SqliteDev::new(),
+            ctl: CtlState::new(),
             warm_ctrl: None,
         }
     }
@@ -202,6 +210,7 @@ impl SandboxState {
     ) {
         self.rng = SplitMix64::new(seed);
         self.virtual_ns = virtual_ns;
+        self.wall_offset_ns = 0;
         self.args.clear();
         self.args.push("spock-dst-wasm".to_owned());
         self.args.extend(extra_args.iter().cloned());
@@ -218,11 +227,21 @@ impl SandboxState {
         self.vfs = vfs;
         self.net = net;
         self.sqlite_dev = SqliteDev::new();
+        self.ctl = CtlState::new();
+    }
+
+    pub(crate) fn wall_now_ns(&self) -> u64 {
+        let base = VIRTUAL_EPOCH_NS.saturating_add(self.virtual_ns);
+        if self.wall_offset_ns >= 0 {
+            base.saturating_add(self.wall_offset_ns as u64)
+        } else {
+            base.saturating_sub(self.wall_offset_ns.unsigned_abs())
+        }
     }
 
     fn clock_now(&self, clock_id: i32) -> Option<u64> {
         match clock_id {
-            CLOCK_REALTIME => Some(VIRTUAL_EPOCH_NS.saturating_add(self.virtual_ns)),
+            CLOCK_REALTIME => Some(self.wall_now_ns()),
             CLOCK_MONOTONIC | 2 | 3 => Some(self.virtual_ns),
             _ => None,
         }
@@ -561,8 +580,12 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                     write_u32(mem.data_mut(&mut caller), opened_fd_ptr, WARM_DEV_FD as u32)?;
                     return Ok(ESUCCESS);
                 }
+                if resolved == CTL_DEV_PATH {
+                    write_u32(mem.data_mut(&mut caller), opened_fd_ptr, CTL_DEV_FD as u32)?;
+                    return Ok(ESUCCESS);
+                }
             }
-            let now = caller.data().virtual_ns;
+            let now = caller.data().wall_now_ns();
             match caller.data_mut().vfs.path_open(
                 dirfd,
                 &rel_path,
@@ -622,7 +645,23 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
                 return Ok(ESUCCESS);
             }
-            let now = caller.data().virtual_ns;
+            if fd == CTL_DEV_FD {
+                let n = ctl_write(caller.data_mut(), &chunks);
+                write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
+                return Ok(ESUCCESS);
+            }
+            let now = caller.data().wall_now_ns();
+            let chaos_pct = caller.data().vfs.chaos_write_err_pct;
+            if chaos_pct > 0 && (caller.data_mut().rng.next_u64() % 100) < u64::from(chaos_pct) {
+                caller.data_mut().vfs.ioerr_count += 1;
+                let at_ms = now / 1_000_000;
+                caller.data_mut().ctl.record(
+                    "vfs",
+                    at_ms,
+                    json!({ "op": "write_chaos_eio", "fd": fd }),
+                );
+                return Ok(EIO);
+            }
             match caller.data_mut().vfs.fd_write(fd, &chunks, now) {
                 Ok(n) => {
                     write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
@@ -658,7 +697,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                     chunks.extend_from_slice(data.get(buf_ptr..end).context("fd_pwrite oob")?);
                 }
             }
-            let now = caller.data().virtual_ns;
+            let now = caller.data().wall_now_ns();
             match caller.data_mut().vfs.fd_pwrite(fd, offset as u64, &chunks, now) {
                 Ok(n) => {
                     write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
@@ -705,6 +744,8 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                     let _ = caller.set_fuel(DEFAULT_FUEL_LIMIT);
                 }
                 Ok(n)
+            } else if fd == CTL_DEV_FD {
+                Ok(ctl_read(caller.data_mut(), &mut buf))
             } else {
                 caller.data_mut().vfs.fd_read(fd, &mut buf)
             };
@@ -815,7 +856,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
     )?;
 
     linker.func_wrap(WASI, "fd_close", |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
-        if (0..=2).contains(&fd) || fd == SQLITE_DEV_FD || fd == WARM_DEV_FD {
+        if (0..=2).contains(&fd) || fd == SQLITE_DEV_FD || fd == WARM_DEV_FD || fd == CTL_DEV_FD {
             ESUCCESS
         } else {
             caller.data_mut().vfs.fd_close(fd)
@@ -823,14 +864,26 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
     })?;
 
     linker.func_wrap(WASI, "fd_sync", |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
-        if (0..=2).contains(&fd) { ESUCCESS } else { caller.data_mut().vfs.fd_sync(fd) }
+        if (0..=2).contains(&fd) || fd == CTL_DEV_FD {
+            ESUCCESS
+        } else {
+            let now_ms = caller.data().wall_now_ns() / 1_000_000;
+            caller.data_mut().ctl.record("vfs", now_ms, json!({ "op": "fsync", "fd": fd }));
+            caller.data_mut().vfs.fd_sync(fd)
+        }
     })?;
 
     linker.func_wrap(
         WASI,
         "fd_datasync",
         |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
-            if (0..=2).contains(&fd) { ESUCCESS } else { caller.data_mut().vfs.fd_sync(fd) }
+            if (0..=2).contains(&fd) || fd == CTL_DEV_FD {
+                ESUCCESS
+            } else {
+                let now_ms = caller.data().wall_now_ns() / 1_000_000;
+                caller.data_mut().ctl.record("vfs", now_ms, json!({ "op": "fdatasync", "fd": fd }));
+                caller.data_mut().vfs.fd_sync(fd)
+            }
         },
     )?;
 
@@ -841,7 +894,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             if size < 0 {
                 return EINVAL;
             }
-            let now = caller.data().virtual_ns;
+            let now = caller.data().wall_now_ns();
             caller.data_mut().vfs.fd_set_size(fd, size as u64, now)
         },
     )?;
@@ -853,7 +906,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let mem = get_memory(&mut caller)?;
             let (ft, rights) = if (0..=2).contains(&fd) {
                 (FILETYPE_CHARACTER_DEVICE, if fd == 0 { 1u64 << 1 } else { 1u64 << 6 })
-            } else if fd == SQLITE_DEV_FD || fd == WARM_DEV_FD {
+            } else if fd == SQLITE_DEV_FD || fd == WARM_DEV_FD || fd == CTL_DEV_FD {
                 (FILETYPE_CHARACTER_DEVICE, u64::MAX >> 2)
             } else if let Some(f) = caller.data().vfs.fds.get(&fd) {
                 let ft = if f.is_dir { FILETYPE_DIRECTORY } else { vfs::FILETYPE_REGULAR_FILE };
@@ -876,7 +929,8 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         "fd_filestat_get",
         |mut caller: Caller<'_, SandboxState>, fd: i32, stat_ptr: u32| -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            if (0..=2).contains(&fd) || fd == SQLITE_DEV_FD || fd == WARM_DEV_FD {
+            if (0..=2).contains(&fd) || fd == SQLITE_DEV_FD || fd == WARM_DEV_FD || fd == CTL_DEV_FD
+            {
                 write_filestat(
                     mem.data_mut(&mut caller),
                     stat_ptr,
@@ -909,7 +963,9 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let mem = get_memory(&mut caller)?;
             let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
             if let Ok(resolved) = caller.data().vfs.resolve_path(dirfd, &rel)
-                && (resolved == SQLITE_DEV_PATH || resolved == WARM_DEV_PATH)
+                && (resolved == SQLITE_DEV_PATH
+                    || resolved == WARM_DEV_PATH
+                    || resolved == CTL_DEV_PATH)
             {
                 write_filestat(
                     mem.data_mut(&mut caller),
@@ -940,7 +996,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
             let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
-            let now = caller.data().virtual_ns;
+            let now = caller.data().wall_now_ns();
             Ok(caller.data_mut().vfs.create_dir(dirfd, &rel, now))
         },
     )?;

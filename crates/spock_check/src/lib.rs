@@ -48,6 +48,13 @@ impl Cache {
         Some(Cache { dir, build, write: Mutex::new(()) })
     }
 
+    /// Open a cache directory with an explicit [`BuildId`] (for tests and WASI targets where the
+    /// running executable path isn't exposed via `dladdr`).
+    pub fn open_with_build(path: &Path, build: BuildId) -> Option<Cache> {
+        let dir = CacheDir::open(&path.join(FORMAT))?;
+        Some(Cache { dir, build, write: Mutex::new(()) })
+    }
+
     /// Where the cache is unless a run says otherwise: `$SPOCK_CACHE_DIR`, or spock's folder in
     /// the user's cache directory, which every worktree shares.
     pub fn default_path() -> Option<PathBuf> {

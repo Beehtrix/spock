@@ -21,6 +21,7 @@ pub const EINVAL: i32 = 28;
 pub const EIO: i32 = 29;
 pub const EISDIR: i32 = 31;
 pub const ENOENT: i32 = 44;
+pub const ENOSPC: i32 = 51;
 pub const ENOTDIR: i32 = 54;
 pub const ENOTEMPTY: i32 = 55;
 
@@ -127,12 +128,28 @@ pub struct VirtualFs {
     pub next_fd: i32,
     /// When `Some(0)`, the next file write fails with `EIO`; decremented on each write.
     pub write_err_countdown: Option<u32>,
+    /// When `Some(max_bytes)`, the next file write writes at most `max_bytes` and returns `EIO`.
+    pub torn_write_max_bytes: Option<usize>,
+    /// Optional disk-space quota in bytes; writes exceeding it fail with `ENOSPC`.
+    pub max_bytes: Option<u64>,
+    /// Optional ambient write-error chaos probability (0..=100).
+    pub chaos_write_err_pct: u8,
     /// Total `fsync` calls performed (observable telemetry).
     pub sync_count: u64,
+    /// Total file write calls performed.
+    pub write_count: u64,
+    /// Total file read calls performed.
+    pub read_count: u64,
     /// Total injected `EIO` faults.
     pub ioerr_count: u64,
+    /// Total injected `ENOSPC` faults.
+    pub enospc_count: u64,
+    /// Total injected torn-write faults.
+    pub torn_write_count: u64,
     /// Total simulated power-loss crashes.
     pub power_loss_count: u64,
+    /// Total injected silent file corruptions.
+    pub corrupt_count: u64,
 }
 
 impl Default for VirtualFs {
@@ -155,10 +172,73 @@ impl VirtualFs {
             fds,
             next_fd: ROOT_FD + 1,
             write_err_countdown: None,
+            torn_write_max_bytes: None,
+            max_bytes: None,
+            chaos_write_err_pct: 0,
             sync_count: 0,
+            write_count: 0,
+            read_count: 0,
             ioerr_count: 0,
+            enospc_count: 0,
+            torn_write_count: 0,
             power_loss_count: 0,
+            corrupt_count: 0,
         }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.nodes
+            .values()
+            .filter(|n| n.dirty_exists && !n.is_dir)
+            .map(|n| n.dirty_data.len() as u64)
+            .sum()
+    }
+
+    pub fn dirty_file_count(&self) -> u64 {
+        self.nodes
+            .values()
+            .filter(|n| {
+                !n.is_dir && (n.dirty_exists != n.durable_exists || n.dirty_data != n.durable_data)
+            })
+            .count() as u64
+    }
+
+    /// Flip bits in a file's durable & dirty storage to simulate silent on-disk bit-rot.
+    pub fn corrupt_file(&mut self, path: &str, offset: usize, xor_mask: u8) -> bool {
+        let Ok(norm) = self.resolve_path(ROOT_FD, path) else {
+            return false;
+        };
+        let Some(node) = self.nodes.get_mut(&norm) else {
+            return false;
+        };
+        if node.is_dir || !node.dirty_exists {
+            return false;
+        }
+        let mask = if xor_mask == 0 { 0xFF } else { xor_mask };
+        let mut changed = false;
+        let dirty = Arc::make_mut(&mut node.dirty_data);
+        if offset < dirty.len() {
+            dirty[offset] ^= mask;
+            changed = true;
+        }
+        if node.durable_exists {
+            let durable = Arc::make_mut(&mut node.durable_data);
+            if offset < durable.len() {
+                durable[offset] ^= mask;
+                changed = true;
+            }
+        }
+        if changed {
+            self.corrupt_count += 1;
+        }
+        changed
+    }
+
+    pub fn clear_faults(&mut self) {
+        self.write_err_countdown = None;
+        self.torn_write_max_bytes = None;
+        self.max_bytes = None;
+        self.chaos_write_err_pct = 0;
     }
 
     /// Load an entire host directory tree into a hermetic, Copy-on-Write durable `VirtualFs`.
@@ -356,6 +436,7 @@ impl VirtualFs {
         bytes: &[u8],
         now_ns: u64,
     ) -> Result<usize, i32> {
+        self.write_count += 1;
         if let Some(cnt) = self.write_err_countdown {
             if cnt == 0 {
                 self.write_err_countdown = None;
@@ -363,6 +444,40 @@ impl VirtualFs {
                 return Err(EIO);
             }
             self.write_err_countdown = Some(cnt - 1);
+        }
+        if let Some(max_partial) = self.torn_write_max_bytes.take() {
+            let node = self.nodes.get_mut(path).ok_or(EBADF)?;
+            if !node.dirty_exists {
+                return Err(ENOENT);
+            }
+            if node.is_dir {
+                return Err(EISDIR);
+            }
+            let take = bytes.len().min(max_partial);
+            if take > 0 {
+                let data = Arc::make_mut(&mut node.dirty_data);
+                let start = if append { data.len() } else { offset as usize };
+                let end = start.checked_add(take).ok_or(EINVAL)?;
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[start..end].copy_from_slice(&bytes[..take]);
+                node.mtime_ns = now_ns;
+            }
+            self.torn_write_count += 1;
+            self.ioerr_count += 1;
+            return Err(EIO);
+        }
+        if let Some(limit) = self.max_bytes {
+            let cur_total = self.total_bytes();
+            let cur_file_len = self.nodes.get(path).map(|n| n.dirty_data.len() as u64).unwrap_or(0);
+            let start = if append { cur_file_len } else { offset };
+            let new_file_len = cur_file_len.max(start.saturating_add(bytes.len() as u64));
+            let delta = new_file_len.saturating_sub(cur_file_len);
+            if cur_total.saturating_add(delta) > limit {
+                self.enospc_count += 1;
+                return Err(ENOSPC);
+            }
         }
         let node = self.nodes.get_mut(path).ok_or(EBADF)?;
         if !node.dirty_exists {
@@ -383,6 +498,7 @@ impl VirtualFs {
     }
 
     pub fn fd_read(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, i32> {
+        self.read_count += 1;
         let (path, offset) = {
             let f = self.fds.get(&fd).ok_or(EBADF)?;
             if f.is_dir {

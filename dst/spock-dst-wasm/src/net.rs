@@ -21,6 +21,8 @@ pub struct Packet {
 pub struct VirtualNet {
     pub queues: BTreeMap<u32, Vec<Packet>>,
     pub partitioned: BTreeSet<u32>,
+    /// Directed `(from, to)` links blocked by asymmetric partitions.
+    pub blocked_links: BTreeSet<(u32, u32)>,
     pub drop_pct: u8,
     pub reorder_pct: u8,
     pub duplicate_pct: u8,
@@ -37,6 +39,7 @@ impl VirtualNet {
         Self {
             queues: BTreeMap::new(),
             partitioned: BTreeSet::new(),
+            blocked_links: BTreeSet::new(),
             drop_pct: pct("drop"),
             reorder_pct: pct("reorder"),
             duplicate_pct: pct("duplicate"),
@@ -55,6 +58,22 @@ impl VirtualNet {
         }
     }
 
+    pub fn set_link_blocked(&mut self, from: u32, to: u32, blocked: bool) {
+        if blocked {
+            self.blocked_links.insert((from, to));
+        } else {
+            self.blocked_links.remove(&(from, to));
+        }
+    }
+
+    pub fn clear_faults(&mut self) {
+        self.partitioned.clear();
+        self.blocked_links.clear();
+        self.drop_pct = 0;
+        self.reorder_pct = 0;
+        self.duplicate_pct = 0;
+    }
+
     /// Enqueue a packet from `from` to `to`, injecting partition/drop/duplicate/reorder faults
     /// strictly from the host's deterministic PRNG.
     ///
@@ -68,7 +87,10 @@ impl VirtualNet {
         mut rng_u64: impl FnMut() -> u64,
     ) -> i32 {
         self.sent_count += 1;
-        if self.partitioned.contains(&from) || self.partitioned.contains(&to) {
+        if self.partitioned.contains(&from)
+            || self.partitioned.contains(&to)
+            || self.blocked_links.contains(&(from, to))
+        {
             self.dropped_count += 1;
             return 0;
         }

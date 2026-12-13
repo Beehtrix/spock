@@ -32,6 +32,11 @@ struct Binary {
 pub struct BuildId(Digest);
 
 impl BuildId {
+    /// Construct a `BuildId` from an explicit digest (useful in tests and non-Unix / WASI hosts).
+    pub const fn from_digest(digest: Digest) -> Self {
+        Self(digest)
+    }
+
     /// The file this code was loaded from: a napi `.node` library, or the executable.
     fn binary_path() -> Option<PathBuf> {
         #[cfg(unix)]

@@ -1832,6 +1832,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "spock_trace",
  "tempfile",
  "tracing",
 ]
@@ -1843,9 +1844,11 @@ dependencies = [
  "humantime",
  "postcard",
  "serde",
+ "serde_json",
  "spock_cache",
  "spock_engine",
  "spock_ir",
+ "spock_trace",
  "spock_types",
  "tempfile",
 ]
