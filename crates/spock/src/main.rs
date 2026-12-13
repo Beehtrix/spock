@@ -4,6 +4,7 @@
 //! `--json` keeps each engine's actual report as JSON lines. `trace` never grades
 //! conformance by model expectations.
 
+mod cloud_cmd;
 mod config;
 mod daemon_cmd;
 mod fmt_cmd;
@@ -71,6 +72,8 @@ enum Command {
     /// `gen` (generate concrete valid NDJSON traces), and `drive` (model-driven testing of any
     /// implementation process over JSON stdio, with automatic counterexample shrinking).
     Trace(trace::TraceArgs),
+    /// Connect to and manage a remote `spock cloud` Cloudflare Workers + Containers deployment.
+    Cloud(cloud_cmd::CloudArgs),
     /// Manage the local `spockd` daemon (warm JIT cache, file-watching pre-warmer, live sessions).
     Daemon(daemon_cmd::DaemonArgs),
     /// Serve the Model Context Protocol (MCP) over stdio, backed by `spockd`.
@@ -113,6 +116,8 @@ struct CheckArgs {
     suite: suite::SuiteArgs,
     #[command(flatten)]
     config: config::Args,
+    #[command(flatten)]
+    cloud: cloud_cmd::CloudTargetArgs,
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
@@ -170,6 +175,7 @@ fn main() -> ExitCode {
         Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
         Some(Command::Trace(args)) => trace::run(args),
+        Some(Command::Cloud(args)) => cloud_cmd::run(args),
         Some(Command::Daemon(args)) => daemon_cmd::run(args),
         Some(Command::Mcp(args)) => mcp_cmd::run(args),
         Some(Command::Types(args)) => types_cmd::run(args),
@@ -257,6 +263,34 @@ fn check(args: CheckArgs) -> ExitCode {
     };
     if args.ir {
         return suite::inspect(args.suite, args.symbolic);
+    }
+    match cloud_cmd::resolve_target(args.cloud) {
+        Ok(cloud_cmd::Target::Cloud(cfg)) => {
+            return cloud_cmd::execute_check(
+                &cfg,
+                &args.suite,
+                cloud_cmd::CloudCheckOptions {
+                    max_distinct: args.max_distinct.or(defaults.max_distinct),
+                    symbolic: args.symbolic,
+                    depth: args.depth,
+                    solver: args.solver.as_str(),
+                    timeout: args.timeout,
+                    dump_smt: args.dump_smt,
+                    no_coi: args.no_coi,
+                    no_por: args.no_por,
+                    exact: args.exact,
+                },
+            );
+        }
+        Ok(cloud_cmd::Target::Local) => {}
+        Err(error) => {
+            if args.suite.json {
+                eprintln!("{}", json_stderr_error(&error));
+            } else {
+                eprintln!("error: {error}");
+            }
+            return ExitCode::from(SPEC_ERROR);
+        }
     }
     let engine = if args.symbolic {
         suite::run::Engine::Symbolic(suite::run::SymbolicSettings {

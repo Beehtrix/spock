@@ -1,0 +1,1481 @@
+//! `spock cloud`: connect to and dispatch `test`, `check`, and `prove` workloads to a
+//! remote Cloudflare Workers + Containers deployment (`./cloud/`).
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Write as _,
+    path::{Component, Path, PathBuf},
+    process::{Command, ExitCode},
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::{SPEC_ERROR, specs};
+
+/// Shared `--cloud` / `--local` flags embedded in `spock test`, `spock check`, and `spock prove`.
+#[derive(clap::Args, Clone, Copy, Debug, Default)]
+pub(crate) struct CloudTargetArgs {
+    /// Run remotely on the connected `spock cloud` endpoint.
+    #[arg(long, conflicts_with = "local")]
+    pub(crate) cloud: bool,
+    /// Force local execution even when `spock cloud` is enabled by default.
+    #[arg(long, conflicts_with = "cloud")]
+    pub(crate) local: bool,
+}
+
+#[derive(clap::Args)]
+pub struct CloudArgs {
+    #[command(subcommand)]
+    command: CloudCommand,
+}
+
+#[derive(clap::Subcommand)]
+enum CloudCommand {
+    /// Connect to a `spock cloud` Worker (auto-authenticates via Cloudflare Access / `cloudflared`
+    /// when no `--token` is given) and save config to `~/.config/spock/cloud.json` (0600).
+    Connect {
+        /// Base URL of the `spock cloud` Worker (e.g. `https://spock.example.com`).
+        url: String,
+        /// Optional static Bearer auth token (falls back to `$SPOCK_CLOUD_TOKEN`; omit to use Cloudflare Access).
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Force Cloudflare Access authentication via `cloudflared access token/login`.
+        #[arg(long, conflicts_with = "token")]
+        access: bool,
+        /// Automatically route `spock test`, `spock check`, and `spock prove` to the cloud by default.
+        #[arg(long)]
+        default: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the connected cloud endpoint, live health, available runtimes, and default mode.
+    Status {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the saved cloud connection configuration.
+    Disconnect {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List running and recent cloud jobs from KeystoneDB.
+    Jobs {
+        /// Show only currently running jobs.
+        #[arg(long)]
+        running: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show logs for a cloud job by ID.
+    Logs {
+        /// Job ID from `spock cloud jobs`.
+        job_id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List R2-backed DST WASI state & `.cwasm` snapshots.
+    Snapshots {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum AuthMode {
+    #[default]
+    Bearer,
+    Access,
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CloudConfig {
+    pub(crate) endpoint: String,
+    #[serde(default)]
+    pub(crate) auth_mode: AuthMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) user: Option<String>,
+    #[serde(default)]
+    pub(crate) default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ContainerPoolInfo {
+    #[serde(default)]
+    pub(crate) max_instances: u64,
+    #[serde(default)]
+    pub(crate) default_instance_type: String,
+    #[serde(default)]
+    pub(crate) default_shards: Option<u64>,
+    #[serde(default)]
+    pub(crate) scheduling_policy: String,
+    #[serde(default)]
+    pub(crate) inactivity_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HealthResponse {
+    pub(crate) ok: bool,
+    #[serde(default)]
+    pub(crate) service: String,
+    #[serde(default)]
+    pub(crate) version: String,
+    #[serde(default)]
+    pub(crate) protocol_version: u32,
+    #[serde(default)]
+    pub(crate) runtimes: Vec<String>,
+    #[serde(default)]
+    pub(crate) auth_required: bool,
+    #[serde(default)]
+    pub(crate) authenticated: bool,
+    #[serde(default)]
+    pub(crate) container_pool: Option<ContainerPoolInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArtifactRef {
+    pub(crate) path: String,
+    pub(crate) hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LocalArtifact {
+    pub(crate) rel_path: String,
+    pub(crate) disk_path: PathBuf,
+    pub(crate) kind: &'static str,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactCheckResponse {
+    #[allow(dead_code)]
+    present: Vec<String>,
+    missing: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CloudTestRequest {
+    pub(crate) files: Vec<ArtifactRef>,
+    pub(crate) spec: String,
+    pub(crate) test_name: String,
+    pub(crate) runtime: String,
+    pub(crate) mode: String,
+    pub(crate) seed_start: u64,
+    pub(crate) seed_end: u64,
+    pub(crate) steps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shards: Option<u64>,
+    pub(crate) stop_on_fail: bool,
+    pub(crate) expect: String,
+    pub(crate) coverage: String,
+    pub(crate) single_seed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) snapshot_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CloudTestMeta {
+    #[allow(dead_code)]
+    pub(crate) shards_requested: u64,
+    #[allow(dead_code)]
+    pub(crate) shards_completed: u64,
+    #[allow(dead_code)]
+    pub(crate) stopped_early: bool,
+    #[allow(dead_code)]
+    pub(crate) wall_ms: u64,
+    #[allow(dead_code)]
+    pub(crate) runner_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CloudTestResponse {
+    pub(crate) result: serde_json::Value,
+    #[allow(dead_code)]
+    pub(crate) cloud: CloudTestMeta,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CloudCheckRequest {
+    pub(crate) files: Vec<ArtifactRef>,
+    pub(crate) paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root: Option<String>,
+    pub(crate) json: bool,
+    pub(crate) quiet: bool,
+    pub(crate) ignore_expect: bool,
+    pub(crate) no_cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) workers: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) max_distinct: Option<u64>,
+    pub(crate) symbolic: bool,
+    pub(crate) depth: usize,
+    pub(crate) solver: String,
+    pub(crate) timeout: u64,
+    pub(crate) dump_smt: bool,
+    pub(crate) no_coi: bool,
+    pub(crate) no_por: bool,
+    pub(crate) exact: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CloudProveRequest {
+    pub(crate) files: Vec<ArtifactRef>,
+    pub(crate) paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root: Option<String>,
+    pub(crate) json: bool,
+    pub(crate) quiet: bool,
+    pub(crate) ignore_expect: bool,
+    pub(crate) no_cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) workers: Option<u64>,
+    pub(crate) solver: String,
+    pub(crate) timeout: u64,
+    pub(crate) no_vacuity: bool,
+    pub(crate) dump_smt: bool,
+    pub(crate) triage_depth: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CommandRunResponse {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    #[allow(dead_code)]
+    pub(crate) elapsed_ms: u64,
+    #[allow(dead_code)]
+    pub(crate) runner_id: String,
+}
+
+/// Where a command (`test`, `check`, `prove`) should run.
+pub(crate) enum Target {
+    Local,
+    Cloud(CloudConfig),
+}
+
+pub(crate) fn resolve_target(args: CloudTargetArgs) -> Result<Target, String> {
+    if args.local {
+        return Ok(Target::Local);
+    }
+    let saved = load_config()?;
+    if args.cloud {
+        let Some(cfg) = saved else {
+            return Err(
+                "not connected to spock cloud (run `spock cloud connect <URL> --token <TOKEN>`)"
+                    .into(),
+            );
+        };
+        return Ok(Target::Cloud(cfg));
+    }
+    if let Some(cfg) = saved
+        && cfg.default
+    {
+        return Ok(Target::Cloud(cfg));
+    }
+    Ok(Target::Local)
+}
+
+pub fn run(args: CloudArgs) -> ExitCode {
+    match args.command {
+        CloudCommand::Connect { url, token, access, default, json } => {
+            run_connect(url, token, access, default, json)
+        }
+        CloudCommand::Status { json } => run_status(json),
+        CloudCommand::Disconnect { json } => run_disconnect(json),
+        CloudCommand::Jobs { running, json } => run_jobs(running, json),
+        CloudCommand::Logs { job_id, json } => run_logs(&job_id, json),
+        CloudCommand::Snapshots { json } => run_snapshots(json),
+    }
+}
+
+fn is_loopback_url(endpoint: &str) -> bool {
+    let rest = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))
+        .unwrap_or(endpoint);
+    let host = rest.split('/').next().unwrap_or("");
+    let host_only = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(host_only.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn cloudflared_bin() -> String {
+    std::env::var("SPOCK_CLOUDFLARED_BIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "cloudflared".to_owned())
+}
+
+fn has_cloudflared() -> bool {
+    let bin = cloudflared_bin();
+    if bin.contains('/') {
+        return Path::new(&bin).is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&bin).is_file()))
+}
+
+fn fetch_cloudflared_access_token(origin: &str) -> Result<String, String> {
+    let bin = cloudflared_bin();
+    let out = Command::new(&bin)
+        .args(["access", "token", &format!("-app={origin}")])
+        .output()
+        .map_err(|e| format!("failed to run `{bin} access token`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("cloudflared access token failed: {stderr}"));
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if tok.is_empty() {
+        return Err("cloudflared returned an empty Access token".into());
+    }
+    Ok(tok)
+}
+
+fn run_cloudflared_login(origin: &str) -> Result<(), String> {
+    let bin = cloudflared_bin();
+    let status = Command::new(&bin)
+        .args(["access", "login", origin])
+        .status()
+        .map_err(|e| format!("failed to run `{bin} access login`: {e}"))?;
+    if !status.success() {
+        return Err(format!("cloudflared access login exited with {status}"));
+    }
+    Ok(())
+}
+
+fn normalize_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(format!("invalid cloud URL `{raw}`: expected http:// or https:// scheme"));
+    }
+    if trimmed.len() <= "https://".len() {
+        return Err(format!("invalid cloud URL `{raw}`: missing host"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn run_connect(
+    url: String,
+    token: Option<String>,
+    force_access: bool,
+    default: bool,
+    as_json: bool,
+) -> ExitCode {
+    let endpoint = match normalize_endpoint(&url) {
+        Ok(u) => u,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(2);
+        }
+    };
+    let explicit_token =
+        token.or_else(|| std::env::var("SPOCK_CLOUD_TOKEN").ok().filter(|v| !v.trim().is_empty()));
+    let has_service_token =
+        std::env::var("CF_ACCESS_CLIENT_ID").ok().is_some_and(|v| !v.trim().is_empty())
+            && std::env::var("CF_ACCESS_CLIENT_SECRET").ok().is_some_and(|v| !v.trim().is_empty());
+
+    let use_access = force_access
+        || (explicit_token.is_none()
+            && !has_service_token
+            && !is_loopback_url(&endpoint)
+            && has_cloudflared());
+
+    if use_access && fetch_cloudflared_access_token(&endpoint).is_err() {
+        if !as_json {
+            eprintln!("Opening Cloudflare Access sign-in for {endpoint}...");
+        }
+        if let Err(e) = run_cloudflared_login(&endpoint) {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    }
+
+    let auth_mode = if use_access {
+        AuthMode::Access
+    } else if explicit_token.is_some() {
+        AuthMode::Bearer
+    } else {
+        AuthMode::None
+    };
+
+    let mut cfg = CloudConfig { endpoint, auth_mode, token: explicit_token, user: None, default };
+    let mut client = CloudClient::new(&cfg);
+
+    // Exchange Cloudflare Access JWT for a scoped device token stored in KeystoneDB.
+    let health = if use_access {
+        match client.exchange_access_login() {
+            Ok((minted_token, user, health)) => {
+                if let Some(tok) = minted_token {
+                    cfg.token = Some(tok);
+                }
+                cfg.user = user;
+                health
+            }
+            Err(_) => match client.health() {
+                Ok(h) => h,
+                Err(e) => {
+                    emit_error(as_json, &format!("failed to connect to {}: {e}", cfg.endpoint));
+                    return ExitCode::from(1);
+                }
+            },
+        }
+    } else {
+        match client.health() {
+            Ok(h) => h,
+            Err(e) => {
+                emit_error(as_json, &format!("failed to connect to {}: {e}", cfg.endpoint));
+                return ExitCode::from(1);
+            }
+        }
+    };
+
+    if !health.ok {
+        emit_error(as_json, &format!("endpoint {} reported ok=false", cfg.endpoint));
+        return ExitCode::from(1);
+    }
+    if health.auth_required && !health.authenticated {
+        emit_error(
+            as_json,
+            "endpoint requires authentication; run with Cloudflare Access (`cloudflared`) or pass `--token <TOKEN>`",
+        );
+        return ExitCode::from(1);
+    }
+
+    let path = match save_config(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            emit_error(as_json, &format!("failed to save cloud config: {e}"));
+            return ExitCode::from(1);
+        }
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "connected": true,
+                "endpoint": cfg.endpoint,
+                "default": cfg.default,
+                "config_path": path.display().to_string(),
+                "health": health,
+            }))
+            .expect("serialize connect json")
+        );
+    } else {
+        println!("Connected to {}", cfg.endpoint);
+        println!("  version:  {}", health.version);
+        if let Some(user) = &cfg.user {
+            println!("  user:     {user}");
+        }
+        println!("  runtimes: {}", health.runtimes.join(", "));
+        if let Some(pool) = &health.container_pool {
+            println!(
+                "  pool:     up to {} containers ({}, {})",
+                pool.max_instances, pool.default_instance_type, pool.scheduling_policy
+            );
+        }
+        println!("  admin:    {}/admin", cfg.endpoint);
+        println!("  mcp:      {}/mcp", cfg.endpoint);
+        println!(
+            "  default:  {}",
+            if cfg.default { "enabled (auto-cloud)" } else { "off (use --cloud)" }
+        );
+        println!("  config:   {} (mode 0600)", path.display());
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_status(as_json: bool) -> ExitCode {
+    let path = match config_path() {
+        Ok(p) => p,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "connected": false,
+                        "config_path": path.display().to_string(),
+                    }))
+                    .expect("serialize status json")
+                );
+            } else {
+                println!("spock cloud: not connected");
+                println!("  connect: spock cloud connect <URL> --token <TOKEN> [--default]");
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut client = CloudClient::new(&cfg);
+    match client.health() {
+        Ok(health) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "connected": true,
+                        "healthy": health.ok,
+                        "endpoint": cfg.endpoint,
+                        "default": cfg.default,
+                        "has_token": cfg.token.is_some(),
+                        "config_path": path.display().to_string(),
+                        "health": health,
+                    }))
+                    .expect("serialize status json")
+                );
+            } else {
+                println!("spock cloud: connected");
+                println!("  endpoint: {}", cfg.endpoint);
+                println!("  health:   {}", if health.ok { "ok" } else { "unhealthy" });
+                println!("  version:  {}", health.version);
+                println!("  runtimes: {}", health.runtimes.join(", "));
+                if let Some(pool) = &health.container_pool {
+                    println!(
+                        "  pool:     max_instances={}, instance_type={}, policy={}",
+                        pool.max_instances, pool.default_instance_type, pool.scheduling_policy
+                    );
+                }
+                println!(
+                    "  auth:     {}",
+                    if !health.auth_required {
+                        "none"
+                    } else if health.authenticated {
+                        "authenticated"
+                    } else {
+                        "unauthenticated"
+                    }
+                );
+                println!("  default:  {}", if cfg.default { "enabled" } else { "disabled" });
+            }
+            if health.ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
+        Err(e) => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "connected": true,
+                        "healthy": false,
+                        "endpoint": cfg.endpoint,
+                        "default": cfg.default,
+                        "error": e,
+                    }))
+                    .expect("serialize status json")
+                );
+            } else {
+                println!("spock cloud: unreachable");
+                println!("  endpoint: {}", cfg.endpoint);
+                println!("  default:  {}", if cfg.default { "enabled" } else { "disabled" });
+                println!("  error:    {e}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_disconnect(as_json: bool) -> ExitCode {
+    let path = match config_path() {
+        Ok(p) => p,
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let existed = path.exists();
+    if existed && let Err(e) = fs::remove_file(&path) {
+        emit_error(as_json, &format!("failed to remove {}: {e}", path.display()));
+        return ExitCode::from(1);
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "disconnected": true,
+                "was_connected": existed,
+                "config_path": path.display().to_string(),
+            }))
+            .expect("serialize disconnect json")
+        );
+    } else if existed {
+        println!("Disconnected from spock cloud (removed {})", path.display());
+    } else {
+        println!("spock cloud: already disconnected");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_jobs(running_only: bool, as_json: bool) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    let path = if running_only { "/admin/api/jobs?status=running" } else { "/admin/api/jobs" };
+    match client.get_json(path) {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else if let Some(jobs) = val["jobs"].as_array() {
+                if jobs.is_empty() {
+                    println!("no jobs found");
+                }
+                for j in jobs {
+                    println!(
+                        "{:<8}  {:<6}  {}  ({}/{} shards)  {}",
+                        j["status"].as_str().unwrap_or("?"),
+                        j["kind"].as_str().unwrap_or("?"),
+                        j["spec"].as_str().unwrap_or("?"),
+                        j["shardsCompleted"].as_u64().unwrap_or(0),
+                        j["shardsRequested"].as_u64().unwrap_or(0),
+                        j["id"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    match client.get_json(&format!("/admin/api/jobs/{job_id}/logs")) {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else if let Some(logs) = val["logs"].as_array() {
+                for entry in logs {
+                    println!(
+                        "[{}] [{}] {}",
+                        entry["level"].as_str().unwrap_or("info"),
+                        entry["runnerId"].as_str().unwrap_or("runner"),
+                        entry["message"].as_str().unwrap_or(""),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_snapshots(as_json: bool) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    match client.get_json("/v1/snapshots") {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else if let Some(snaps) = val["snapshots"].as_array() {
+                if snaps.is_empty() {
+                    println!("no R2 snapshots found");
+                }
+                for s in snaps {
+                    println!(
+                        "{:<10}  {}  ({} bytes)  wasm={}",
+                        s["kind"].as_str().unwrap_or("?"),
+                        s["id"].as_str().unwrap_or("?"),
+                        s["size"].as_u64().unwrap_or(0),
+                        s["wasmHash"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn emit_error(as_json: bool, msg: &str) {
+    if as_json {
+        eprintln!("{}", crate::json_stderr_error(msg));
+    } else {
+        eprintln!("error: {msg}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config persistence (~/.config/spock/cloud.json, mode 0600)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn config_path() -> Result<PathBuf, String> {
+    if let Some(custom) = std::env::var_os("SPOCK_CLOUD_CONFIG")
+        && !custom.is_empty()
+    {
+        return Ok(PathBuf::from(custom));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("spock").join("cloud.json"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".config").join("spock").join("cloud.json"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return Ok(PathBuf::from(appdata).join("spock").join("cloud.json"));
+    }
+    Err("cannot determine config directory (HOME / XDG_CONFIG_HOME not set)".into())
+}
+
+pub(crate) fn load_config() -> Result<Option<CloudConfig>, String> {
+    let path = config_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let cfg: CloudConfig = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid cloud config {}: {e}", path.display()))?;
+    Ok(Some(cfg))
+}
+
+pub(crate) fn save_config(cfg: &CloudConfig) -> Result<PathBuf, String> {
+    let path = config_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("failed to serialize config: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        file.write_all(json.as_bytes())
+            .and_then(|()| file.write_all(b"\n"))
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod 0600 {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&path, format!("{json}\n"))
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+
+    Ok(path)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP client + content-addressed artifact sync
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CloudClient {
+    endpoint: String,
+    auth_mode: AuthMode,
+    token: Option<String>,
+    cached_access_jwt: Option<String>,
+    agent: ureq::Agent,
+    /// Hashes already confirmed present on the server during this CLI invocation.
+    known_present: HashSet<String>,
+}
+
+impl CloudClient {
+    pub(crate) fn new(cfg: &CloudConfig) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .http_status_as_error(false)
+            .build();
+        Self {
+            endpoint: cfg.endpoint.trim_end_matches('/').to_owned(),
+            auth_mode: cfg.auth_mode,
+            token: cfg.token.clone(),
+            cached_access_jwt: None,
+            agent: config.into(),
+            known_present: HashSet::new(),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.endpoint)
+    }
+
+    fn resolve_access_jwt(&mut self) -> Option<String> {
+        if self.auth_mode != AuthMode::Access {
+            return None;
+        }
+        if let Some(jwt) = &self.cached_access_jwt {
+            return Some(jwt.clone());
+        }
+        if let Ok(jwt) = fetch_cloudflared_access_token(&self.endpoint) {
+            self.cached_access_jwt = Some(jwt.clone());
+            return Some(jwt);
+        }
+        None
+    }
+
+    fn apply_auth<B>(&mut self, mut req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        if let Ok(cid) = std::env::var("CF_ACCESS_CLIENT_ID")
+            && let Ok(csec) = std::env::var("CF_ACCESS_CLIENT_SECRET")
+            && !cid.trim().is_empty()
+            && !csec.trim().is_empty()
+        {
+            req = req
+                .header("cf-access-client-id", cid.trim())
+                .header("cf-access-client-secret", csec.trim());
+        }
+        if let Some(jwt) = self.resolve_access_jwt() {
+            req = req.header("cf-access-jwt-assertion", &jwt).header("cf-access-token", &jwt);
+        }
+        if let Some(tok) = &self.token {
+            req = req.header("authorization", &format!("Bearer {tok}"));
+        }
+        req
+    }
+
+    pub(crate) fn exchange_access_login(
+        &mut self,
+    ) -> Result<(Option<String>, Option<String>, HealthResponse), String> {
+        let req = self.agent.post(&self.url("/v1/auth/login"));
+        let mut resp = self
+            .apply_auth(req)
+            .send_json(serde_json::json!({ "device_name": "spock-cli" }))
+            .map_err(|e| format!("POST /v1/auth/login failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", extract_error_message(&body)));
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| format!("invalid login JSON: {e}"))?;
+        let token = val.get("token").and_then(serde_json::Value::as_str).map(str::to_owned);
+        let user = val.get("user").and_then(serde_json::Value::as_str).map(str::to_owned);
+        let health: HealthResponse = serde_json::from_value(val["health"].clone())
+            .map_err(|e| format!("invalid health in login response: {e}"))?;
+        if let Some(tok) = &token {
+            self.token = Some(tok.clone());
+        }
+        Ok((token, user, health))
+    }
+
+    pub(crate) fn get_json(&mut self, path: &str) -> Result<serde_json::Value, String> {
+        let req = self.agent.get(&self.url(path));
+        let mut resp = self.apply_auth(req).call().map_err(|e| format!("HTTP error: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", extract_error_message(&body)));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {path}: {e}"))
+    }
+
+    pub(crate) fn health(&mut self) -> Result<HealthResponse, String> {
+        let req = self.agent.get(&self.url("/health"));
+        let mut resp = self.apply_auth(req).call().map_err(|e| format!("HTTP error: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if status == 401 {
+            return Err("unauthorized: invalid bearer token".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", extract_error_message(&body)));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid /health JSON: {e}"))
+    }
+
+    /// Hash local files with SHA-256, query `/v1/artifacts/check`, and upload only missing blobs.
+    pub(crate) fn sync_artifacts(
+        &mut self,
+        artifacts: &[LocalArtifact],
+    ) -> Result<Vec<ArtifactRef>, String> {
+        let mut refs = Vec::with_capacity(artifacts.len());
+        let mut by_hash: BTreeMap<String, (&LocalArtifact, Vec<u8>)> = BTreeMap::new();
+
+        for art in artifacts {
+            let bytes = fs::read(&art.disk_path)
+                .map_err(|e| format!("failed to read {}: {e}", art.disk_path.display()))?;
+            let hash = sha256_hex(&bytes);
+            refs.push(ArtifactRef { path: art.rel_path.clone(), hash: hash.clone() });
+            by_hash.entry(hash).or_insert((art, bytes));
+        }
+
+        let to_check: Vec<String> =
+            by_hash.keys().filter(|h| !self.known_present.contains(*h)).cloned().collect();
+
+        if !to_check.is_empty() {
+            let check_req = self.agent.post(&self.url("/v1/artifacts/check"));
+            let mut resp = self
+                .apply_auth(check_req)
+                .send_json(serde_json::json!({ "hashes": to_check }))
+                .map_err(|e| format!("artifact check failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "artifact check failed (HTTP {status}): {}",
+                    extract_error_message(&body)
+                ));
+            }
+            let checked: ArtifactCheckResponse = serde_json::from_str(&body)
+                .map_err(|e| format!("invalid artifact check JSON: {e}"))?;
+            for h in checked.present {
+                self.known_present.insert(h);
+            }
+
+            for missing_hash in checked.missing {
+                let Some((art, bytes)) = by_hash.get(&missing_hash) else { continue };
+                let up_req = self.agent.post(&self.url("/v1/artifacts"));
+                let mut up = self
+                    .apply_auth(up_req)
+                    .header("content-type", "application/octet-stream")
+                    .header("x-spock-hash", &missing_hash)
+                    .header("x-spock-kind", art.kind)
+                    .header("x-spock-name", &art.rel_path)
+                    .send(bytes.as_slice())
+                    .map_err(|e| format!("upload artifact {} failed: {e}", art.rel_path))?;
+                let up_status = up.status().as_u16();
+                let up_body =
+                    up.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+                if !(200..300).contains(&up_status) {
+                    return Err(format!(
+                        "upload artifact {} failed (HTTP {up_status}): {}",
+                        art.rel_path,
+                        extract_error_message(&up_body)
+                    ));
+                }
+                self.known_present.insert(missing_hash);
+            }
+        }
+
+        Ok(refs)
+    }
+
+    pub(crate) fn run_test(&mut self, req: &CloudTestRequest) -> Result<CloudTestResponse, String> {
+        let http_req = self.agent.post(&self.url("/v1/test"));
+        let mut resp = self
+            .apply_auth(http_req)
+            .send_json(req)
+            .map_err(|e| format!("POST /v1/test failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "cloud test failed (HTTP {status}): {}",
+                extract_error_message(&body)
+            ));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid /v1/test JSON: {e}"))
+    }
+
+    pub(crate) fn run_check(
+        &mut self,
+        req: &CloudCheckRequest,
+    ) -> Result<CommandRunResponse, String> {
+        self.post_command("/v1/check", req)
+    }
+
+    pub(crate) fn run_prove(
+        &mut self,
+        req: &CloudProveRequest,
+    ) -> Result<CommandRunResponse, String> {
+        self.post_command("/v1/prove", req)
+    }
+
+    fn post_command<T: Serialize>(
+        &mut self,
+        path: &str,
+        req: &T,
+    ) -> Result<CommandRunResponse, String> {
+        let http_req = self.agent.post(&self.url(path));
+        let mut resp = self
+            .apply_auth(http_req)
+            .send_json(req)
+            .map_err(|e| format!("POST {path} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "cloud request {path} failed (HTTP {status}): {}",
+                extract_error_message(&body)
+            ));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid {path} JSON: {e}"))
+    }
+}
+
+fn extract_error_message(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body)
+        && let Some(msg) = val.get("error").and_then(serde_json::Value::as_str)
+    {
+        return msg.to_owned();
+    }
+    body.trim().to_owned()
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Workspace artifact collection for check, prove, and test
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CollectedSuite {
+    pub(crate) artifacts: Vec<LocalArtifact>,
+    pub(crate) remote_paths: Vec<String>,
+    pub(crate) remote_root: Option<String>,
+}
+
+/// Collect all `.spock` files needed to run a suite (`check` or `prove`) remotely.
+pub(crate) fn collect_suite_artifacts(
+    paths: &[PathBuf],
+    root: Option<&Path>,
+) -> Result<CollectedSuite, String> {
+    let selected = if paths.is_empty() {
+        if let Some(root_dir) = root {
+            specs::discover_files(&[root_dir.to_path_buf()])?
+        } else {
+            specs::default_files()?
+        }
+    } else {
+        specs::discover_files(paths)?
+    };
+
+    if selected.is_empty() {
+        return Err("no `.spock` files found to upload to spock cloud".into());
+    }
+
+    // Collect every selected `.spock` file plus all sibling `.spock` files in each inferred
+    // source root so `use` module imports resolve identically inside the cloud container.
+    let mut disk_files: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
+    let mut extra_roots: Vec<PathBuf> = Vec::new();
+    if let Some(r) = root {
+        extra_roots.push(canonical_or_abs(r)?);
+    }
+
+    for sf in &selected {
+        let abs = canonical_or_abs(sf.path())?;
+        if abs.is_file() {
+            disk_files.insert(abs.clone(), "spock");
+        }
+        if root.is_none()
+            && let Ok(inferred) = spock_types::SourceRoot::infer_on_disk(&abs)
+        {
+            let dir = canonical_or_abs(inferred.dir())?;
+            if dir.is_dir() && !extra_roots.contains(&dir) {
+                extra_roots.push(dir);
+            }
+        }
+    }
+
+    for rdir in &extra_roots {
+        if let Ok(found) = specs::discover_files(std::slice::from_ref(rdir)) {
+            for sf in found {
+                if let Ok(abs) = canonical_or_abs(sf.path())
+                    && abs.is_file()
+                {
+                    disk_files.entry(abs).or_insert("spock");
+                }
+            }
+        }
+    }
+
+    let mut anchor_paths: Vec<PathBuf> = disk_files.keys().cloned().collect();
+    if let Some(r) = root {
+        anchor_paths.push(canonical_or_abs(r)?);
+    }
+    let base_dir = common_ancestor_dir(&anchor_paths)?;
+
+    let artifacts: Vec<LocalArtifact> = disk_files
+        .into_iter()
+        .map(|(disk_path, kind)| {
+            let rel_path = relative_slash_path(&base_dir, &disk_path)?;
+            Ok(LocalArtifact { rel_path, disk_path, kind })
+        })
+        .collect::<Result<_, String>>()?;
+
+    let remote_paths: Vec<String> = if paths.is_empty() {
+        if let Some(r) = root {
+            vec![relative_slash_path(&base_dir, &canonical_or_abs(r)?)?]
+        } else {
+            selected
+                .iter()
+                .map(|sf| relative_slash_path(&base_dir, &canonical_or_abs(sf.path())?))
+                .collect::<Result<_, String>>()?
+        }
+    } else {
+        paths
+            .iter()
+            .map(|p| relative_slash_path(&base_dir, &canonical_or_abs(p)?))
+            .collect::<Result<_, String>>()?
+    };
+
+    let remote_root = match root {
+        Some(r) => Some(relative_slash_path(&base_dir, &canonical_or_abs(r)?)?),
+        None => None,
+    };
+
+    Ok(CollectedSuite { artifacts, remote_paths, remote_root })
+}
+
+/// Collect `.spock` files and referenced entry artifact (e.g. `.wasm`, `.js`, `.py`) for a
+/// single `spock test` target.
+pub(crate) fn collect_test_artifacts(
+    spec_path: &Path,
+    project_dir: &Path,
+    entry: &str,
+    runtime: &str,
+    root: Option<&Path>,
+) -> Result<(Vec<LocalArtifact>, String, Option<String>), String> {
+    let abs_spec = canonical_or_abs(spec_path)?;
+    let abs_project = canonical_or_abs(project_dir)?;
+
+    let mut disk_files: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
+    disk_files.insert(abs_spec.clone(), "spock");
+
+    // Include `spock.toml` if present so project_root_for() resolves identically in the container.
+    let spock_toml = abs_project.join("spock.toml");
+    if spock_toml.is_file() {
+        disk_files.insert(spock_toml, "file");
+    }
+
+    // Include sibling `.spock` files under the source root for `use` imports.
+    let source_root_dir = if let Some(r) = root {
+        Some(canonical_or_abs(r)?)
+    } else {
+        spock_types::SourceRoot::infer_on_disk(&abs_spec)
+            .ok()
+            .and_then(|sr| canonical_or_abs(sr.dir()).ok())
+    };
+    if let Some(rdir) = &source_root_dir
+        && rdir.is_dir()
+        && let Ok(found) = specs::discover_files(std::slice::from_ref(rdir))
+    {
+        for sf in found {
+            if let Ok(abs) = canonical_or_abs(sf.path())
+                && abs.is_file()
+            {
+                disk_files.entry(abs).or_insert("spock");
+            }
+        }
+    }
+
+    // Include the test entry file (e.g., `.wasm`, `.js`, `.py`, binary) when it exists on disk.
+    let entry_candidate = {
+        let p = Path::new(entry);
+        if p.is_absolute() { p.to_path_buf() } else { abs_project.join(p) }
+    };
+    if entry_candidate.is_file() {
+        let abs_entry = canonical_or_abs(&entry_candidate)?;
+        let kind = if runtime == "wasm"
+            || abs_entry.extension().and_then(|e| e.to_str()) == Some("wasm")
+        {
+            "wasm"
+        } else {
+            "file"
+        };
+        disk_files.insert(abs_entry, kind);
+    }
+
+    let mut anchor_paths: Vec<PathBuf> = disk_files.keys().cloned().collect();
+    anchor_paths.push(abs_project);
+    if let Some(r) = root {
+        anchor_paths.push(canonical_or_abs(r)?);
+    }
+    let base_dir = common_ancestor_dir(&anchor_paths)?;
+
+    let artifacts: Vec<LocalArtifact> = disk_files
+        .into_iter()
+        .map(|(disk_path, kind)| {
+            let rel_path = relative_slash_path(&base_dir, &disk_path)?;
+            Ok(LocalArtifact { rel_path, disk_path, kind })
+        })
+        .collect::<Result<_, String>>()?;
+
+    let remote_spec = relative_slash_path(&base_dir, &abs_spec)?;
+    let remote_root = match root {
+        Some(r) => Some(relative_slash_path(&base_dir, &canonical_or_abs(r)?)?),
+        None => None,
+    };
+
+    Ok((artifacts, remote_spec, remote_root))
+}
+
+fn canonical_or_abs(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Ok(c);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?.join(path)
+    };
+    Ok(clean_lexical(&abs))
+}
+
+fn clean_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn common_ancestor_dir(paths: &[PathBuf]) -> Result<PathBuf, String> {
+    let first = paths.first().ok_or("no paths to anchor")?;
+    let mut prefix: Vec<Component<'_>> = if first.is_dir() {
+        first.components().collect()
+    } else {
+        first.parent().unwrap_or(first).components().collect()
+    };
+
+    for p in &paths[1..] {
+        let dir = if p.is_dir() { p.as_path() } else { p.parent().unwrap_or(p) };
+        let comps: Vec<Component<'_>> = dir.components().collect();
+        let common = prefix.iter().zip(&comps).take_while(|(a, b)| a == b).count();
+        prefix.truncate(common);
+    }
+
+    if prefix.is_empty() {
+        return Err("could not compute common workspace directory for cloud upload".into());
+    }
+    let mut out = PathBuf::new();
+    for comp in prefix {
+        out.push(comp);
+    }
+    Ok(out)
+}
+
+fn relative_slash_path(base: &Path, target: &Path) -> Result<String, String> {
+    let rel = target.strip_prefix(base).map_err(|_| {
+        format!("path {} is outside workspace root {}", target.display(), base.display())
+    })?;
+    if rel.as_os_str().is_empty() {
+        return Ok(".".into());
+    }
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return Err(format!("unsafe relative path {}", rel.display())),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+// ---------------------------------------------------------------------------
+// Cloud dispatch entry points for `spock check` and `spock prove`
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CloudCheckOptions<'a> {
+    pub(crate) max_distinct: Option<u64>,
+    pub(crate) symbolic: bool,
+    pub(crate) depth: usize,
+    pub(crate) solver: &'a str,
+    pub(crate) timeout: u64,
+    pub(crate) dump_smt: bool,
+    pub(crate) no_coi: bool,
+    pub(crate) no_por: bool,
+    pub(crate) exact: bool,
+}
+
+pub(crate) fn execute_check(
+    cfg: &CloudConfig,
+    suite: &crate::suite::SuiteArgs,
+    opts: CloudCheckOptions<'_>,
+) -> ExitCode {
+    let collected = match collect_suite_artifacts(&suite.paths, suite.root.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(suite.json, &e);
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let mut client = CloudClient::new(cfg);
+    let files = match client.sync_artifacts(&collected.artifacts) {
+        Ok(f) => f,
+        Err(e) => {
+            emit_error(suite.json, &e);
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let req = CloudCheckRequest {
+        files,
+        paths: collected.remote_paths,
+        model: suite.model.clone(),
+        filter: suite.filter.clone(),
+        root: collected.remote_root,
+        json: suite.json,
+        quiet: suite.quiet,
+        ignore_expect: suite.ignore_expect,
+        no_cache: suite.no_cache,
+        workers: suite.workers,
+        max_distinct: opts.max_distinct,
+        symbolic: opts.symbolic,
+        depth: opts.depth,
+        solver: opts.solver.to_owned(),
+        timeout: opts.timeout,
+        dump_smt: opts.dump_smt,
+        no_coi: opts.no_coi,
+        no_por: opts.no_por,
+        exact: opts.exact,
+    };
+    match client.run_check(&req) {
+        Ok(resp) => emit_command_response(resp),
+        Err(e) => {
+            emit_error(suite.json, &e);
+            ExitCode::from(SPEC_ERROR)
+        }
+    }
+}
+
+pub(crate) fn execute_prove(
+    cfg: &CloudConfig,
+    suite: &crate::suite::SuiteArgs,
+    solver: &str,
+    timeout: u64,
+    no_vacuity: bool,
+    dump_smt: bool,
+    triage_depth: usize,
+) -> ExitCode {
+    let collected = match collect_suite_artifacts(&suite.paths, suite.root.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            emit_error(suite.json, &e);
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let mut client = CloudClient::new(cfg);
+    let files = match client.sync_artifacts(&collected.artifacts) {
+        Ok(f) => f,
+        Err(e) => {
+            emit_error(suite.json, &e);
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+    let req = CloudProveRequest {
+        files,
+        paths: collected.remote_paths,
+        model: suite.model.clone(),
+        filter: suite.filter.clone(),
+        root: collected.remote_root,
+        json: suite.json,
+        quiet: suite.quiet,
+        ignore_expect: suite.ignore_expect,
+        no_cache: suite.no_cache,
+        workers: suite.workers,
+        solver: solver.to_owned(),
+        timeout,
+        no_vacuity,
+        dump_smt,
+        triage_depth,
+    };
+    match client.run_prove(&req) {
+        Ok(resp) => emit_command_response(resp),
+        Err(e) => {
+            emit_error(suite.json, &e);
+            ExitCode::from(SPEC_ERROR)
+        }
+    }
+}
+
+fn emit_command_response(resp: CommandRunResponse) -> ExitCode {
+    if !resp.stdout.is_empty() {
+        print!("{}", resp.stdout);
+    }
+    if !resp.stderr.is_empty() {
+        eprint!("{}", resp.stderr);
+    }
+    let code = u8::try_from(resp.exit_code).unwrap_or(1);
+    ExitCode::from(code)
+}

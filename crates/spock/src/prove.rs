@@ -17,6 +17,15 @@ pub enum SolverArg {
     Cvc5,
 }
 
+impl SolverArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            SolverArg::Z3 => "z3",
+            SolverArg::Cvc5 => "cvc5",
+        }
+    }
+}
+
 impl From<SolverArg> for Solver {
     fn from(arg: SolverArg) -> Self {
         match arg {
@@ -30,6 +39,8 @@ impl From<SolverArg> for Solver {
 pub struct ProveArgs {
     #[command(flatten)]
     suite: SuiteArgs,
+    #[command(flatten)]
+    cloud: crate::cloud_cmd::CloudTargetArgs,
     /// SMT solver to use (`z3` or `cvc5`).
     #[arg(long, value_enum, default_value_t = SolverArg::Z3)]
     solver: SolverArg,
@@ -48,6 +59,28 @@ pub struct ProveArgs {
 }
 
 pub fn run(args: ProveArgs) -> ExitCode {
+    match crate::cloud_cmd::resolve_target(args.cloud) {
+        Ok(crate::cloud_cmd::Target::Cloud(cfg)) => {
+            return crate::cloud_cmd::execute_prove(
+                &cfg,
+                &args.suite,
+                args.solver.as_str(),
+                args.timeout,
+                args.no_vacuity,
+                args.dump_smt,
+                args.triage_depth,
+            );
+        }
+        Ok(crate::cloud_cmd::Target::Local) => {}
+        Err(error) => {
+            if args.suite.json {
+                eprintln!("{}", crate::json_stderr_error(&error));
+            } else {
+                eprintln!("error: {error}");
+            }
+            return ExitCode::from(crate::SPEC_ERROR);
+        }
+    }
     let settings = ProofSettings {
         solver: args.solver.into(),
         timeout: Duration::from_secs(args.timeout),

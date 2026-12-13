@@ -43,9 +43,11 @@ spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
 toml = { workspace = true }
+ureq = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

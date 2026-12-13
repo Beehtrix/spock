@@ -1,0 +1,548 @@
+// KeystoneDB storage layer (https://keystonedb.leostera.dev) for spock cloud:
+// - Table "artifacts": content-addressed SHA-256 blobs chunked across self-splitting SQLite DO shards
+//   (wrapped in KeystoneReadCache for immutable zero-latency L1/L2 reads).
+// - Table "jobs": active jobs, reverse-chronological job history, and per-job ordered log streams.
+// - Table "device_tokens": SHA-256 hashed scoped device tokens minted via Cloudflare Access login.
+
+import type { JsonValue, TupleKey } from "keystonedb/shared";
+import { HEX_SHA256 } from "./protocol.ts";
+
+const CHUNK_BYTES = 256 * 1024; // 256 KiB raw -> ~341 KiB base64 JSON string per Keystone row.
+const MAX_TS_INVERT = 9_999_999_999_999; // Year 2286 in ms; yields lexicographic newest-first scans.
+
+export interface KeystoneTableLike {
+  get(key: TupleKey): Promise<{ readonly found: boolean; readonly value?: JsonValue }>;
+  put(
+    key: TupleKey,
+    value: JsonValue,
+    options?: { readonly ifAbsent?: true; readonly expected?: JsonValue; readonly ttlMs?: number },
+  ): Promise<unknown>;
+  rm(key: TupleKey): Promise<unknown>;
+  scan(
+    prefix: TupleKey,
+    options?: { readonly limit?: number; readonly direction?: "asc" | "desc" },
+  ): Promise<{
+    readonly entries: ReadonlyArray<{ readonly key: TupleKey; readonly value: JsonValue }>;
+    readonly cursor: string | null;
+  }>;
+  count?(prefix: TupleKey): Promise<{ readonly count: number }>;
+  stats?(): Promise<{
+    readonly totalRows: number;
+    readonly totalLiveBytes: number;
+    readonly shards: readonly unknown[];
+  }>;
+}
+
+export type JobKind = "test" | "check" | "prove";
+export type JobStatus = "running" | "passed" | "failed" | "error";
+
+export interface JobRecord {
+  readonly id: string;
+  readonly kind: JobKind;
+  readonly status: JobStatus;
+  readonly spec: string;
+  readonly testName?: string;
+  readonly user: string;
+  readonly shardsRequested: number;
+  readonly shardsCompleted: number;
+  readonly startedAt: number;
+  readonly finishedAt?: number;
+  readonly updatedAt: number;
+  readonly wallMs?: number;
+  readonly failedSeed?: number | null;
+  readonly runnerIds: readonly string[];
+  readonly summary?: string;
+  readonly output?: JsonValue;
+}
+
+export interface JobLogEntry {
+  readonly seq: number;
+  readonly ts: number;
+  readonly level: "info" | "warn" | "error";
+  readonly runnerId: string;
+  readonly message: string;
+}
+
+export interface DeviceTokenRecord {
+  readonly id: string;
+  readonly user: string;
+  readonly email?: string;
+  readonly deviceName: string;
+  readonly createdAt: number;
+  readonly revoked: boolean;
+}
+
+export type SnapshotKind = "wasi-state" | "cwasm";
+
+export interface SnapshotRecord {
+  readonly id: string;
+  readonly kind: SnapshotKind;
+  readonly wasmHash: string;
+  readonly r2Key: string;
+  readonly size: number;
+  readonly seed?: number;
+  readonly steps?: number;
+  readonly virtualNs?: number;
+  readonly memoryBytes?: number;
+  readonly label?: string;
+  readonly user: string;
+  readonly createdAt: number;
+}
+
+function encodeBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + step, bytes.length)));
+  }
+  return btoa(bin);
+}
+
+function decodeBase64(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function invertTs(ms: number): string {
+  const clamped = Math.max(0, Math.min(MAX_TS_INVERT, Math.floor(ms)));
+  return String(MAX_TS_INVERT - clamped).padStart(13, "0");
+}
+
+function asRecord(val: JsonValue | undefined): Record<string, JsonValue> | null {
+  if (typeof val !== "object" || val === null || Array.isArray(val)) return null;
+  return val as Record<string, JsonValue>;
+}
+
+export class SpockStorage {
+  private readonly artifacts: KeystoneTableLike;
+  private readonly jobs: KeystoneTableLike;
+  private readonly tokens: KeystoneTableLike;
+  private readonly snapshots: KeystoneTableLike;
+  private readonly logSeqs = new Map<string, number>();
+
+  constructor(tables: {
+    artifacts: KeystoneTableLike;
+    jobs: KeystoneTableLike;
+    tokens: KeystoneTableLike;
+    snapshots?: KeystoneTableLike;
+  }) {
+    this.artifacts = tables.artifacts;
+    this.jobs = tables.jobs;
+    this.tokens = tables.tokens;
+    this.snapshots = tables.snapshots ?? new MemoryKeystoneTable();
+  }
+
+  // -------------------------------------------------------------------------
+  // Content-addressed artifacts (table: "artifacts")
+  // -------------------------------------------------------------------------
+
+  async hasArtifact(hash: string): Promise<boolean> {
+    if (!HEX_SHA256.test(hash)) return false;
+    const res = await this.artifacts.get(["meta", hash]);
+    return res.found;
+  }
+
+  async checkArtifacts(
+    hashes: readonly string[],
+  ): Promise<{ present: string[]; missing: string[] }> {
+    const present: string[] = [];
+    const missing: string[] = [];
+    await Promise.all(
+      hashes.map(async (h) => {
+        if (await this.hasArtifact(h)) present.push(h);
+        else missing.push(h);
+      }),
+    );
+    return { present, missing };
+  }
+
+  async putArtifact(
+    hash: string,
+    kind: string,
+    name: string,
+    data: ArrayBuffer | Uint8Array,
+  ): Promise<{ hash: string; size: number; existed: boolean }> {
+    if (!HEX_SHA256.test(hash)) {
+      throw new Error(`invalid artifact hash: ${hash}`);
+    }
+    const existing = await this.artifacts.get(["meta", hash]);
+    if (existing.found) {
+      const rec = asRecord(existing.value);
+      return { hash, size: Number(rec?.size ?? 0), existed: true };
+    }
+
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    const totalChunks = Math.max(1, Math.ceil(bytes.byteLength / CHUNK_BYTES));
+
+    // Write all chunks first, then publish metadata with CAS `ifAbsent: true`
+    // so readers never observe partial uploads.
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * CHUNK_BYTES;
+      const end = Math.min(start + CHUNK_BYTES, bytes.byteLength);
+      const b64 = encodeBase64(bytes.subarray(start, end));
+      await this.artifacts.put(["chunk", hash, idx], b64);
+    }
+
+    await this.artifacts.put(
+      ["meta", hash],
+      {
+        hash,
+        size: bytes.byteLength,
+        kind,
+        name,
+        chunks: totalChunks,
+        createdAt: Date.now(),
+      },
+      { ifAbsent: true },
+    );
+    return { hash, size: bytes.byteLength, existed: false };
+  }
+
+  async getArtifact(hash: string): Promise<ArrayBuffer | null> {
+    if (!HEX_SHA256.test(hash)) return null;
+    const metaRes = await this.artifacts.get(["meta", hash]);
+    if (!metaRes.found) return null;
+    const meta = asRecord(metaRes.value);
+    if (!meta) return null;
+    const totalSize = Number(meta.size ?? 0);
+    const totalChunks = Number(meta.chunks ?? 1);
+    const out = new Uint8Array(totalSize);
+
+    let offset = 0;
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const chunkRes = await this.artifacts.get(["chunk", hash, idx]);
+      if (!chunkRes.found || typeof chunkRes.value !== "string") return null;
+      const slice = decodeBase64(chunkRes.value);
+      out.set(slice, offset);
+      offset += slice.byteLength;
+    }
+    return out.buffer;
+  }
+
+  // -------------------------------------------------------------------------
+  // Jobs & live logs (table: "jobs")
+  // -------------------------------------------------------------------------
+
+  async createJob(input: {
+    id: string;
+    kind: JobKind;
+    spec: string;
+    testName?: string;
+    user: string;
+    shardsRequested: number;
+  }): Promise<JobRecord> {
+    const now = Date.now();
+    const record: JobRecord = {
+      id: input.id,
+      kind: input.kind,
+      status: "running",
+      spec: input.spec,
+      ...(input.testName ? { testName: input.testName } : {}),
+      user: input.user,
+      shardsRequested: input.shardsRequested,
+      shardsCompleted: 0,
+      startedAt: now,
+      updatedAt: now,
+      runnerIds: [],
+    };
+    const inv = invertTs(now);
+    const json = record as unknown as JsonValue;
+    await Promise.all([
+      this.jobs.put(["active", record.id], json),
+      this.jobs.put(["job", inv, record.id], json),
+      this.jobs.put(["job_by_id", record.id], { inv, record: json }),
+    ]);
+    await this.appendLog(
+      record.id,
+      "info",
+      "coordinator",
+      `started ${record.kind} job for ${record.spec}${record.testName ? `::${record.testName}` : ""} (${record.shardsRequested} shard(s))`,
+    );
+    return record;
+  }
+
+  async updateJobProgress(
+    jobId: string,
+    patch: {
+      shardsCompleted?: number;
+      runnerIds?: readonly string[];
+      summary?: string;
+    },
+  ): Promise<void> {
+    const existing = await this.jobs.get(["job_by_id", jobId]);
+    const wrap = asRecord(existing.value);
+    if (!existing.found || !wrap || typeof wrap.inv !== "string") return;
+    const prev = wrap.record as unknown as JobRecord;
+    const next: JobRecord = {
+      ...prev,
+      shardsCompleted: patch.shardsCompleted ?? prev.shardsCompleted,
+      runnerIds: patch.runnerIds ?? prev.runnerIds,
+      ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
+      updatedAt: Date.now(),
+    };
+    const json = next as unknown as JsonValue;
+    await Promise.all([
+      this.jobs.put(["active", jobId], json),
+      this.jobs.put(["job", wrap.inv, jobId], json),
+      this.jobs.put(["job_by_id", jobId], { inv: wrap.inv, record: json }),
+    ]);
+  }
+
+  async finishJob(
+    jobId: string,
+    outcome: {
+      status: Exclude<JobStatus, "running">;
+      shardsCompleted: number;
+      wallMs: number;
+      runnerIds: readonly string[];
+      failedSeed?: number | null;
+      summary: string;
+      output?: JsonValue;
+    },
+  ): Promise<JobRecord | null> {
+    const existing = await this.jobs.get(["job_by_id", jobId]);
+    const wrap = asRecord(existing.value);
+    if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
+    const prev = wrap.record as unknown as JobRecord;
+    const now = Date.now();
+    const next: JobRecord = {
+      ...prev,
+      status: outcome.status,
+      shardsCompleted: outcome.shardsCompleted,
+      finishedAt: now,
+      updatedAt: now,
+      wallMs: outcome.wallMs,
+      runnerIds: outcome.runnerIds,
+      ...(outcome.failedSeed !== undefined ? { failedSeed: outcome.failedSeed } : {}),
+      summary: outcome.summary,
+      ...(outcome.output !== undefined ? { output: outcome.output } : {}),
+    };
+    const json = next as unknown as JsonValue;
+    await Promise.all([
+      this.jobs.rm(["active", jobId]),
+      this.jobs.put(["job", wrap.inv, jobId], json),
+      this.jobs.put(["job_by_id", jobId], { inv: wrap.inv, record: json }),
+    ]);
+    await this.appendLog(
+      jobId,
+      outcome.status === "error" ? "error" : "info",
+      "coordinator",
+      `finished (${outcome.status}) in ${outcome.wallMs}ms: ${outcome.summary}`,
+    );
+    return next;
+  }
+
+  async appendLog(
+    jobId: string,
+    level: JobLogEntry["level"],
+    runnerId: string,
+    message: string,
+  ): Promise<JobLogEntry> {
+    const seq = (this.logSeqs.get(jobId) ?? 0) + 1;
+    this.logSeqs.set(jobId, seq);
+    const entry: JobLogEntry = {
+      seq,
+      ts: Date.now(),
+      level,
+      runnerId,
+      message,
+    };
+    await this.jobs.put(["log", jobId, seq], entry as unknown as JsonValue);
+    return entry;
+  }
+
+  async listActiveJobs(limit = 50): Promise<JobRecord[]> {
+    const res = await this.jobs.scan(["active"], { limit, direction: "asc" });
+    return res.entries.map((e) => e.value as unknown as JobRecord);
+  }
+
+  async listRecentJobs(limit = 50): Promise<JobRecord[]> {
+    const res = await this.jobs.scan(["job"], { limit, direction: "asc" });
+    return res.entries.map((e) => e.value as unknown as JobRecord);
+  }
+
+  async getJob(jobId: string): Promise<JobRecord | null> {
+    const res = await this.jobs.get(["job_by_id", jobId]);
+    const wrap = asRecord(res.value);
+    if (!res.found || !wrap) return null;
+    return wrap.record as unknown as JobRecord;
+  }
+
+  async getJobLogs(jobId: string, afterSeq = 0, limit = 200): Promise<JobLogEntry[]> {
+    const res = await this.jobs.scan(["log", jobId], {
+      limit: Math.min(limit + afterSeq, 1000),
+      direction: "asc",
+    });
+    return res.entries
+      .map((e) => e.value as unknown as JobLogEntry)
+      .filter((entry) => entry.seq > afterSeq)
+      .slice(0, limit);
+  }
+
+  // -------------------------------------------------------------------------
+  // Device tokens (table: "device_tokens")
+  // -------------------------------------------------------------------------
+
+  async saveDeviceToken(tokenHash: string, rec: DeviceTokenRecord): Promise<void> {
+    await this.tokens.put(["token", tokenHash], rec as unknown as JsonValue);
+  }
+
+  async lookupDeviceToken(
+    tokenHash: string,
+  ): Promise<{ user: string; email?: string; revoked?: boolean } | null> {
+    const res = await this.tokens.get(["token", tokenHash]);
+    if (!res.found) return null;
+    const rec = asRecord(res.value);
+    if (!rec || typeof rec.user !== "string") return null;
+    return {
+      user: rec.user,
+      ...(typeof rec.email === "string" ? { email: rec.email } : {}),
+      revoked: Boolean(rec.revoked),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // DST WASI snapshots metadata index (table: "snapshots", blobs in R2)
+  // -------------------------------------------------------------------------
+
+  async saveSnapshotMeta(rec: SnapshotRecord): Promise<void> {
+    const json = rec as unknown as JsonValue;
+    const inv = invertTs(rec.createdAt);
+    await Promise.all([
+      this.snapshots.put(["snapshot", rec.id], json),
+      this.snapshots.put(["by_time", inv, rec.id], json),
+      this.snapshots.put(["by_wasm", rec.wasmHash, rec.kind, rec.id], json),
+    ]);
+  }
+
+  async getSnapshotMeta(id: string): Promise<SnapshotRecord | null> {
+    const res = await this.snapshots.get(["snapshot", id]);
+    if (!res.found) return null;
+    return res.value as unknown as SnapshotRecord;
+  }
+
+  async findCwasmSnapshot(wasmHash: string): Promise<SnapshotRecord | null> {
+    const res = await this.snapshots.scan(["by_wasm", wasmHash, "cwasm"], {
+      limit: 1,
+      direction: "desc",
+    });
+    if (res.entries.length === 0) return null;
+    return res.entries[0].value as unknown as SnapshotRecord;
+  }
+
+  async listSnapshots(opts?: {
+    wasmHash?: string;
+    kind?: SnapshotKind;
+    limit?: number;
+  }): Promise<SnapshotRecord[]> {
+    const limit = opts?.limit ?? 50;
+    const prefix: TupleKey = opts?.wasmHash
+      ? opts.kind
+        ? ["by_wasm", opts.wasmHash, opts.kind]
+        : ["by_wasm", opts.wasmHash]
+      : ["by_time"];
+    const res = await this.snapshots.scan(prefix, { limit, direction: "asc" });
+    const items = res.entries.map((e) => e.value as unknown as SnapshotRecord);
+    return opts?.kind && !opts.wasmHash ? items.filter((s) => s.kind === opts.kind) : items;
+  }
+
+  async storageStats(): Promise<{
+    engine: "keystonedb";
+    artifacts?: { rows: number; liveBytes: number; shards: number };
+    jobs?: { rows: number; liveBytes: number; shards: number };
+  }> {
+    const [artStats, jobStats] = await Promise.all([
+      this.artifacts.stats?.().catch(() => undefined),
+      this.jobs.stats?.().catch(() => undefined),
+    ]);
+    return {
+      engine: "keystonedb",
+      ...(artStats
+        ? {
+            artifacts: {
+              rows: artStats.totalRows,
+              liveBytes: artStats.totalLiveBytes,
+              shards: artStats.shards.length,
+            },
+          }
+        : {}),
+      ...(jobStats
+        ? {
+            jobs: {
+              rows: jobStats.totalRows,
+              liveBytes: jobStats.totalLiveBytes,
+              shards: jobStats.shards.length,
+            },
+          }
+        : {}),
+    };
+  }
+}
+
+/** Lightweight in-memory KeystoneTable implementation for unit/integration tests. */
+export class MemoryKeystoneTable implements KeystoneTableLike {
+  private readonly rows = new Map<string, { key: TupleKey; value: JsonValue }>();
+
+  private encodeKey(key: TupleKey): string {
+    return key
+      .map((item) => {
+        if (typeof item === "number") return `N:${String(item).padStart(16, "0")}`;
+        if (typeof item === "string") return `S:${item}`;
+        return `J:${JSON.stringify(item)}`;
+      })
+      .join("\u0000");
+  }
+
+  async get(key: TupleKey): Promise<{ readonly found: boolean; readonly value?: JsonValue }> {
+    const hit = this.rows.get(this.encodeKey(key));
+    return hit ? { found: true, value: hit.value } : { found: false };
+  }
+
+  async put(
+    key: TupleKey,
+    value: JsonValue,
+    options?: { readonly ifAbsent?: true },
+  ): Promise<{ written: boolean }> {
+    const enc = this.encodeKey(key);
+    if (options?.ifAbsent && this.rows.has(enc)) {
+      return { written: false };
+    }
+    this.rows.set(enc, { key, value });
+    return { written: true };
+  }
+
+  async rm(key: TupleKey): Promise<{ deleted: boolean }> {
+    return { deleted: this.rows.delete(this.encodeKey(key)) };
+  }
+
+  async scan(
+    prefix: TupleKey,
+    options?: { readonly limit?: number; readonly direction?: "asc" | "desc" },
+  ): Promise<{
+    readonly entries: ReadonlyArray<{ readonly key: TupleKey; readonly value: JsonValue }>;
+    readonly cursor: string | null;
+  }> {
+    const matched = Array.from(this.rows.entries())
+      .filter(([, row]) => prefix.every((seg, i) => row.key[i] === seg))
+      .sort(([a], [b]) => (options?.direction === "desc" ? b.localeCompare(a) : a.localeCompare(b)))
+      .slice(0, options?.limit ?? 100)
+      .map(([, row]) => row);
+    return { entries: matched, cursor: null };
+  }
+
+  async stats(): Promise<{
+    readonly totalRows: number;
+    readonly totalLiveBytes: number;
+    readonly shards: readonly unknown[];
+  }> {
+    let bytes = 0;
+    for (const row of this.rows.values()) {
+      bytes += JSON.stringify(row.value).length;
+    }
+    return { totalRows: this.rows.size, totalLiveBytes: bytes, shards: [{ id: "mem-0" }] };
+  }
+}

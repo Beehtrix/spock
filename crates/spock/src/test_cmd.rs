@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spock_engine::trace::{Enablement, Options, Outcome, Session};
 use spock_ir::Program;
@@ -43,12 +43,23 @@ pub struct TestArgs {
     /// Replay a single deterministic seed (overrides `seeds = N`).
     #[arg(long, value_name = "N")]
     seed: Option<u64>,
-    /// Override the number of seeds per test (`0..N`).
+    /// Starting seed index when sweeping multiple seeds (default: 0).
+    #[arg(long, value_name = "N", default_value_t = 0, conflicts_with = "seed")]
+    seed_start: u64,
+    /// Override the number of seeds per test (`seed_start..seed_start+N`).
     #[arg(long, value_name = "N", conflicts_with = "seed")]
     seeds: Option<u64>,
     /// Override the step budget per seed.
     #[arg(long, value_name = "N")]
     steps: Option<u64>,
+    /// Number of parallel cloud container shards when running on `spock cloud`.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    shards: Option<u64>,
+    /// R2 snapshot ID (on `spock cloud`) or local `.snap` file path to branch WASI DST search from.
+    #[arg(long, value_name = "ID_OR_PATH")]
+    snapshot: Option<String>,
+    #[command(flatten)]
+    cloud: crate::cloud_cmd::CloudTargetArgs,
     /// List discovered `test` blocks without executing them.
     #[arg(long)]
     list: bool,
@@ -116,14 +127,14 @@ impl From<&DiscoveredTest> for ListedTest {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct TestResultJson {
     spec: String,
     name: String,
     model: String,
     runtime: String,
     entry: String,
-    mode: &'static str,
+    mode: String,
     passed: bool,
     expected: String,
     actual: String,
@@ -193,12 +204,33 @@ pub fn run(args: TestArgs) -> ExitCode {
         }
     };
 
+    let target = match crate::cloud_cmd::resolve_target(args.cloud) {
+        Ok(t) => t,
+        Err(e) => {
+            if args.json {
+                eprintln!("{}", crate::json_stderr_error(&e));
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::from(SPEC_ERROR);
+        }
+    };
+
+    let mut cloud_client = match &target {
+        crate::cloud_cmd::Target::Cloud(cfg) => Some(crate::cloud_cmd::CloudClient::new(cfg)),
+        crate::cloud_cmd::Target::Local => None,
+    };
+
     let mut results = Vec::with_capacity(discovered.len());
     let mut all_passed = true;
     let total_start = Instant::now();
 
     for item in &discovered {
-        let res = run_one(item, &args, &entry_bins, &runtime_cmds, color);
+        let res = if let Some(client) = cloud_client.as_mut() {
+            run_one_cloud(item, &args, client)
+        } else {
+            run_one(item, &args, &entry_bins, &runtime_cmds, color)
+        };
         if !res.passed {
             all_passed = false;
         }
@@ -492,8 +524,91 @@ struct DrivenStep {
 }
 
 // ---------------------------------------------------------------------------
-// Single test execution (dispatches `trace` or `drive`)
+// Single test execution (dispatches `trace` or `drive`, locally or on cloud)
 // ---------------------------------------------------------------------------
+
+fn run_one_cloud(
+    item: &DiscoveredTest,
+    args: &TestArgs,
+    client: &mut crate::cloud_cmd::CloudClient,
+) -> TestResultJson {
+    let spec_str = item.spec.to_string_lossy().into_owned();
+    let started = Instant::now();
+    let project_dir = project_root_for(&item.spec);
+
+    let (artifacts, remote_spec, remote_root) = match crate::cloud_cmd::collect_test_artifacts(
+        &item.spec,
+        &project_dir,
+        &item.test.entry,
+        &item.test.runtime,
+        args.root.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    };
+
+    let files = match client.sync_artifacts(&artifacts) {
+        Ok(f) => f,
+        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    };
+
+    let (seed_start, seed_end, single_seed) = if let Some(s) = args.seed {
+        (s, s.saturating_add(1), true)
+    } else {
+        let count = args.seeds.unwrap_or(item.test.seeds);
+        let start = args.seed_start;
+        (start, start.saturating_add(count), false)
+    };
+    let steps = args.steps.unwrap_or(item.test.steps);
+
+    let req = crate::cloud_cmd::CloudTestRequest {
+        files,
+        spec: remote_spec,
+        test_name: item.test.name.clone(),
+        runtime: item.test.runtime.clone(),
+        mode: item.test.mode.as_str().to_owned(),
+        seed_start,
+        seed_end,
+        steps,
+        root: remote_root,
+        shards: args.shards,
+        stop_on_fail: true,
+        expect: item.test.expect.as_str(),
+        coverage: item.test.coverage.as_str().to_owned(),
+        single_seed,
+        snapshot_id: args.snapshot.clone(),
+    };
+
+    let resp = match client.run_test(&req) {
+        Ok(r) => r,
+        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    };
+
+    let mut result: TestResultJson = match serde_json::from_value(resp.result) {
+        Ok(r) => r,
+        Err(e) => {
+            return make_err(
+                &spec_str,
+                &item.test,
+                "error",
+                format!("invalid cloud test result payload: {e}"),
+                None,
+                0,
+                started,
+            );
+        }
+    };
+
+    // Preserve local spec path so copy-pasted replay commands work from the user's cwd.
+    result.spec = spec_str.clone();
+    if !result.passed
+        && let Some(seed) = result.failed_seed
+    {
+        result.replay =
+            Some(format!("spock test {spec_str} --filter {} --seed {seed}", result.name));
+    }
+    result
+}
 
 fn run_one(
     item: &DiscoveredTest,
@@ -529,7 +644,8 @@ fn run_one(
         vec![s]
     } else {
         let count = args.seeds.unwrap_or(item.test.seeds);
-        (0..count).collect()
+        let start = args.seed_start;
+        (start..start.saturating_add(count)).collect()
     };
     let steps = args.steps.unwrap_or(item.test.steps);
 
@@ -1644,7 +1760,7 @@ fn make_err(
         model: test.model.clone(),
         runtime: test.runtime.clone(),
         entry: test.entry.clone(),
-        mode: test.mode.as_str(),
+        mode: test.mode.as_str().to_owned(),
         passed: false,
         expected: test.expect.as_str(),
         actual: actual.to_owned(),
@@ -1720,7 +1836,7 @@ fn finish_result(
         model: test.model.clone(),
         runtime: test.runtime.clone(),
         entry: test.entry.clone(),
-        mode: test.mode.as_str(),
+        mode: test.mode.as_str().to_owned(),
         passed,
         expected: test.expect.as_str(),
         actual,
@@ -1755,7 +1871,7 @@ fn print_human_result(r: &TestResultJson) {
     } else {
         String::new()
     };
-    let unit = match (r.mode, r.seeds_run) {
+    let unit = match (r.mode.as_str(), r.seeds_run) {
         ("drive", 1) => "run",
         ("drive", _) => "runs",
         (_, 1) => "seed",
@@ -1937,7 +2053,8 @@ fn resolve_launch(
         }
         other => {
             let plugin = find_dst_plugin(other).unwrap_or_else(|| format!("spock-dst-{other}"));
-            let mut args = vec![test.entry.clone()];
+            let entry_arg = resolve_entry_path(&project_dir, &test.entry);
+            let mut args = vec![entry_arg];
             args.extend(test.args.iter().cloned());
             Ok(LaunchSpec { program: plugin, args, cwd: Some(project_dir) })
         }

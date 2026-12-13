@@ -1,0 +1,23 @@
+{
+  "name": "spock-cloud",
+  "version": "0.17.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Workers + Cloudflare Containers + KeystoneDB runner for spock cloud",
+  "scripts": {
+    "types": "cf workers types",
+    "build": "cf build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "dev": "cf dev",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "keystonedb": "^0.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "cf": "^1.1.0",
+    "typescript": "^5.9.3"
+  }
+}
