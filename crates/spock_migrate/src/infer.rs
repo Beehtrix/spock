@@ -347,18 +347,35 @@ impl Solver {
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
                 Ty::Tuple(xs.iter().zip(ys).map(|(x, y)| self.unify(x, y)).collect())
             }
+            // In TLA+, tuples of different lengths (e.g. `<<TRUE, FALSE>>` and `<<TRUE, FALSE, TRUE>>`)
+            // or a tuple unified with `Seq<T>` are homogeneous sequences `Seq<T>`!
+            (Ty::Tuple(xs), Ty::Tuple(ys)) if !xs.is_empty() && !ys.is_empty() => {
+                let mut et = xs[0].clone();
+                for t in xs.iter().skip(1).chain(ys.iter()) {
+                    et = self.unify(&et, t);
+                }
+                Ty::Seq(Box::new(et))
+            }
+            (Ty::Seq(x), Ty::Tuple(ys)) | (Ty::Tuple(ys), Ty::Seq(x)) => {
+                let mut et = (**x).clone();
+                for t in ys {
+                    et = self.unify(&et, t);
+                }
+                Ty::Seq(Box::new(et))
+            }
             // Prefer concrete over Unknown
             (Ty::Unknown(_), _) => b.clone(),
             (_, Ty::Unknown(_)) => a.clone(),
             _ => a.clone(),
         };
-        // Only rebind an already-resolved Ty::Var when upgrading `Map<1..=N, T>` -> `Seq<T>`
-        // (or `Set<Map<1..=N, T>>` -> `Set<Seq<T>>`) so TLA+ `[1..N -> S]` sequences unify cleanly
-        // with `Seq<T>` without ever over-narrowing `Int` or `Set` types.
+        // Only rebind an already-resolved Ty::Var when upgrading `Map<1..=N, T>` or `Tuple(..)` -> `Seq<T>`
+        // (or `Set<...>` -> `Set<Seq<T>>`) so TLA+ sequences unify cleanly without over-narrowing `Int`/`Set`.
         let is_map_to_seq_upgrade = |old: &Ty, new: &Ty| -> bool {
             match (old, new) {
-                (Ty::Map(..), Ty::Seq(..)) => true,
-                (Ty::Set(o), Ty::Set(n)) => matches!((o.as_ref(), n.as_ref()), (Ty::Map(..), Ty::Seq(..))),
+                (Ty::Map(..) | Ty::Tuple(..), Ty::Seq(..)) => true,
+                (Ty::Set(o), Ty::Set(n)) => {
+                    matches!((o.as_ref(), n.as_ref()), (Ty::Map(..) | Ty::Tuple(..), Ty::Seq(..)))
+                }
                 _ => false,
             }
         };
@@ -596,7 +613,13 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     let classifications = classify_operators(module, &var_set);
     for def in &module.defs {
         let (params, ret) = op_raw_sigs[&def.name].clone();
-        let class = classifications.get(&def.name).copied().unwrap_or_default();
+        let mut class = classifications.get(&def.name).copied().unwrap_or_default();
+        if cfg.properties.contains(&def.name) && !class.is_step_prop {
+            class.is_temporal = true;
+        }
+        if cfg.invariants.contains(&def.name) {
+            class.uses_state = true;
+        }
         let is_meta_op = is_type_invariant_name(&def.name)
             || env.set_def_types.contains_key(&def.name)
             || env.sentinels.contains_key(&def.name)
@@ -1079,6 +1102,9 @@ fn infer_const_expr_ty(
             Ty::Struct(sname)
         }
         ExprKind::TupleLit(items) => {
+            if items.len() == 1 {
+                return Ty::Seq(Box::new(infer_const_expr_ty(&items[0], defs, env, solver)));
+            }
             let ts = items.iter().map(|it| infer_const_expr_ty(it, defs, env, solver)).collect();
             Ty::Tuple(ts)
         }
@@ -2060,6 +2086,17 @@ fn infer_expr(
             let resolved_base = solver.resolve(&bt);
             match resolved_base {
                 Ty::Seq(et) => *et,
+                Ty::Struct(sname)
+                    if args.len() == 1 && matches!(&args[0].kind, ExprKind::Str(_)) =>
+                {
+                    if let ExprKind::Str(field) = &args[0].kind
+                        && let Some(sd) = env.structs.get(&sname)
+                        && let Some((_, fty)) = sd.fields.iter().find(|(k, _)| k == field)
+                    {
+                        return fty.clone();
+                    }
+                    solver.fresh()
+                }
                 Ty::Tuple(ts) => {
                     if args.len() == 1
                         && let ExprKind::Int(idx) = args[0].kind
@@ -2162,6 +2199,10 @@ fn infer_expr(
         ExprKind::TupleLit(items) => {
             if items.is_empty() {
                 return Ty::Seq(Box::new(solver.fresh()));
+            }
+            if items.len() == 1 {
+                let et = infer_expr(&items[0], locals, defs, op_sigs, var_set, env, solver);
+                return Ty::Seq(Box::new(et));
             }
             let ts: Vec<Ty> = items
                 .iter()

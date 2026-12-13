@@ -128,14 +128,18 @@ def main(argv: list[str]) -> int:
         print("Error: Deadlock reached.")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 11
-    if kind in ("invariant_violated", "assumption_failed", "action_constraint_violated"):
+    if kind in ("invariant", "assumption", "step_property", "invariant_violated", "assumption_failed", "action_constraint_violated"):
         print(f"Error: Invariant violated ({kind}).")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 12
-    if kind in ("temporal_violated", "liveness_violated", "property_violated"):
+    if kind in ("property", "temporal_violated", "liveness_violated", "property_violated"):
         print(f"Error: Temporal properties were violated ({kind}).")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 13
+    if kind == "error":
+        msg = out_obj.get("message", "") if isinstance(out_obj, dict) else ""
+        print(f"Error: Evaluation error ({msg}).", file=sys.stderr)
+        return 75
 
     print(f"Error: {kind}", file=sys.stderr)
     return 150

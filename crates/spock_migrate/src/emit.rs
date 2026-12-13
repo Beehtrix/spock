@@ -2371,7 +2371,8 @@ impl<'a> Emitter<'a> {
                 format!("choose {p_str} in {dom_str} {{ {b_str} }}")
             }
             ExprKind::If { cond, then_br, else_br } => {
-                let c = self.emit_expr(cond, scope, Some(&Ty::Bool));
+                let c_raw = self.emit_expr(cond, scope, Some(&Ty::Bool));
+                let c = if expr_has_record_lit(cond) { format!("({c_raw})") } else { c_raw };
                 let inferred_exp = if expected.is_some() {
                     None
                 } else {
@@ -2405,17 +2406,31 @@ impl<'a> Emitter<'a> {
                     let os = self.emit_expr(o, scope, expected);
                     out.push_str(&format!(" else {{ {os} }}"));
                 } else if let Some((_, last_v)) = arms.last() {
-                    // Spock `if` requires `else`; repeat last arm as fallback (TLA+ CASE is partial).
+                    // TLA+ CASE without OTHER is an evaluation error if no arm holds.
+                    // Guard the fallback with an unsatisfiable `choose` so runtime matches TLC!
                     let vs = self.emit_expr(last_v, scope, expected);
-                    out.push_str(&format!(" else {{ {vs} }}"));
+                    out.push_str(&format!(
+                        " else {{ if (choose _case_none: Bool {{ false }}) {{ {vs} }} else {{ {vs} }} }}"
+                    ));
                 }
                 out
             }
             ExprKind::Let { defs, body } => {
+                // TLA+ `LET` is lazy (call-by-name): skip unused local definitions so dead
+                // bindings (e.g. `LET X == CASE FALSE -> ... IN 1`) are not evaluated eagerly.
+                let mut live = HashSet::new();
+                free_idents(body, &mut live);
+                let mut keep = vec![false; defs.len()];
+                for (i, ld) in defs.iter().enumerate().rev() {
+                    if ld.params.is_empty() && live.contains(&ld.name) {
+                        keep[i] = true;
+                        free_idents(&ld.body, &mut live);
+                    }
+                }
                 let mut inner = scope.clone();
                 let mut stmts = Vec::new();
-                for ld in defs {
-                    if ld.params.is_empty() {
+                for (ld, is_live) in defs.iter().zip(keep) {
+                    if is_live {
                         let sp = to_snake(&ld.name);
                         let val = self.emit_expr(&ld.body, &inner, None);
                         // Track local set type if SetFilter over split tag-set!
@@ -2427,7 +2442,11 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 let tail = self.emit_expr(body, &inner, expected);
-                format!("{{ {} {tail} }}", stmts.join(" "))
+                if stmts.is_empty() {
+                    tail
+                } else {
+                    format!("{{ {} {tail} }}", stmts.join(" "))
+                }
             }
             ExprKind::SetLit(items) => {
                 let inferred_enum: Option<Ty> = if expected.is_none()
@@ -2592,8 +2611,16 @@ impl<'a> Emitter<'a> {
                 format!("maps({d}, {c})")
             }
             ExprKind::FuncApply { base, args } => {
-                let b_str = self.emit_expr(base, scope, None);
+                let b_raw = self.emit_expr(base, scope, None);
+                let b_str = wrap_recv(&b_raw, base);
                 let b_ty = self.guess_expr_ty(base, scope);
+                if args.len() == 1
+                    && let ExprKind::Str(field) = &args[0].kind
+                    && (matches!(b_ty, Some(Ty::Struct(_) | Ty::TaggedEnum(_)))
+                        || matches!(base.kind, ExprKind::RecordLit(_)))
+                {
+                    return format!("{b_str}.{}", to_snake(field));
+                }
                 if matches!(b_ty, Some(Ty::Seq(_))) && args.len() == 1 {
                     // TLA+ sequences are 1-indexed; Spock sequences are 0-indexed!
                     let idx = self.emit_seq_index(&args[0], scope);
@@ -2746,7 +2773,7 @@ impl<'a> Emitter<'a> {
                 if items.is_empty() {
                     return "[]".into();
                 }
-                if matches!(expected, Some(Ty::Seq(_))) {
+                if items.len() == 1 || matches!(expected, Some(Ty::Seq(_))) {
                     let elem_ty = match expected {
                         Some(Ty::Seq(t)) => Some(t.as_ref()),
                         _ => None,
@@ -3555,20 +3582,32 @@ impl<'a> Emitter<'a> {
                         .clone();
                     return format!("{helper}({r}.node, {r}.edge)");
                 }
-                "Cardinality" | "Len" if args.len() == 1 => {
+                "Cardinality" if args.len() == 1 => {
                     let s = self.emit_expr(&args[0], scope, None);
                     return format!("{}.len()", wrap_recv(&s, &args[0]));
                 }
+                "Len" if args.len() == 1 => {
+                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
+                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
+                    let s = self.emit_expr(&args[0], scope, exp);
+                    return format!("{}.len()", wrap_recv(&s, &args[0]));
+                }
                 "Head" if args.len() == 1 => {
-                    let s = self.emit_expr(&args[0], scope, None);
+                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
+                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
+                    let s = self.emit_expr(&args[0], scope, exp);
                     return format!("{}.head()", wrap_recv(&s, &args[0]));
                 }
                 "Tail" if args.len() == 1 => {
-                    let s = self.emit_expr(&args[0], scope, None);
+                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
+                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
+                    let s = self.emit_expr(&args[0], scope, exp);
                     return format!("{}.tail()", wrap_recv(&s, &args[0]));
                 }
                 "Append" if args.len() == 2 => {
-                    let s = self.emit_expr(&args[0], scope, None);
+                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
+                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
+                    let s = self.emit_expr(&args[0], scope, exp);
                     let recv = wrap_recv(&s, &args[0]);
                     let seq_elem_ty = match self.guess_expr_ty(&args[0], scope) {
                         Some(Ty::Seq(e)) => Some(*e),
@@ -3585,7 +3624,9 @@ impl<'a> Emitter<'a> {
                     return format!("{recv}.push({x})");
                 }
                 "SubSeq" if args.len() == 3 => {
-                    let s = self.emit_expr(&args[0], scope, None);
+                    let seq_hint = Ty::Seq(Box::new(Ty::Unknown("seq_elem".into())));
+                    let exp = matches!(args[0].kind, ExprKind::TupleLit(_)).then_some(&seq_hint);
+                    let s = self.emit_expr(&args[0], scope, exp);
                     let lo = self.emit_seq_index(&args[1], scope);
                     let hi = self.emit_expr(&args[2], scope, Some(&Ty::Int));
                     return format!("{}.slice({lo}, {hi})", wrap_recv(&s, &args[0]));
@@ -3953,6 +3994,31 @@ impl<'a> Emitter<'a> {
             return self.emit_expr(val_expr, scope, base_ty);
         };
         match first {
+            ExceptStep::Index(args)
+                if args.len() == 1
+                    && matches!(&args[0].kind, ExprKind::Str(_))
+                    && matches!(base_ty, Some(Ty::Struct(_))) =>
+            {
+                let ExprKind::Str(f) = &args[0].kind else { unreachable!() };
+                let Some(Ty::Struct(sn)) = base_ty else { unreachable!() };
+                let sp_f = to_snake(f);
+                let fty = self
+                    .env
+                    .structs
+                    .get(sn)
+                    .and_then(|sd| sd.fields.iter().find(|(k, _)| k == f))
+                    .map(|(_, t)| t.clone());
+                let cur_field = format!("{base_str}.{sp_f}");
+                let mut inner_scope = scope.clone();
+                inner_scope.at_expr = Some(cur_field.clone());
+                inner_scope.at_ty = fty.clone();
+                let new_val = if rest.is_empty() {
+                    self.emit_expr(val_expr, &inner_scope, fty.as_ref())
+                } else {
+                    self.apply_except_path(&cur_field, fty.as_ref(), rest, val_expr, &inner_scope)
+                };
+                format!("{sn} {{ ..{base_str}, {sp_f}: {new_val} }}")
+            }
             ExceptStep::Index(args) => {
                 let is_seq = matches!(base_ty, Some(Ty::Seq(_)));
                 let elem_ty = match base_ty {
@@ -4052,13 +4118,19 @@ impl<'a> Emitter<'a> {
             ExprKind::Apply { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     match fname.as_str() {
-                        "Head" if args.len() == 1 => {
-                            if let Some(Ty::Seq(inner)) = self.guess_expr_ty(&args[0], scope) {
-                                return Some(*inner);
-                            }
-                        }
-                        "Tail" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
-                            return self.guess_expr_ty(&args[0], scope);
+                        "Head" if args.len() == 1 => match self.guess_expr_ty(&args[0], scope) {
+                            Some(Ty::Seq(inner)) => return Some(*inner),
+                            Some(Ty::Tuple(ts)) if !ts.is_empty() => return Some(ts[0].clone()),
+                            _ => {}
+                        },
+                        "Tail" | "Append" | "SelectSeq" | "SubSeq" if !args.is_empty() => {
+                            return match self.guess_expr_ty(&args[0], scope) {
+                                Some(Ty::Seq(t)) => Some(Ty::Seq(t)),
+                                Some(Ty::Tuple(ts)) if !ts.is_empty() => {
+                                    Some(Ty::Seq(Box::new(ts[0].clone())))
+                                }
+                                other => other,
+                            };
                         }
                         "ToSet" if args.len() == 1 => {
                             if let Some(Ty::Seq(inner)) = self.guess_expr_ty(&args[0], scope) {
@@ -4085,6 +4157,16 @@ impl<'a> Emitter<'a> {
             ExprKind::FuncApply { base, args } => match self.guess_expr_ty(base, scope)? {
                 Ty::Map(_, v) => Some(*v),
                 Ty::Seq(t) => Some(*t),
+                Ty::Struct(sn) => {
+                    if args.len() == 1
+                        && let ExprKind::Str(field) = &args[0].kind
+                        && let Some(sd) = self.env.structs.get(&sn)
+                        && let Some((_, ft)) = sd.fields.iter().find(|(k, _)| k == field)
+                    {
+                        return Some(ft.clone());
+                    }
+                    None
+                }
                 Ty::Tuple(ts) => {
                     if args.len() == 1
                         && let ExprKind::Int(idx) = args[0].kind
@@ -4097,12 +4179,27 @@ impl<'a> Emitter<'a> {
                 }
                 _ => None,
             },
+            ExprKind::RecordLit(fields) => {
+                if let Some((te, _)) = self.env.match_tagged_record(fields) {
+                    return Some(Ty::TaggedEnum(te.name.clone()));
+                }
+                if let Some(sd) = self.env.match_struct(fields) {
+                    return Some(Ty::Struct(sd.name.clone()));
+                }
+                None
+            }
             ExprKind::FuncLit { body, .. } => {
                 self.guess_expr_ty(body, scope).map(|v| Ty::Map(Box::new(Ty::Int), Box::new(v)))
             }
             ExprKind::If { then_br, else_br, .. } => {
                 self.guess_expr_ty(then_br, scope).or_else(|| self.guess_expr_ty(else_br, scope))
             }
+            ExprKind::Case { arms, other } => arms
+                .first()
+                .and_then(|(_, v)| self.guess_expr_ty(v, scope))
+                .or_else(|| other.as_ref().and_then(|o| self.guess_expr_ty(o, scope))),
+            ExprKind::Let { body, .. } => self.guess_expr_ty(body, scope),
+            ExprKind::Except { base, .. } => self.guess_expr_ty(base, scope),
             ExprKind::FieldAccess(base, field) => {
                 if let Some(Ty::Struct(sn)) = self.guess_expr_ty(base, scope) {
                     if let Some(sd) = self.env.structs.get(&sn)
@@ -4139,6 +4236,20 @@ impl<'a> Emitter<'a> {
                     })
                     .collect();
                 Some(Ty::Set(Box::new(Ty::Tuple(elem_tys))))
+            }
+            ExprKind::TupleLit(items) => {
+                if items.is_empty() {
+                    return Some(Ty::Seq(Box::new(Ty::Int)));
+                }
+                if items.len() == 1 {
+                    let et = self.guess_expr_ty(&items[0], scope).unwrap_or(Ty::Int);
+                    return Some(Ty::Seq(Box::new(et)));
+                }
+                let ts: Vec<Ty> = items
+                    .iter()
+                    .map(|it| self.guess_expr_ty(it, scope).unwrap_or(Ty::Int))
+                    .collect();
+                Some(Ty::Tuple(ts))
             }
             ExprKind::Infix(InfixOp::Range, _, _) => Some(Ty::Set(Box::new(Ty::Int))),
             ExprKind::Choose { domain: Some(dom), .. } => match self.guess_expr_ty(dom, scope) {
@@ -4493,9 +4604,35 @@ fn wrap_recv(rendered: &str, expr: &Expr) -> String {
     let needs_wrap = !already_wrapped
         && (matches!(
             expr.kind,
-            ExprKind::Infix(..) | ExprKind::Prefix(..) | ExprKind::If { .. } | ExprKind::Case { .. }
+            ExprKind::Infix(..)
+                | ExprKind::Prefix(..)
+                | ExprKind::If { .. }
+                | ExprKind::Case { .. }
+                | ExprKind::RecordLit(_)
         ) || (rendered.contains("..") && !rendered.starts_with('{')));
     if needs_wrap { format!("({rendered})") } else { rendered.to_string() }
+}
+
+fn expr_has_record_lit(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::RecordLit(_) => true,
+        ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) => expr_has_record_lit(e),
+        ExprKind::Infix(_, a, b) => expr_has_record_lit(a) || expr_has_record_lit(b),
+        ExprKind::FuncApply { base, args } => {
+            expr_has_record_lit(base) || args.iter().any(expr_has_record_lit)
+        }
+        ExprKind::FieldAccess(base, _) => expr_has_record_lit(base),
+        ExprKind::Apply { callee, args } => {
+            expr_has_record_lit(callee) || args.iter().any(expr_has_record_lit)
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            expr_has_record_lit(cond) || expr_has_record_lit(then_br) || expr_has_record_lit(else_br)
+        }
+        ExprKind::ConjList(xs) | ExprKind::DisjList(xs) | ExprKind::SetLit(xs) | ExprKind::TupleLit(xs) => {
+            xs.iter().any(expr_has_record_lit)
+        }
+        _ => false,
+    }
 }
 
 fn is_comparison_expr(expr: &Expr) -> bool {
