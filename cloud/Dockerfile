@@ -3,11 +3,18 @@
 # Builds both `spock` (model checker / prover / DST harness) and `spock-dst-wasm`
 # (universal deterministic WASI Preview 1 sandbox host) plus the lightweight HTTP runner.
 
-FROM rust:1.90-bookworm AS builder
+FROM rust:bookworm AS builder
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends cmake \
+ && apt-get install -y --no-install-recommends ca-certificates cmake \
  && rm -rf /var/lib/apt/lists/*
+
+# Optional local proxy/corporate root CA for build-time crates.io downloads (never copied to runtime).
+COPY cloud/.docker-build-ca.cr[t] /usr/local/share/ca-certificates/
+RUN if [ -f /usr/local/share/ca-certificates/.docker-build-ca.crt ]; then \
+      mv /usr/local/share/ca-certificates/.docker-build-ca.crt /usr/local/share/ca-certificates/extra-build-ca.crt && \
+      update-ca-certificates; \
+    fi
 
 WORKDIR /src
 

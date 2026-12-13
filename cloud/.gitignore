@@ -1,6 +1,7 @@
 node_modules/
 .cloudflare/
 .wrangler/
+.docker-build-ca.crt
 dist/
 .dev.vars
 env.d.ts
