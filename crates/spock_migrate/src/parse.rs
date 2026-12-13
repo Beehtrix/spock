@@ -950,6 +950,36 @@ fn hoist_rec_let_in_expr(
             sp,
         );
     }
+    if let ExprKind::FuncLit { bounds, body } = &expr.kind {
+        let new_bounds: Vec<QuantBound> = bounds
+            .iter()
+            .map(|b| QuantBound {
+                pats: b.pats.clone(),
+                domain: hoist_rec_let_in_expr(
+                    &b.domain,
+                    parent_name,
+                    outer_params,
+                    used_names,
+                    hoisted,
+                ),
+            })
+            .collect();
+        let mut inner_params = outer_params.to_vec();
+        for b in bounds {
+            for p in &b.pats {
+                for n in p.names() {
+                    if !inner_params.iter().any(|x| x == n) {
+                        inner_params.push(n.to_string());
+                    }
+                }
+            }
+        }
+        let new_body = hoist_rec_let_in_expr(body, parent_name, &inner_params, used_names, hoisted);
+        return Expr::new(
+            ExprKind::FuncLit { bounds: new_bounds, body: Box::new(new_body) },
+            sp,
+        );
+    }
     map_expr_children_mut(expr, &mut |c| {
         hoist_rec_let_in_expr(c, parent_name, outer_params, used_names, hoisted)
     })
@@ -1317,6 +1347,42 @@ fn rewrite_alias_refs(
     param_renames: &HashMap<(String, String), String>,
 ) -> Expr {
     let sp = expr.span;
+    if let ExprKind::ModuleRef { prefix, op } = &expr.kind
+        && prefix.len() >= 2
+    {
+        let alias = &prefix[0];
+        let mid = prefix[1..].join("_");
+        match &op.kind {
+            ExprKind::Ident(name) => {
+                let key = format!("{mid}_{name}");
+                if let Some(prefixed) = renames.get(&(alias.clone(), key)) {
+                    return Expr::new(ExprKind::Ident(prefixed.clone()), sp);
+                }
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind {
+                    let key = format!("{mid}_{name}");
+                    if let Some(prefixed) = renames.get(&(alias.clone(), key)) {
+                        let new_args = args
+                            .iter()
+                            .map(|a| rewrite_alias_refs(a, renames, param_renames))
+                            .collect();
+                        return Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(
+                                    ExprKind::Ident(prefixed.clone()),
+                                    callee.span,
+                                )),
+                                args: new_args,
+                            },
+                            sp,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() == 1
     {

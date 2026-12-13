@@ -415,7 +415,7 @@ impl Solver {
 
     fn occurs_in(&self, target: usize, ty: &Ty, depth: usize) -> bool {
         if depth > 48 {
-            return true;
+            return false;
         }
         match ty {
             Ty::Var(id) => {
@@ -576,6 +576,14 @@ impl Solver {
                 };
                 Ty::Map(Box::new(k), Box::new(self.unify(v1, v2)))
             }
+            // In TLA+, a tuple `<<a, b>>` is a function `[1..2 -> ...]`: if a parameter got
+            // inferred as `Map<Int, _>` from `p[1]`/`p[2]` before unifying with a concrete
+            // `Tuple(ts)`, always prefer the concrete `Tuple(ts)`!
+            (Ty::Map(k, _), Ty::Tuple(ts)) | (Ty::Tuple(ts), Ty::Map(k, _))
+                if matches!(k.as_ref(), Ty::Int | Ty::Nat | Ty::Var(_)) =>
+            {
+                Ty::Tuple(ts.clone())
+            }
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
                 Ty::Tuple(xs.iter().zip(ys).map(|(x, y)| self.unify(x, y)).collect())
             }
@@ -627,6 +635,11 @@ impl Solver {
             match (old, new) {
                 (Ty::Unknown(_), other) if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => true,
                 (Ty::Map(..) | Ty::Tuple(..), Ty::Seq(..)) => true,
+                (Ty::Map(k, _), Ty::Tuple(..))
+                    if matches!(k.as_ref(), Ty::Int | Ty::Nat | Ty::Var(_)) =>
+                {
+                    true
+                }
                 (Ty::Seq(..), Ty::Map(..)) => true,
                 (Ty::Struct(_), Ty::TaggedEnum(_)) => true,
                 (o, Ty::Sum(_)) if !matches!(o, Ty::Sum(_)) => true,
@@ -643,31 +656,39 @@ impl Solver {
                 _ => false,
             }
         }
+        let a_seq_up = a_var.is_some()
+            && matches!(
+                (self.resolve(&a), self.resolve(&res)),
+                (Ty::Seq(o), Ty::Seq(n))
+                    if matches!((o.as_ref(), n.as_ref()), (Ty::Tuple(_), Ty::Tuple(_)))
+                        && is_type_upgrade(&o, &n)
+            );
+        let b_seq_up = b_var.is_some()
+            && matches!(
+                (self.resolve(&b), self.resolve(&res)),
+                (Ty::Seq(o), Ty::Seq(n))
+                    if matches!((o.as_ref(), n.as_ref()), (Ty::Tuple(_), Ty::Tuple(_)))
+                        && is_type_upgrade(&o, &n)
+            );
         if let Some(id) = a_var
-            && is_type_upgrade(&a, &res)
-            && !occurs(id, &res)
+            && (is_type_upgrade(&a, &res) || a_seq_up)
+            && !self.occurs_in(id, &res, 0)
         {
-            self.subst.insert(id, res.clone());
+            let target = if a_seq_up { self.resolve(&res) } else { res.clone() };
+            self.subst.insert(id, target);
         }
         if let Some(id) = b_var
-            && is_type_upgrade(&b, &res)
-            && !occurs(id, &res)
+            && (is_type_upgrade(&b, &res) || b_seq_up)
+            && !self.occurs_in(id, &res, 0)
         {
-            self.subst.insert(id, res.clone());
+            let target = if b_seq_up { self.resolve(&res) } else { res.clone() };
+            self.subst.insert(id, target);
         }
         res
     }
 }
 
-fn occurs(id: usize, ty: &Ty) -> bool {
-    match ty {
-        Ty::Var(v) => *v == id,
-        Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => occurs(id, t),
-        Ty::Map(k, v) => occurs(id, k) || occurs(id, v),
-        Ty::Tuple(ts) => ts.iter().any(|t| occurs(id, t)),
-        _ => false,
-    }
-}
+
 
 pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     let mut env = TypeEnv::default();
@@ -743,6 +764,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                     | "DefaultInitValue"
                     | "NULL"
                     | "Null"
+                    | "null"
                     | "UNDEFINED"
                     | "Undefined"
             )
@@ -888,9 +910,24 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     // 9. Multi-pass constraint propagation over `Init`, actions, invariants, and all defs.
     // Snapshot `env.vars` and `solver.subst` so if polymorphic structural-subtyping ops are
     // discovered on pass 0/1, we reset stale monomorphic pass-0 pollution cleanly!
+    // Pre-mark pure key-remapping wrappers `F(fcn) == [i \in D |-> fcn[g(i)]]` (e.g. `Node2Nat` in
+    // `EWD998ChanID`) as polymorphic BEFORE pass 0 so calling them on maps of different value types
+    // (`Map<Node, Bool>`, `Map<Node, Color>`, `Map<Node, Int>`) never pollutes their value types!
+    for d in &module.defs {
+        if d.params.len() == 1
+            && !d.is_recursive
+            && !crate::action::expr_has_prime(&d.body)
+            && let ExprKind::FuncLit { body, .. } = &d.body.kind
+            && let ExprKind::FuncApply { base, .. } = &body.kind
+            && matches!(&base.kind, ExprKind::Ident(p) if p == &d.params[0].name)
+        {
+            env.polymorphic_ops.insert(d.name.clone());
+        }
+    }
+
     let saved_vars = env.vars.clone();
     let saved_subst = solver.subst.clone();
-    for pass in 0..4 {
+    for pass in 0..5 {
         solver.pass = pass;
         for def in &module.defs {
             if env.set_def_types.contains_key(&def.name) || env.sentinels.contains_key(&def.name) {
@@ -948,7 +985,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         let mut struct_sum_upgrades: Vec<(String, String, String)> = Vec::new();
         if (pass == 0 || pass == 1) && !solver.struct_clashes.is_empty() {
             let clashes = std::mem::take(&mut solver.struct_clashes);
-            if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env) {
+            if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env, &solver) {
                 reset_needed = true;
             } else {
                 // Untagged distinct-struct clash (e.g. `Rec4` vs `Rec5` in `DataKnowledge` in
@@ -2861,13 +2898,18 @@ fn infer_expr(
                     let lr = solver.resolve(&lt);
                     let rr = solver.resolve(&rt);
                     match (&lr, &rr) {
-                        // In TLA+, comparing `opt = v` where `v` is an unbound parameter (not a
-                        // sentinel like `None`) means `v` has the inner type `T`, NOT `Option<T>`!
-                        (Ty::Option(inner), Ty::Var(_)) if !matches!(&rhs.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n)) =>
+                        // In TLA+, comparing `opt = v` where `v` is an unbound parameter (and the
+                        // `Option` side is NOT a sentinel literal like `null` / `None`!) means `v`
+                        // has the inner type `T`, NOT `Option<T>`!
+                        (Ty::Option(inner), Ty::Var(_))
+                            if !matches!(&lhs.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n))
+                                && !matches!(&rhs.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n)) =>
                         {
                             solver.unify(inner, &rr);
                         }
-                        (Ty::Var(_), Ty::Option(inner)) if !matches!(&lhs.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n)) =>
+                        (Ty::Var(_), Ty::Option(inner))
+                            if !matches!(&lhs.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n))
+                                && !matches!(&rhs.kind, ExprKind::Ident(n) if env.sentinels.contains_key(n)) =>
                         {
                             solver.unify(&lr, inner);
                         }
@@ -2909,7 +2951,11 @@ fn infer_expr(
                                             && matches!(&xs[0].kind, ExprKind::TupleLit(ys) if ys.is_empty())
                                 ) => {}
                         _ => {
-                            solver.unify(&lr, &rr);
+                            if matches!(&lhs.kind, ExprKind::Postfix(PostfixOp::Prime, _)) {
+                                solver.unify(&lt, &rt);
+                            } else {
+                                solver.unify(&lr, &rr);
+                            }
                         }
                     }
                     Ty::Bool
@@ -3168,6 +3214,15 @@ fn infer_expr(
                             Ty::Seq(inner) => *inner,
                             _ => solver.resolve(&e),
                         };
+                        // If 2nd arg is a LAMBDA `LAMBDA p: ...`, bind `p` to `elem` and infer body!
+                        if let ExprKind::Lambda { params, body } = &args[1].kind
+                            && params.len() == 1
+                        {
+                            let mut inner = locals.clone();
+                            inner.insert(params[0].clone(), elem.clone());
+                            let bt = infer_expr(body, &mut inner, defs, op_sigs, var_set, env, solver);
+                            solver.unify(&bt, &Ty::Bool);
+                        }
                         // If 2nd arg is a predicate operator name (`read`), unify its param with elem!
                         if let ExprKind::Ident(pred_name) = &args[1].kind
                             && let Some((params, ret)) = op_sigs.get(pred_name)
@@ -3222,7 +3277,7 @@ fn infer_expr(
                         solver.unify(&arg_tys[1], &dr);
                         return dr;
                     }
-                    "RemoveAt" if arg_tys.len() == 2 => {
+                    "RemoveAt" if arg_tys.len() == 2 && !defs.contains_key("RemoveAt") => {
                         let e = solver.fresh();
                         let st = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                         solver.unify(&arg_tys[1], &Ty::Int);
@@ -3350,6 +3405,18 @@ fn infer_expr(
                 if has_empty_tuple_sentinel && matches!(&r2, Ty::Option(_) | Ty::Var(_)) {
                     return r2;
                 }
+            }
+            // Record-projection fallback: `IF m.type = "tok" THEN [type |-> "tok", ...] ELSE m`
+            // (e.g. `EWD998ChanInbox` stripping `src`/`vc` fields from `m`): don't unify the
+            // input `m` with the narrower `TaggedEnum` output!
+            if let ExprKind::Infix(InfixOp::Eq, lhs_c, rhs_c) = &cond.kind
+                && let ExprKind::FieldAccess(base_c, _) = &lhs_c.kind
+                && matches!(rhs_c.kind, ExprKind::Str(_))
+                && matches!(else_br.kind, ExprKind::Ident(_) | ExprKind::FuncApply { .. })
+                && matches!(base_c.kind, ExprKind::Ident(_) | ExprKind::FuncApply { .. })
+                && matches!(&r1, Ty::TaggedEnum(_))
+            {
+                return r1;
             }
             solver.unify(&tt, &et)
         }
@@ -3513,7 +3580,7 @@ fn infer_expr(
                 // Defer assuming `Map` when `base` is an unresolved parameter indexed by a small
                 // integer literal (`p[1]`, `p[2]`) on early passes so call-site `Tuple` wins!
                 Ty::Var(_)
-                    if solver.pass < 2
+                    if solver.pass < 4
                         && args.len() == 1
                         && matches!(args[0].kind, ExprKind::Int(1..=4)) =>
                 {
@@ -5396,7 +5463,19 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
     }
     let unique_field_enum: HashMap<String, String> =
         field_enum.into_iter().filter_map(|(k, v)| v.map(|en| (k, en))).collect();
-    if unique_field_enum.is_empty() {
+    let var_enum: HashMap<String, String> = env
+        .vars
+        .iter()
+        .filter_map(|(vn, vt)| match vt {
+            Ty::Enum(en) => Some((vn.clone(), en.clone())),
+            Ty::Option(inner) => match inner.as_ref() {
+                Ty::Enum(en) => Some((vn.clone(), en.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if unique_field_enum.is_empty() && var_enum.is_empty() {
         return;
     }
 
@@ -5454,6 +5533,26 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
                 }
                 if let ExprKind::FieldAccess(_, f) = &b.kind
                     && let Some(en) = ufe.get(f)
+                {
+                    record_str_or_set(en, a, out);
+                }
+                fn var_name(e: &Expr) -> Option<&str> {
+                    match &e.kind {
+                        ExprKind::Ident(n) => Some(n.as_str()),
+                        ExprKind::Postfix(PostfixOp::Prime, inner) => match &inner.kind {
+                            ExprKind::Ident(n) => Some(n.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                if let Some(vn) = var_name(a)
+                    && let Some(en) = ufe.get(&format!("__var__{vn}"))
+                {
+                    record_str_or_set(en, b, out);
+                }
+                if let Some(vn) = var_name(b)
+                    && let Some(en) = ufe.get(&format!("__var__{vn}"))
                 {
                     record_str_or_set(en, a, out);
                 }
@@ -5527,11 +5626,15 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
             _ => {}
         }
     }
+    let mut combined_enum = unique_field_enum;
+    for (vn, en) in var_enum {
+        combined_enum.insert(format!("__var__{vn}"), en);
+    }
     for d in &module.defs {
-        walk(&d.body, &unique_field_enum, &mut additions);
+        walk(&d.body, &combined_enum, &mut additions);
     }
     for a in &module.assumes {
-        walk(&a.expr, &unique_field_enum, &mut additions);
+        walk(&a.expr, &combined_enum, &mut additions);
     }
     for (en, raw) in additions {
         if let Some(ed) = env.enums.get_mut(&en)
@@ -5561,8 +5664,24 @@ fn detect_polymorphic_struct_ops(
                 Ty::TaggedEnum(s) => Some(format!("T:{s}")),
                 Ty::Atom(s) => Some(format!("A:{s}")),
                 Ty::Enum(s) => Some(format!("E:{s}")),
+                Ty::Int | Ty::Nat | Ty::Range { .. } => Some("I:Int".into()),
+                Ty::Tuple(ts) => Some(format!("Tup:{}", ts.len())),
                 _ => extract_struct_name(t),
             },
+            Ty::Map(k, v)
+                if matches!(k.as_ref(), Ty::Int | Ty::Nat)
+                    || matches!(k.as_ref(), Ty::Range { lo, .. } if lo == "1") =>
+            {
+                match v.as_ref() {
+                    Ty::Struct(s) => Some(s.clone()),
+                    Ty::TaggedEnum(s) => Some(format!("T:{s}")),
+                    Ty::Atom(s) => Some(format!("A:{s}")),
+                    Ty::Enum(s) => Some(format!("E:{s}")),
+                    Ty::Int | Ty::Nat | Ty::Range { .. } => Some("I:Int".into()),
+                    Ty::Tuple(ts) => Some(format!("Tup:{}", ts.len())),
+                    _ => extract_struct_name(v),
+                }
+            }
             Ty::Map(_, v) => match v.as_ref() {
                 Ty::Bool => Some("M:Bool".into()),
                 Ty::Int | Ty::Nat | Ty::Range { .. } => Some("M:Int".into()),
@@ -6059,6 +6178,7 @@ fn synthesize_tagged_enums_from_clashes(
     module: &TlaModule,
     clashes: &[(String, String)],
     env: &mut TypeEnv,
+    solver: &Solver,
 ) -> bool {
     let mut rec_tags: HashMap<(Vec<String>, String), BTreeSet<String>> = HashMap::new();
     fn walk_rec_lits(e: &Expr, out: &mut HashMap<(Vec<String>, String), BTreeSet<String>>) {
@@ -6255,8 +6375,12 @@ fn synthesize_tagged_enums_from_clashes(
             let mut fnames: Vec<String> = sd.fields.iter().map(|(k, _)| k.clone()).collect();
             fnames.sort();
             let tags = rec_tags.get(&(fnames, tag_field.clone())).unwrap();
-            let payload_fields: Vec<(String, Ty)> =
-                sd.fields.iter().filter(|(k, _)| k != &tag_field).cloned().collect();
+            let payload_fields: Vec<(String, Ty)> = sd
+                .fields
+                .iter()
+                .filter(|(k, _)| k != &tag_field)
+                .map(|(k, ft)| (k.clone(), solver.resolve(ft)))
+                .collect();
             for t in tags {
                 variants.push(TaggedVariant {
                     ctor_name: to_variant_name(t),

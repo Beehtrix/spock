@@ -659,6 +659,7 @@ impl<'a> Emitter<'a> {
                 skip.insert(d.name.clone());
             }
             if d.name.starts_with("MC")
+                && !d.name.contains('_')
                 && !self.cfg.invariants.contains(&d.name)
                 && !self.cfg.properties.contains(&d.name)
                 && !self.cfg.constraints.contains(&d.name)
@@ -1305,10 +1306,14 @@ impl<'a> Emitter<'a> {
                     {
                         has_any_prime_action = true;
                         if require_change {
-                            let l_ty = self.guess_expr_ty(inner, scope);
-                            let l = self.emit_expr(inner, scope, None).replace("self.", "st.");
-                            let r = self.emit_expr(rhs, scope, l_ty.as_ref()).replace("self.", "st.");
-                            change_disj.push(format!("({l}) != ({r})"));
+                            let neq = Expr::new(
+                                ExprKind::Infix(InfixOp::Neq, inner.clone(), rhs.clone()),
+                                c.span,
+                            );
+                            let s = self
+                                .emit_expr(&neq, scope, Some(&Ty::Bool))
+                                .replace("self.", "st.");
+                            change_disj.push(format!("({s})"));
                         }
                     } else if matches!(c.kind, ExprKind::Infix(InfixOp::In, _, _)) {
                         has_any_prime_action = true;
@@ -2586,6 +2591,9 @@ impl<'a> Emitter<'a> {
                     if_scope.primed_locals.insert(v.clone(), next_local.clone());
                     // Still carry `v' = v_next` into both branches so `Self { ..self, v: v_next }` is emitted!
                     if_scope.locals.insert(next_local.clone(), next_local.clone());
+                    if let Some(et) = expected {
+                        if_scope.local_tys.insert(next_local.clone(), et.clone());
+                    }
                     kept_rest.push(Expr::new(
                         ExprKind::Infix(
                             InfixOp::Eq,
@@ -3249,13 +3257,17 @@ impl<'a> Emitter<'a> {
                 if !scope.in_state_method
                     && self.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty() && matches!(d.body.kind, ExprKind::Choose { .. }))))
             && let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
-            && inner.is_finite_type(self.env)
             && raw != "None"
             && !raw.starts_with("Some(")
         {
-            // Auto-unwrap `Option<T>` when a non-Option `T` is expected (including `Option<Sum>` -> `T`!).
-            let unwrapped =
-                format!("(choose _opt_v: {} {{ {raw} == Some(_opt_v) }})", inner.render());
+            // Auto-unwrap `Option<T>` when a non-Option `T` is expected (including non-finite
+            // `Option<Int>` via `match` and `Option<Sum>` -> `T`!).
+            let unwrapped = if inner.is_finite_type(self.env) {
+                format!("(choose _opt_v: {} {{ {raw} == Some(_opt_v) }})", inner.render())
+            } else {
+                let def_s = self.emit_default_val(&inner);
+                format!("(match {raw} {{ Some(_opt_v) => _opt_v, None => {def_s} }})")
+            };
             if let Ty::Sum(sn) = inner.as_ref()
                 && !matches!(exp_ty, Ty::Sum(_))
                 && let Some((ctor, vty)) = self.env.find_sum_variant(sn, exp_ty)
@@ -3267,6 +3279,48 @@ impl<'a> Emitter<'a> {
                 );
             }
             return unwrapped;
+        }
+        // Auto-wrap `Set<T>` into `Set<Option<T>>` via `{ Some(_ov) for _ov in raw }`!
+        if let Some(Ty::Set(exp_elem)) = expected
+            && let Ty::Option(inner) = exp_elem.as_ref()
+            && !matches!(
+                expr.kind,
+                ExprKind::SetLit(_)
+                    | ExprKind::SetMap { .. }
+                    | ExprKind::RecordSet(_)
+                    | ExprKind::Infix(InfixOp::Cup | InfixOp::SetMinus | InfixOp::Cap, _, _)
+                    | ExprKind::If { .. }
+                    | ExprKind::Case { .. }
+            )
+            && let Some(Ty::Set(got_elem)) = self.guess_expr_ty(expr, scope)
+            && !matches!(got_elem.as_ref(), Ty::Option(_))
+            && (got_elem.as_ref() == inner.as_ref()
+                || (got_elem.is_int_like() && inner.is_int_like()))
+        {
+            return format!("{{ Some(_ov) for _ov in {raw} }}");
+        }
+        // Dead fallback `ELSE m` returning a different `TaggedEnum` than expected
+        // (e.g. `EWD998ChanInbox` projecting rich `Message` onto stripped `EWD998ChanMessage`):
+        // emit the expected tagged enum's default variant.
+        if let Some(Ty::TaggedEnum(exp_te)) = expected
+            && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::FuncApply { .. })
+            && let Some(Ty::TaggedEnum(got_te)) = self.guess_expr_ty(expr, scope)
+            && got_te != *exp_te
+        {
+            return self.emit_default_val(&Ty::TaggedEnum(exp_te.clone()));
+        }
+        // Auto-unwrap `Set<Option<T>>` into `Set<T>` via `{ match _ov { Some(_v) => _v, None => def } for _ov in raw }`!
+        if let Some(Ty::Set(exp_elem)) = expected
+            && !matches!(exp_elem.as_ref(), Ty::Option(_))
+            && !matches!(expr.kind, ExprKind::SetLit(_) | ExprKind::If { .. } | ExprKind::Case { .. })
+            && let Some(Ty::Set(got_elem)) = self.guess_expr_ty(expr, scope)
+            && let Ty::Option(inner) = got_elem.as_ref()
+            && (inner.as_ref() == exp_elem.as_ref()
+                || (inner.is_int_like()
+                    && (exp_elem.is_int_like() || matches!(exp_elem.as_ref(), Ty::Unknown(_)))))
+        {
+            let def_s = self.emit_default_val(exp_elem);
+            return format!("{{ (match _ov {{ Some(_v) => _v, None => {def_s} }}) for _ov in ({raw}) }}");
         }
         // Auto-wrap `Set<Member>` into `Set<Sum>` via `{ Ctor { val: _sv } for _sv in raw }`!
         if let Some(Ty::Set(exp_elem)) = expected
@@ -3609,7 +3663,9 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 PrefixOp::Unchanged => {
-                    if scope.in_step_prop {
+                    if matches!(&rhs.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
+                        "true".into()
+                    } else if scope.in_step_prop {
                         let s = self.emit_expr(rhs, scope, None);
                         let next_s = s.replace("self.", "next.");
                         format!("{next_s} == {s}")
@@ -3695,6 +3751,14 @@ impl<'a> Emitter<'a> {
                 format!("choose {p_str} in {dom_str} {{ {b_str} }}")
             }
             ExprKind::If { cond, then_br, else_br } => {
+                // `IF "KEY" \in DOMAIN IOEnv THEN ... ELSE default`: `IOEnv` is empty in static
+                // Spock models, so evaluate the `else` default branch directly!
+                if let ExprKind::Infix(InfixOp::In, _, dom) = &cond.kind
+                    && let ExprKind::Prefix(PrefixOp::Domain, env_e) = &dom.kind
+                    && matches!(&env_e.kind, ExprKind::Ident(n) if n == "IOEnv")
+                {
+                    return self.emit_expr(else_br, scope, expected);
+                }
                 let c_raw = self.emit_expr(cond, scope, Some(&Ty::Bool));
                 let c = if expr_has_record_lit(cond) { format!("({c_raw})") } else { c_raw };
                 let inferred_exp = if expected.is_some() {
@@ -4908,7 +4972,25 @@ impl<'a> Emitter<'a> {
                         format!("!exists {bs} {{ {f} }}")
                     };
                 }
-                if matches!(self.guess_expr_ty(other, scope), Some(Ty::Option(_))) {
+                if let Some(Ty::Option(inner)) = self.guess_expr_ty(other, scope) {
+                    let is_empty_set = matches!(&lhs.kind, ExprKind::SetLit(xs) if xs.is_empty())
+                        || matches!(&rhs.kind, ExprKind::SetLit(xs) if xs.is_empty());
+                    if is_empty_set
+                        && let Ty::Sum(sn) = inner.as_ref()
+                        && let Some((ctor, _)) = self
+                            .env
+                            .sums
+                            .get(sn)
+                            .and_then(|sd| sd.variants.iter().find(|(_, vt)| matches!(vt, Ty::Set(_))))
+                    {
+                        let fq = self.env.format_ctor(sn, ctor);
+                        let os = self.emit_expr(other, scope, None);
+                        return if is_neq {
+                            format!("{os} != Some({fq} {{ val: {{}} }})")
+                        } else {
+                            format!("{os} == Some({fq} {{ val: {{}} }})")
+                        };
+                    }
                     let os = self.emit_expr(other, scope, None);
                     return if is_neq { format!("{os} != None") } else { format!("{os} == None") };
                 }
@@ -5275,8 +5357,56 @@ impl<'a> Emitter<'a> {
 
         // Equality / inequality: propagate enum, Str, or Option expected type across `=` / `#`!
         if matches!(op, InfixOp::Eq | InfixOp::Neq) {
+            // `<<>> = <<>>` / `{} = {}` has no element type in Spock; fold statically!
+            if (matches!(&lhs.kind, ExprKind::TupleLit(a) if a.is_empty())
+                && matches!(&rhs.kind, ExprKind::TupleLit(b) if b.is_empty()))
+                || (matches!(&lhs.kind, ExprKind::SetLit(a) if a.is_empty())
+                    && matches!(&rhs.kind, ExprKind::SetLit(b) if b.is_empty()))
+            {
+                return if matches!(op, InfixOp::Eq) { "true".into() } else { "false".into() };
+            }
             let lty = self.guess_expr_ty(lhs, scope);
             let rty = self.guess_expr_ty(rhs, scope);
+            // `Set<Tuple>` == `Set<Tuple>` where some tuple slots differ only by `T` vs `Option<T>`:
+            // lift the narrower tuple slots with `Some(_tp.i)`.
+            if let (Some(Ty::Set(le)), Some(Ty::Set(re))) = (&lty, &rty)
+                && let (Ty::Tuple(lts), Ty::Tuple(rts)) = (le.as_ref(), re.as_ref())
+                && lts.len() == rts.len()
+                && lts != rts
+                && lts.iter().zip(rts).all(|(a, b)| {
+                    a == b
+                        || (a.is_int_like() && b.is_int_like())
+                        || matches!(a, Ty::Option(x) if x.as_ref() == b || (x.is_int_like() && (b.is_int_like() || matches!(b, Ty::Unknown(_)))))
+                        || matches!(b, Ty::Option(x) if x.as_ref() == a || (x.is_int_like() && (a.is_int_like() || matches!(a, Ty::Unknown(_)))))
+                })
+            {
+                let lift_side = |s: String, my_ts: &[Ty], other_ts: &[Ty]| -> String {
+                    let needs_lift = my_ts
+                        .iter()
+                        .zip(other_ts)
+                        .any(|(m, o)| !matches!(m, Ty::Option(_)) && matches!(o, Ty::Option(_)));
+                    if !needs_lift {
+                        return s;
+                    }
+                    let elems: Vec<String> = my_ts
+                        .iter()
+                        .zip(other_ts)
+                        .enumerate()
+                        .map(|(i, (m, o))| {
+                            if !matches!(m, Ty::Option(_)) && matches!(o, Ty::Option(_)) {
+                                format!("Some(_tp.{i})")
+                            } else {
+                                format!("_tp.{i}")
+                            }
+                        })
+                        .collect();
+                    format!("{{ ({}) for _tp in ({s}) }}", elems.join(", "))
+                };
+                let ls = lift_side(self.emit_expr(lhs, scope, None), lts, rts);
+                let rs = lift_side(self.emit_expr(rhs, scope, None), rts, lts);
+                let sym = if matches!(op, InfixOp::Eq) { "==" } else { "!=" };
+                return format!("{ls} {sym} {rs}");
+            }
             let unified = match (&lty, &rty) {
                 (Some(Ty::Option(_)), _) => lty.clone(),
                 (_, Some(Ty::Option(_))) => rty.clone(),
@@ -5412,7 +5542,7 @@ impl<'a> Emitter<'a> {
         }
 
         // `Set<T> \ Set<Option<T>>` (e.g. `NODE \ exclude` in FlashProtocol): filter `Some(_x) in B`
-        // so the result stays `Set<T>` instead of failing typecheck!
+        // so the result stays `Set<T>` (or `Set<Option<T>>` when `expected` wants `Set<Option<_>>`)!
         if matches!(op, InfixOp::SetMinus)
             && let (Some(Ty::Set(lt)), Some(Ty::Set(rt))) =
                 (self.guess_expr_ty(lhs, scope), self.guess_expr_ty(rhs, scope))
@@ -5421,7 +5551,13 @@ impl<'a> Emitter<'a> {
         {
             let l = self.emit_set_value(lhs, scope);
             let r = self.emit_set_value(rhs, scope);
-            return format!("{{ _x for _x in {l} if !(Some(_x) in {r}) }}");
+            let want_opt =
+                matches!(expected, Some(Ty::Set(ee)) if matches!(ee.as_ref(), Ty::Option(_)));
+            return if want_opt {
+                format!("{{ Some(_x) for _x in {l} if !(Some(_x) in {r}) }}")
+            } else {
+                format!("{{ _x for _x in {l} if !(Some(_x) in {r}) }}")
+            };
         }
 
         // `Set<T> <= Set<Option<T>>` (e.g. `Dir.ShrSet \subseteq {req}` in FlashProtocol):
@@ -5799,9 +5935,21 @@ impl<'a> Emitter<'a> {
                     return if matches!(op, InfixOp::NotIn) { format!("!({m})") } else { m };
                 }
             }
-            let l = self.emit_expr(lhs, scope, elem_exp);
+            let set_lit_opt_elem = if elem_exp.is_none()
+                && let ExprKind::SetLit(items) = &rhs.kind
+                && !items.is_empty()
+                && let Some(it_ty @ Ty::Option(_)) = self.guess_expr_ty(&items[0], scope)
+            {
+                Some(it_ty)
+            } else {
+                None
+            };
+            let eff_elem_exp = elem_exp.or(set_lit_opt_elem.as_ref());
+            let l = self.emit_expr(lhs, scope, eff_elem_exp);
             let lty = self.guess_expr_ty(lhs, scope);
-            let r = if let Some(lt) = lty
+            let r = if eff_elem_exp.is_some() {
+                self.emit_set_value(rhs, scope)
+            } else if let Some(lt) = lty
                 && matches!(
                     rhs.kind,
                     ExprKind::FuncSet { .. } | ExprKind::If { .. } | ExprKind::Case { .. } | ExprKind::SetLit(_)
@@ -5819,8 +5967,12 @@ impl<'a> Emitter<'a> {
         }
 
         if matches!(op, InfixOp::MapTo) {
-            let l = self.emit_expr(lhs, scope, None);
-            let r = self.emit_expr(rhs, scope, None);
+            let (k_exp, v_exp) = match expected {
+                Some(Ty::Map(kt, vt)) => (Some(kt.as_ref()), Some(vt.as_ref())),
+                _ => (None, None),
+            };
+            let l = self.emit_expr(lhs, scope, k_exp);
+            let r = self.emit_expr(rhs, scope, v_exp);
             return format!("{{ {l} -> {r} }}");
         }
 
@@ -5990,6 +6142,17 @@ impl<'a> Emitter<'a> {
         scope: &Scope,
         expected: Option<&Ty>,
     ) -> String {
+        if let ExprKind::Lambda { params, body } = &callee.kind
+            && params.len() == args.len()
+        {
+            let bindings: HashMap<String, Expr> = params
+                .iter()
+                .zip(args.iter())
+                .map(|(p, a)| (p.clone(), a.clone()))
+                .collect();
+            let inlined = subst_expr(body, &bindings);
+            return self.emit_expr(&inlined, scope, expected);
+        }
         if let ExprKind::Unsupported(op) = &callee.kind && args.len() == 2 {
             match op.as_str() {
                 "\\intersect" | "\\cap" => {
@@ -6807,6 +6970,39 @@ impl<'a> Emitter<'a> {
             return format!("{{ {pat_str} for {} if {cond} }}", bparts.join(", "));
         }
 
+        // Sequence-set filter `{ perm \in [1..Cardinality(S) -> S] : ... }` -> bind `perm: Seq<T>`!
+        if bound.pats.len() == 1
+            && let BoundPat::Ident(pv) = &bound.pats[0]
+            && let ExprKind::FuncSet { domain, codomain } = &bound.domain.kind
+            && let ExprKind::Infix(InfixOp::Range, lo, hi) = &domain.kind
+            && matches!(lo.kind, ExprKind::Int(1))
+            && (matches!(expected, Some(Ty::Set(el)) if matches!(el.as_ref(), Ty::Seq(_)))
+                || matches!(
+                    &hi.kind,
+                    ExprKind::Apply { callee, .. }
+                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "Cardinality" || f == "Len")
+                ))
+        {
+            let elem_ty = match expected {
+                Some(Ty::Set(el)) => match el.as_ref() {
+                    Ty::Seq(t) => (**t).clone(),
+                    _ => Ty::Int,
+                },
+                _ => match self.guess_expr_ty(codomain, scope) {
+                    Some(Ty::Set(t)) => *t,
+                    _ => Ty::Int,
+                },
+            };
+            let seq_ty = Ty::Seq(Box::new(elem_ty));
+            let dom_exp = Ty::Set(Box::new(seq_ty.clone()));
+            let dom_s = self.emit_expr(&bound.domain, scope, Some(&dom_exp));
+            let sp = fresh_local_name(&to_snake(pv), &inner);
+            inner.locals.insert(pv.clone(), sp.clone());
+            inner.local_tys.insert(pv.clone(), seq_ty);
+            let f = self.emit_expr(filter, &inner, Some(&Ty::Bool));
+            return format!("{{ {sp} for {sp} in {dom_s} if {f} }}");
+        }
+
         let bs = self.emit_binders_into(std::slice::from_ref(bound), scope, &mut inner);
         let pat_str = match bound.pats.first() {
             Some(BoundPat::Ident(n)) => inner.locals.get(n).cloned().unwrap_or_else(|| to_snake(n)),
@@ -7033,7 +7229,7 @@ impl<'a> Emitter<'a> {
         // If `base_ty` is still unknown and updates touch record fields, infer the struct from
         // the updated field names (or `base`'s RecordLit fields)!
         let option_rewrap = matches!(expected, Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Struct(_)));
-        if !matches!(base_ty, Some(Ty::Struct(_))) {
+        if !matches!(base_ty, Some(Ty::Struct(_) | Ty::TaggedEnum(_))) {
             let upd_fields: Vec<&str> = updates
                 .iter()
                 .filter_map(|u| match u.path.first() {
@@ -7059,6 +7255,53 @@ impl<'a> Emitter<'a> {
         } else {
             self.emit_expr(base, scope, base_ty.as_ref().or(expected))
         };
+
+        // Single- or multi-field update on a `TaggedEnum` (`[tkn EXCEPT !.q = ..., !.color = ...]`):
+        // match the variant carrying those fields and reconstruct it with updated field values!
+        if let Some(Ty::TaggedEnum(te_name)) = &base_ty
+            && updates
+                .iter()
+                .all(|u| u.path.len() == 1 && matches!(u.path[0], ExceptStep::Field(_)))
+            && let Some(te) = self.env.tagged_enums.get(te_name)
+        {
+            let upd_map: HashMap<&str, &Expr> = updates
+                .iter()
+                .filter_map(|u| match &u.path[0] {
+                    ExceptStep::Field(f) => Some((f.as_str(), &u.value)),
+                    _ => None,
+                })
+                .collect();
+            if let Some(v) = te
+                .variants
+                .iter()
+                .find(|v| upd_map.keys().all(|uf| v.fields.iter().any(|(k, _)| k == uf)))
+            {
+                let fq = self.env.format_ctor(&te.name, &v.ctor_name);
+                let pat_fields: Vec<String> =
+                    v.fields.iter().map(|(k, _)| to_snake(k)).collect();
+                let new_fields: Vec<String> = v
+                    .fields
+                    .iter()
+                    .map(|(k, ft)| {
+                        let sp_f = to_snake(k);
+                        if let Some(val_expr) = upd_map.get(k.as_str()) {
+                            let mut inner_scope = scope.clone();
+                            inner_scope.at_expr = Some(sp_f.clone());
+                            inner_scope.at_ty = Some(ft.clone());
+                            let val = self.emit_expr(val_expr, &inner_scope, Some(ft));
+                            format!("{sp_f}: {val}")
+                        } else {
+                            sp_f
+                        }
+                    })
+                    .collect();
+                return format!(
+                    "(match {base_str} {{ {fq} {{ {} }} => {fq} {{ {} }}, _ => {base_str} }})",
+                    pat_fields.join(", "),
+                    new_fields.join(", "),
+                );
+            }
+        }
 
         // Optimization: merge multi-field struct updates `[r EXCEPT !.a = e1, !.b = e2]`
         // into a single `Struct { ..r, a: e1, b: e2 }`!
