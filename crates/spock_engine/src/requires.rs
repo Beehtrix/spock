@@ -17,7 +17,9 @@
 //! A require inside `any` is negated for every choice: `a#k` is enabled when some choice has
 //! that require false and the rest true, and `a` is then disabled for every choice.
 
-use spock_ir::{Action, ActionId, BinOp, Expr, ExprKind, Program, Span, Step, Type, UnOp};
+use std::collections::{HashMap, HashSet};
+
+use spock_ir::{Action, ActionId, BinOp, Expr, ExprKind, LocalId, Program, Span, Step, Type, UnOp};
 
 use crate::report::{Coverage, Options, Report, State};
 
@@ -163,10 +165,9 @@ pub(crate) fn augment_with(
 ) -> (Program, Vec<Goal>) {
     let mut out = program.clone();
     let bool_ty = out.intern(Type::Bool);
-    let next = program.model.next;
     let names = crate::trace::step_actions(program);
     let mut bound = Vec::new();
-    binds(&program.actions[next.index()].body, &mut bound);
+    reachable_binds(program, &mut bound);
     bound.retain(|a| {
         *a != program.model.init
             && (hidden || !program.model.hidden.contains(a))
@@ -248,18 +249,120 @@ pub(crate) fn augment_with(
             goals.push(Goal { action, index, part, span, goal, state_ty: params[0].ty });
         }
     }
-    let mut body = out.actions[next.index()].body.clone();
-    bind_goals(&mut body, &goals);
-    out.actions[next.index()].body = body;
+    let targets: Vec<ProbeTarget> = goals
+        .iter()
+        .map(|g| ProbeTarget {
+            action: g.action,
+            goal: g.goal,
+            state_ty: g.state_ty,
+            span: g.span,
+        })
+        .collect();
+    bind_goal_probes(&mut out, &targets);
     (out, goals)
 }
 
-/// The actions `step` binds.
-pub(crate) fn binds(step: &Step, out: &mut Vec<ActionId>) {
-    each_child(step, &mut |s| binds(s, out));
-    if let Step::Bind { action, .. } = step {
-        out.push(*action);
+/// A stuttering probe action `goal` to bind wherever `next` reaches `action` directly or through
+/// a chain of tail calls on `self`.
+#[derive(Clone, Copy)]
+pub(crate) struct ProbeTarget {
+    pub(crate) action: ActionId,
+    pub(crate) goal: ActionId,
+    pub(crate) state_ty: spock_ir::Ty,
+    pub(crate) span: Span,
+}
+
+fn is_self_action(program: &Program, action: ActionId) -> bool {
+    let a = &program.actions[action.index()];
+    a.params > 0
+        && a.locals
+            .first()
+            .is_some_and(|l| l.name == "self" && *program.ty(l.ty) == Type::Def(program.state))
+}
+
+fn is_tail_on_self(
+    program: &Program,
+    local: LocalId,
+    action: ActionId,
+    args: &[Expr],
+    then: &Step,
+    self_locals: &[LocalId],
+) -> bool {
+    let tail = matches!(then, Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == local);
+    tail && is_self_action(program, action)
+        && args
+            .first()
+            .is_some_and(|e| matches!(e.kind, ExprKind::Local(l) if self_locals.contains(&l)))
+}
+
+/// Actions `next` binds directly or reaches through tail calls on `self`.
+/// Calls on a newly constructed state (e.g. `let s = Self { .. }; s.mv(d)`) are not followed.
+pub(crate) fn reachable_binds(program: &Program, out: &mut Vec<ActionId>) {
+    fn walk(
+        program: &Program,
+        step: &Step,
+        top_level: bool,
+        self_locals: &[LocalId],
+        visited: &mut HashSet<ActionId>,
+        out: &mut Vec<ActionId>,
+    ) {
+        let mut todo = vec![(step, self_locals.to_vec())];
+        while let Some((step, mut self_locals)) = todo.pop() {
+            match step {
+                Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
+                Step::Let { local, value, then } => {
+                    if matches!(value.kind, ExprKind::Local(l) if self_locals.contains(&l)) {
+                        self_locals.push(*local);
+                    } else {
+                        self_locals.retain(|l| l != local);
+                    }
+                    todo.push((then, self_locals));
+                }
+                Step::OneOf { local, then, .. } => {
+                    self_locals.retain(|l| l != local);
+                    todo.push((then, self_locals));
+                }
+                Step::Any(steps) => {
+                    todo.extend(steps.iter().map(|s| (s, self_locals.clone())));
+                }
+                Step::If { then, otherwise, .. } => {
+                    todo.push((otherwise, self_locals.clone()));
+                    todo.push((then, self_locals));
+                }
+                Step::Match { arms, .. } => {
+                    todo.extend(arms.iter().map(|(_, s)| (s, self_locals.clone())));
+                }
+                Step::Bind { local, action, args, then } => {
+                    let tail_self =
+                        is_tail_on_self(program, *local, *action, args, then, &self_locals);
+                    if top_level || tail_self {
+                        out.push(*action);
+                    }
+                    if tail_self {
+                        if visited.insert(*action) {
+                            walk(
+                                program,
+                                &program.actions[action.index()].body,
+                                false,
+                                &[LocalId(0)],
+                                visited,
+                                out,
+                            );
+                        }
+                    } else {
+                        self_locals.retain(|l| l != local);
+                        todo.push((then, self_locals));
+                    }
+                }
+            }
+        }
     }
+
+    let next = program.model.next;
+    let init_self = if is_self_action(program, next) { vec![LocalId(0)] } else { Vec::new() };
+    let mut visited = HashSet::new();
+    visited.insert(next);
+    walk(program, &program.actions[next.index()].body, true, &init_self, &mut visited, out);
 }
 
 /// The spans of the requires of `step`, in the order they're written: an `if` whose `else`
@@ -357,32 +460,253 @@ fn self_ty(step: &Step) -> Option<spock_ir::Ty> {
     found
 }
 
-/// Wherever `step` binds an action with goals, it binds the goals too, with the same
-/// arguments and continuation.
-fn bind_goals(step: &mut Step, goals: &[Goal]) {
-    each_child_mut(step, &mut |s| bind_goals(s, goals));
-    let original = step.clone();
-    if let Step::Bind { local, action, args, then } = &original {
-        let mine: Vec<&Goal> = goals.iter().filter(|g| g.action == *action).collect();
-        if mine.is_empty() {
-            return;
-        }
-        let mut branches = vec![original.clone()];
-        for goal in mine {
-            // The goal's step is a stutter: it yields the state as it was, whatever `next`
-            // would make of the action's successor.
-            let _ = then;
-            let ty = goal.state_ty;
-            let span = goal.span;
-            branches.push(Step::Bind {
-                local: *local,
-                action: goal.goal,
-                args: args.clone(),
-                then: Box::new(Step::Yield(Expr { kind: ExprKind::Local(*local), ty, span })),
-            });
-        }
-        *step = Step::Any(branches);
+/// Binds stuttering goal probes into `out.model.next`, both for direct binds and for actions
+/// reached through chains of tail calls on `self` (synthesizing probe-only copies of callers so
+/// caller guards hold and non-target paths stop).
+pub(crate) fn bind_goal_probes(out: &mut Program, targets: &[ProbeTarget]) {
+    if targets.is_empty() {
+        return;
     }
+
+    struct Binder<'a> {
+        out: &'a mut Program,
+        /// Cache of `(caller, goal_action) -> Some(wrapper_action)` or `None` if unreachable.
+        wrappers: HashMap<(ActionId, ActionId), Option<ActionId>>,
+        visiting: HashSet<(ActionId, ActionId)>,
+    }
+
+    impl Binder<'_> {
+        fn wrap_caller(&mut self, caller: ActionId, target: ProbeTarget) -> Option<ActionId> {
+            if caller == target.action {
+                return Some(target.goal);
+            }
+            let key = (caller, target.goal);
+            if let Some(&cached) = self.wrappers.get(&key) {
+                return cached;
+            }
+            if !self.visiting.insert(key) {
+                return None;
+            }
+            let body = self.out.actions[caller.index()].body.clone();
+            let init_self =
+                if is_self_action(self.out, caller) { vec![LocalId(0)] } else { Vec::new() };
+            let rewritten = self.rewrite_callee(&body, &init_self, target);
+            self.visiting.remove(&key);
+            let wrapped = if matches!(rewritten, Step::Stop) {
+                None
+            } else {
+                let id = ActionId(self.out.actions.len() as u32);
+                let orig = &self.out.actions[caller.index()];
+                let goal_name = self.out.actions[target.goal.index()].name.clone();
+                let wrapper = Action {
+                    name: format!("{}~{goal_name}", orig.name),
+                    params: orig.params,
+                    locals: orig.locals.clone(),
+                    body: rewritten,
+                    span: orig.span,
+                };
+                self.out.actions.push(wrapper);
+                Some(id)
+            };
+            self.wrappers.insert(key, wrapped);
+            wrapped
+        }
+
+        fn rewrite_callee(
+            &mut self,
+            step: &Step,
+            self_locals: &[LocalId],
+            target: ProbeTarget,
+        ) -> Step {
+            match step {
+                Step::Yield(_) | Step::Stop | Step::Random { .. } => Step::Stop,
+                Step::Let { local, value, then } => {
+                    let mut next_self = self_locals.to_vec();
+                    if matches!(value.kind, ExprKind::Local(l) if self_locals.contains(&l)) {
+                        next_self.push(*local);
+                    } else {
+                        next_self.retain(|l| l != local);
+                    }
+                    let then = self.rewrite_callee(then, &next_self, target);
+                    if matches!(then, Step::Stop) {
+                        Step::Stop
+                    } else {
+                        Step::Let { local: *local, value: value.clone(), then: Box::new(then) }
+                    }
+                }
+                Step::OneOf { local, domain, then } => {
+                    let mut next_self = self_locals.to_vec();
+                    next_self.retain(|l| l != local);
+                    let then = self.rewrite_callee(then, &next_self, target);
+                    if matches!(then, Step::Stop) {
+                        Step::Stop
+                    } else {
+                        Step::OneOf { local: *local, domain: domain.clone(), then: Box::new(then) }
+                    }
+                }
+                Step::Any(steps) => {
+                    let mut kept = Vec::new();
+                    for s in steps {
+                        let r = self.rewrite_callee(s, self_locals, target);
+                        if !matches!(r, Step::Stop) {
+                            kept.push(r);
+                        }
+                    }
+                    match kept.len() {
+                        0 => Step::Stop,
+                        1 => kept.pop().expect("one branch"),
+                        _ => Step::Any(kept),
+                    }
+                }
+                Step::If { cond, then, otherwise } => {
+                    let then = self.rewrite_callee(then, self_locals, target);
+                    let otherwise = self.rewrite_callee(otherwise, self_locals, target);
+                    if matches!(then, Step::Stop) && matches!(otherwise, Step::Stop) {
+                        Step::Stop
+                    } else {
+                        Step::If {
+                            cond: cond.clone(),
+                            then: Box::new(then),
+                            otherwise: Box::new(otherwise),
+                        }
+                    }
+                }
+                Step::Match { scrutinee, arms } => {
+                    let rewritten: Vec<_> = arms
+                        .iter()
+                        .map(|(pat, body)| (pat.clone(), self.rewrite_callee(body, self_locals, target)))
+                        .collect();
+                    if rewritten.iter().all(|(_, b)| matches!(b, Step::Stop)) {
+                        Step::Stop
+                    } else {
+                        Step::Match { scrutinee: scrutinee.clone(), arms: rewritten }
+                    }
+                }
+                Step::Bind { local, action, args, then } => {
+                    if is_tail_on_self(self.out, *local, *action, args, then, self_locals) {
+                        if let Some(wrapped) = self.wrap_caller(*action, target) {
+                            Step::Bind {
+                                local: *local,
+                                action: wrapped,
+                                args: args.clone(),
+                                then: Box::new(Step::Yield(Expr {
+                                    kind: ExprKind::Local(*local),
+                                    ty: target.state_ty,
+                                    span: target.span,
+                                })),
+                            }
+                        } else {
+                            Step::Stop
+                        }
+                    } else if matches!(
+                        then.as_ref(),
+                        Step::Yield(Expr { kind: ExprKind::Local(l), .. }) if *l == *local
+                    ) {
+                        // Tail call on a non-self state: not delegated, stop.
+                        Step::Stop
+                    } else {
+                        // Non-tail helper bind before a downstream tail call on self.
+                        let mut next_self = self_locals.to_vec();
+                        next_self.retain(|l| l != local);
+                        let then = self.rewrite_callee(then, &next_self, target);
+                        if matches!(then, Step::Stop) {
+                            Step::Stop
+                        } else {
+                            Step::Bind {
+                                local: *local,
+                                action: *action,
+                                args: args.clone(),
+                                then: Box::new(then),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn rewrite_next(
+            &mut self,
+            step: &mut Step,
+            self_locals: &[LocalId],
+            targets: &[ProbeTarget],
+        ) {
+            match step {
+                Step::Yield(_) | Step::Stop | Step::Random { .. } => {}
+                Step::Let { local, value, then } => {
+                    let mut next_self = self_locals.to_vec();
+                    if matches!(value.kind, ExprKind::Local(l) if self_locals.contains(&l)) {
+                        next_self.push(*local);
+                    } else {
+                        next_self.retain(|l| l != local);
+                    }
+                    self.rewrite_next(then, &next_self, targets);
+                }
+                Step::OneOf { local, then, .. } => {
+                    let mut next_self = self_locals.to_vec();
+                    next_self.retain(|l| l != local);
+                    self.rewrite_next(then, &next_self, targets);
+                }
+                Step::Any(steps) => {
+                    for s in steps {
+                        self.rewrite_next(s, self_locals, targets);
+                    }
+                }
+                Step::If { then, otherwise, .. } => {
+                    self.rewrite_next(then, self_locals, targets);
+                    self.rewrite_next(otherwise, self_locals, targets);
+                }
+                Step::Match { arms, .. } => {
+                    for (_, s) in arms {
+                        self.rewrite_next(s, self_locals, targets);
+                    }
+                }
+                Step::Bind { local, action, args, then } => {
+                    let tail_self =
+                        is_tail_on_self(self.out, *local, *action, args, then, self_locals);
+                    if !tail_self {
+                        let mut next_self = self_locals.to_vec();
+                        next_self.retain(|l| l != local);
+                        self.rewrite_next(then, &next_self, targets);
+                    }
+                    let mut extras = Vec::new();
+                    for &target in targets {
+                        let probe_action = if target.action == *action {
+                            Some(target.goal)
+                        } else if tail_self {
+                            self.wrap_caller(*action, target)
+                        } else {
+                            None
+                        };
+                        if let Some(probe_action) = probe_action {
+                            extras.push(Step::Bind {
+                                local: *local,
+                                action: probe_action,
+                                args: args.clone(),
+                                then: Box::new(Step::Yield(Expr {
+                                    kind: ExprKind::Local(*local),
+                                    ty: target.state_ty,
+                                    span: target.span,
+                                })),
+                            });
+                        }
+                    }
+                    if !extras.is_empty() {
+                        let mut branches = Vec::with_capacity(1 + extras.len());
+                        branches.push(step.clone());
+                        branches.extend(extras);
+                        *step = Step::Any(branches);
+                    }
+                }
+            }
+        }
+    }
+
+    let next = out.model.next;
+    let init_self = if is_self_action(out, next) { vec![LocalId(0)] } else { Vec::new() };
+    let mut body = out.actions[next.index()].body.clone();
+    let mut binder = Binder { out, wrappers: HashMap::new(), visiting: HashSet::new() };
+    binder.rewrite_next(&mut body, &init_self, targets);
+    out.actions[next.index()].body = body;
 }
 
 pub(crate) fn each_child(step: &Step, f: &mut impl FnMut(&Step)) {

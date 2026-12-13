@@ -58,7 +58,7 @@ pub fn plan(program: &Program, families: &[Family]) -> Covered {
         ..Coverage::default()
     };
     let mut bound = Vec::new();
-    requires::binds(&visible.actions[visible.model.next.index()].body, &mut bound);
+    requires::reachable_binds(&visible, &mut bound);
     let unsupported_actions = actions
         .unreachable
         .iter()

@@ -433,3 +433,96 @@ fn generated_inputs_catch_a_wrong_write_and_replay_after_repair() {
     }
     assert!(caught, "the inputs must expose the injected wrong write");
 }
+
+#[test]
+fn guards_and_writes_cover_actions_reached_by_tail_calls_on_self() {
+    // Reproducer from #54: `next` reaches `mv` through `self.step()`, which itself has a guard.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calls.spock");
+    std::fs::write(
+        &path,
+        r#"
+struct State { x: 0..=4 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action mv(self, v: 0..=4) -> State { require v != 2; State { x: v } }
+    action step(self) -> State { require self.x < 4; self.mv(self.x + 1) }
+    action next(self) -> State { self.step() }
+}
+model calls { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    let v = json(&path, &["--model", "calls", "--criteria", "guards", "--search"]);
+    assert!(
+        v["unsupported_probe_actions"].as_array().unwrap().is_empty(),
+        "tail-called State::mv should be supported: {v}"
+    );
+    let guards: Vec<_> = v["opportunities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "guard")
+        .collect();
+    assert_eq!(guards.len(), 1, "expected guard opportunity for mv's require v != 2: {v}");
+    assert_eq!(guards[0]["action"], "State::mv");
+    assert_eq!(guards[0]["status"], "reached", "{guards:?}");
+    let replay = &guards[0]["replay"];
+    assert_eq!(replay["expected"], "refused");
+    assert_eq!(replay["trigger"]["action"], "State::mv");
+    assert_eq!(replay["trigger"]["args"], serde_json::json!([2]));
+    assert_eq!(replay["prefix"].as_array().unwrap().len(), 1);
+    assert_eq!(replay["prefix"][0]["action"], "State::mv");
+    assert_eq!(replay["prefix"][0]["args"], serde_json::json!([1]));
+
+    // Real-world check: `specs/dijkstra_mutex.spock --model three` dispatches all 13 label
+    // actions through `self.process(p)`.
+    let dijkstra = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../specs/dijkstra_mutex.spock");
+    let dv = json(&dijkstra, &["--model", "three", "--criteria", "guards"]);
+    assert!(
+        dv["unsupported_probe_actions"].as_array().unwrap().is_empty(),
+        "dijkstra_mutex tail-called actions should be supported: {}",
+        dv["unsupported_probe_actions"]
+    );
+    let dguards = dv["opportunities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "guard")
+        .count();
+    assert!(dguards >= 13, "expected at least 13 guard opportunities on dijkstra_mutex, got {dguards}");
+
+    // A call on a freshly constructed state (`let s = Self { .. }; s.mv(d)`) is the caller's step
+    // and must NOT be followed as a separate tail-call target on `self`.
+    let mutated = dir.path().join("mutated.spock");
+    std::fs::write(
+        &mutated,
+        r#"
+struct State { x: 0..=4 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action mv(self, v: 0..=4) -> State { require v != 2; State { x: v } }
+    action step(self) -> State {
+        require self.x < 4;
+        let s = Self { x: self.x + 1 };
+        s.mv(s.x)
+    }
+    action next(self) -> State { self.step() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    let mv = json(&mutated, &["--model", "m", "--criteria", "guards", "--search"]);
+    let mv_guards: Vec<_> = mv["opportunities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "guard")
+        .collect();
+    assert!(
+        mv_guards.iter().all(|c| c["action"] == "State::step"),
+        "call on mutated state should only generate guards for caller State::step: {mv_guards:?}"
+    );
+}

@@ -36,7 +36,7 @@ use spock_ir::{
 };
 
 use crate::report::{Coverage, Options, Outcome, Report, State};
-use crate::requires::{binds, each_child};
+use crate::requires::{ProbeTarget, bind_goal_probes, each_child, reachable_binds};
 
 /// A kind of wrong version of an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,9 +142,7 @@ pub(crate) fn cover_writes(
     let mut coverage = loop {
         let mut program = augmented.clone();
         let keep: Vec<&Goal> = goals.iter().filter(|g| !dropped.contains(&g.goal)).collect();
-        let mut body = program.actions[program.model.next.index()].body.clone();
-        bind_goals(&mut body, &keep);
-        program.actions[program.model.next.index()].body = body;
+        bind_goals(&mut program, &keep);
         let (searched, coverage) = crate::cover_actions(&program, options);
         match (&searched.outcome, coverage) {
             (_, Some(coverage)) => break coverage,
@@ -390,10 +388,9 @@ fn renumber_pattern(p: &mut spock_ir::Pattern, offset: u32) {
 /// Also count viable, deduplicated candidates omitted by the per-action cap.
 pub(crate) fn augment(program: &Program, base: usize) -> (Program, Vec<Goal>, Vec<Truncated>) {
     let mut out = program.clone();
-    let next = program.model.next;
     let names = crate::trace::step_actions(program);
     let mut bound = Vec::new();
-    binds(&program.actions[next.index()].body, &mut bound);
+    reachable_binds(program, &mut bound);
     bound.retain(|a| {
         *a != program.model.init
             && !program.model.hidden.contains(a)
@@ -980,31 +977,19 @@ fn children_mut(e: &mut Expr) -> Vec<&mut Expr> {
     }
 }
 
-/// Wherever `step` binds an action with goals, it binds the goals too, with the same
-/// arguments, each yielding the state as it was.
-pub(crate) fn bind_goals(step: &mut Step, goals: &[&Goal]) {
-    crate::requires::each_child_mut(step, &mut |s| bind_goals(s, goals));
-    let original = step.clone();
-    if let Step::Bind { local, action, args, .. } = &original {
-        let mine: Vec<&&Goal> = goals.iter().filter(|g| g.action == *action).collect();
-        if mine.is_empty() {
-            return;
-        }
-        let mut branches = vec![original.clone()];
-        for goal in mine {
-            branches.push(Step::Bind {
-                local: *local,
-                action: goal.goal,
-                args: args.clone(),
-                then: Box::new(Step::Yield(Expr {
-                    kind: ExprKind::Local(*local),
-                    ty: goal.state_ty,
-                    span: goal.span,
-                })),
-            });
-        }
-        *step = Step::Any(branches);
-    }
+/// Wherever `next` reaches an action with goals (directly or via tail calls on `self`), bind
+/// the goals too, each yielding the state as it was.
+pub(crate) fn bind_goals(program: &mut Program, goals: &[&Goal]) {
+    let targets: Vec<ProbeTarget> = goals
+        .iter()
+        .map(|g| ProbeTarget {
+            action: g.action,
+            goal: g.goal,
+            state_ty: g.state_ty,
+            span: g.span,
+        })
+        .collect();
+    bind_goal_probes(program, &targets);
 }
 
 /// Builds, for an expression, a Bool expression that holds where evaluating it is defined:
