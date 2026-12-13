@@ -373,6 +373,14 @@ impl<'c, 's> Vm<'c, 's> {
         }
     }
 
+    /// `Hit`: arm `arm` of a decision is taken.
+    fn hit(&mut self, arm: u32) {
+        let flag = &self.code.hits[arm as usize];
+        if !flag.load(std::sync::atomic::Ordering::Relaxed) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// `Unsplit`: the iteration `Split` entered is done.
     fn unsplit(&mut self) {
         if let Some(split) = &mut self.split {
@@ -870,6 +878,7 @@ impl<'c, 's> Vm<'c, 's> {
                 Inst::RetFn { src } => pc = self.leave(src),
                 Inst::StackMark { dst } => self.regs[dst as usize] = self.stack_mark(),
                 Inst::StackReset { src } => self.stack_reset(self.regs[src as usize]),
+                Inst::Hit { arm } => self.hit(arm),
             }
         }
     }

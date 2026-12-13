@@ -82,10 +82,10 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
     for c in split_conjuncts(expr) {
         match &c.kind {
             ExprKind::Ident(name) => {
-                // Could be a nested spec like `Spec /\ WF_vars(...)` or `Init`.
+                // Could be a nested spec like `Spec /\ WF_vars(...)` or `spec_123 == LiveSpec` or `Init`.
                 if let Some(d) = defs.get(name.as_str())
                     && d.params.is_empty()
-                    && contains_temporal_or_stutter(&d.body)
+                    && contains_temporal_or_stutter(&d.body, defs, 0)
                 {
                     unpack_spec_expr(&d.body, defs, out);
                 } else if out.init_op.is_none() {
@@ -127,16 +127,27 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
     }
 }
 
-fn contains_temporal_or_stutter(expr: &Expr) -> bool {
+fn contains_temporal_or_stutter(
+    expr: &Expr,
+    defs: &HashMap<&str, &OpDef>,
+    depth: usize,
+) -> bool {
+    if depth > 10 {
+        return false;
+    }
     match &expr.kind {
         ExprKind::Stutter { .. }
         | ExprKind::Fairness { .. }
         | ExprKind::Prefix(PrefixOp::Always | PrefixOp::Eventually, _) => true,
-        ExprKind::ConjList(xs) => xs.iter().any(contains_temporal_or_stutter),
+        ExprKind::Ident(name) => defs
+            .get(name.as_str())
+            .is_some_and(|d| d.params.is_empty() && contains_temporal_or_stutter(&d.body, defs, depth + 1)),
+        ExprKind::ConjList(xs) => xs.iter().any(|x| contains_temporal_or_stutter(x, defs, depth + 1)),
         ExprKind::Infix(InfixOp::And, a, b) => {
-            contains_temporal_or_stutter(a) || contains_temporal_or_stutter(b)
+            contains_temporal_or_stutter(a, defs, depth + 1)
+                || contains_temporal_or_stutter(b, defs, depth + 1)
         }
-        ExprKind::Quant { body, .. } => contains_temporal_or_stutter(body),
+        ExprKind::Quant { body, .. } => contains_temporal_or_stutter(body, defs, depth + 1),
         _ => false,
     }
 }

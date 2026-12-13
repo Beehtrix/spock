@@ -522,6 +522,7 @@ fn spock_mcp_hardened_stdio_protocol_and_root_containment() {
         "spock_watch",
         "spock_check",
         "spock_prove",
+        "spock_lint",
         "spock_fmt",
         "spock_trace_check",
         "spock_trace_gen",
@@ -614,6 +615,75 @@ fn spock_mcp_hardened_stdio_protocol_and_root_containment() {
         serde_json::from_str(tc_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(tc_val["passed"], true);
     assert_eq!(tc_val["cache_hit"], true);
+
+    // 6. Call `spock_lint` over MCP on a spec with a dead action.
+    let lint_spec = workspace.join("lint_dead.spock");
+    std::fs::write(
+        &lint_spec,
+        r#"
+struct State { n: Int }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action inc(self) -> State {
+        require self.n < 2;
+        Self { n: self.n + 1 }
+    }
+    action never_runs(self) -> State {
+        require self.n > 5;
+        Self { n: 0 }
+    }
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.never_runs(),
+        }
+    }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#,
+    )
+    .unwrap();
+    let lint_resp = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_lint",
+                "arguments": { "spec": "lint_dead.spock" }
+            }
+        }),
+    );
+    assert_ne!(lint_resp["result"]["isError"], json!(true), "spock_lint errored: {lint_resp}");
+    let lint_val: Value =
+        serde_json::from_str(lint_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let codes: Vec<&str> =
+        lint_val["lints"].as_array().unwrap().iter().filter_map(|l| l["code"].as_str()).collect();
+    assert!(codes.contains(&"dead-action"), "expected dead-action lint via MCP, got: {lint_val}");
+
+    // 7. Security: `spock_lint` must also enforce workspace root containment.
+    let lint_escape = rpc(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "spock_lint",
+                "arguments": { "spec": outside_spec.to_str().unwrap() }
+            }
+        }),
+    );
+    let lint_escape_err =
+        lint_escape.get("error").is_some() || lint_escape["result"]["isError"] == json!(true);
+    assert!(lint_escape_err, "expected root containment error from spock_lint, got: {lint_escape}");
 
     // Tear down MCP client & daemon cleanly.
     drop(stdin);

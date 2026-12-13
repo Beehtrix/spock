@@ -331,6 +331,18 @@ pub(crate) fn compile_with_por(
     backend: Backend,
     por: bool,
 ) -> R<Compiled> {
+    compile_with_options(program, initial, live, heap, backend, por, false)
+}
+
+pub(crate) fn compile_with_options(
+    program: &Program,
+    initial: &[FnId],
+    live: &[(FnId, usize, usize)],
+    heap: &mut Heap,
+    backend: Backend,
+    por: bool,
+    arms: bool,
+) -> R<Compiled> {
     let model = &program.model;
     let unsupported = |what: &str| -> R<Compiled> {
         Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
@@ -370,7 +382,14 @@ pub(crate) fn compile_with_por(
     c.splits = true;
     let init = c.action_entry(model.init, false)?;
     c.splits = false;
+    // Compile subroutines only called by init before enabling arm recording.
+    c.functions()?;
+    c.arms = arms.then(HashMap::new);
     let next = c.action_entry(model.next, true)?;
+    // Compile subroutines called from `next` while arm recording is active, then turn it off
+    // so invariants/predicates don't register arms.
+    c.functions()?;
+    c.arms = None;
     let mut por_candidates = Vec::new();
     if por {
         for plan in crate::por::plan(program) {
@@ -482,6 +501,9 @@ struct Compiler<'p, 'h, 's> {
     splits: bool,
     /// What runs the code, its constants' too.
     backend: Backend,
+    /// When compiling for `check_arms`: each arm's index in `Code::arms`. One arm per source
+    /// location so an inlined function's decision is counted once.
+    arms: Option<HashMap<crate::report::Arm, u32>>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -523,7 +545,20 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             actions: Vec::new(),
             inlined: 0,
             splits: false,
+            arms: None,
         }
+    }
+
+    /// Marks arm `index` of the decision at `decision` taken, when arms are recorded.
+    fn hit(&mut self, decision: Span, kind: crate::report::ArmKind, index: u32, of: u32) {
+        let Some(arms) = &mut self.arms else { return };
+        let arm = crate::report::Arm { decision, kind, index, of };
+        let at = *arms.entry(arm).or_insert_with(|| {
+            self.code.arms.push(arm);
+            self.code.hits.push(std::sync::atomic::AtomicBool::new(false));
+            self.code.arms.len() as u32 - 1
+        });
+        self.emit(Inst::Hit { arm: at });
     }
 
     fn error(&self, message: impl Into<String>) -> Error {
@@ -816,9 +851,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                         labels.extend([end, other]);
                         s = then;
                     } else {
+                        self.hit(cond.span, crate::report::ArmKind::If, 0, 2);
                         self.step(then, scope, y)?;
                         self.emit(Inst::Jump { to: end });
                         self.place(other);
+                        self.hit(cond.span, crate::report::ArmKind::If, 1, 2);
                         labels.push(end);
                         s = otherwise;
                     }
@@ -889,9 +926,11 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             Step::Match { scrutinee, arms } => {
                 let v = self.expr(scrutinee, scope)?;
                 let end = self.label();
-                for (pattern, arm) in arms {
+                let of = arms.len() as u32;
+                for (i, (pattern, arm)) in arms.iter().enumerate() {
                     let next = self.label();
                     self.pattern(pattern, v, scrutinee.ty, scope, next)?;
+                    self.hit(scrutinee.span, crate::report::ArmKind::Match, i as u32, of);
                     self.step(arm, scope, y)?;
                     self.emit(Inst::Jump { to: end });
                     self.place(next);
@@ -1404,10 +1443,12 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     let dst = self.reg();
                     let (other, end) = (self.label(), self.label());
                     self.emit(Inst::Test { cond: c, when: false, to: other });
+                    self.hit(cond.span, crate::report::ArmKind::If, 0, 2);
                     let t = self.expr(then, scope)?;
                     self.emit(Inst::Move { dst, src: t });
                     self.emit(Inst::Jump { to: end });
                     self.place(other);
+                    self.hit(cond.span, crate::report::ArmKind::If, 1, 2);
                     ifs.push((dst, end, e.span));
                     e = otherwise;
                 }
@@ -1518,15 +1559,19 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             ExprKind::Call(f, args) => self.call(*f, args, scope)?,
             ExprKind::If { .. } | ExprKind::Let { .. } => self.chain(e, scope)?,
             ExprKind::Match { scrutinee, arms } => {
-                if let Some(dst) = self.try_deforest_match(scrutinee, arms, scope)? {
+                if self.arms.is_none()
+                    && let Some(dst) = self.try_deforest_match(scrutinee, arms, scope)?
+                {
                     dst
                 } else {
                     let v = self.expr(scrutinee, scope)?;
                     let dst = self.reg();
                     let end = self.label();
-                    for (pattern, arm) in arms {
+                    let of = arms.len() as u32;
+                    for (i, (pattern, arm)) in arms.iter().enumerate() {
                         let next = self.label();
                         self.pattern(pattern, v, scrutinee.ty, scope, next)?;
+                        self.hit(scrutinee.span, crate::report::ArmKind::Match, i as u32, of);
                         let r = self.expr(arm, scope)?;
                         self.emit(Inst::Move { dst, src: r });
                         self.emit(Inst::Jump { to: end });

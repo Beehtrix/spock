@@ -59,6 +59,10 @@ pub struct Report {
     pub unchecked: Vec<String>,
     /// Examples for successful reachability queries, separate from a failure's trace.
     pub witnesses: Vec<Witness>,
+    /// Cumulative distinct states after each completed BFS level (used by `spock_lint` for
+    /// equal-depth comparisons when `--max-distinct` stops a search).
+    #[serde(default)]
+    pub distinct_by_depth: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +78,26 @@ pub struct Witness {
 pub enum WitnessKind {
     Reachability,
     FairReachability,
+}
+
+/// An arm of a decision: the `then` (0) or `else` (1) of an `if` that isn't a `require`, or
+/// a `match`'s arm by position. A decision in a function the compiler inlines in several
+/// places is one decision, at its place in the source: arms are per location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Arm {
+    /// The decision: an `if`'s condition, a `match`'s scrutinee.
+    pub decision: Span,
+    pub kind: ArmKind,
+    pub index: u32,
+    /// How many arms the decision has.
+    pub of: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmKind {
+    If,
+    Match,
 }
 
 /// What a `--cover` search found for one goal: an action, a guard, a row of conditions or a

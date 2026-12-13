@@ -376,6 +376,10 @@ pub(crate) enum Inst {
     StackReset {
         src: Reg,
     },
+    /// Marks an arm of a decision (`Code::arms[arm]`) taken during `check_arms`.
+    Hit {
+        arm: u32,
+    },
 }
 
 impl Inst {
@@ -434,6 +438,7 @@ impl Inst {
             | Inst::BuildPush { .. }
             | Inst::RetFn { .. }
             | Inst::StackReset { .. }
+            | Inst::Hit { .. }
             | Inst::Cached { .. } => None,
             Inst::Cache { .. } => unreachable!("Inst::writes takes Cache's two registers"),
         }
@@ -520,11 +525,22 @@ pub(crate) struct Code {
     /// binders. The runtime keeps such a set or map within `MAX_ELEMENTS` elements
     /// (`Vm::build_room`). None for a builder that a collection or the code itself bounds.
     pub limited: Vec<Option<Build>>,
+    /// The arms of the model's decisions (`if`s that aren't `require`s, and `match`es), when
+    /// compiled for `check_arms`, and whether a run has taken each: set by `Inst::Hit` on any
+    /// worker, only from false to true.
+    pub arms: Vec<crate::report::Arm>,
+    pub hits: Vec<std::sync::atomic::AtomicBool>,
     /// The machine code of the finished program (RFD0004, slice 5), which every run runs.
     pub native: Option<crate::vm::Native>,
 }
 
 impl Code {
+    /// Each arm, and whether a run of this code took it (read after the run).
+    pub(crate) fn arm_hits(&self) -> Vec<(crate::report::Arm, bool)> {
+        let hits = self.hits.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed));
+        self.arms.iter().copied().zip(hits).collect()
+    }
+
     /// Replaces labels with the positions they name.
     pub fn resolve(&mut self) {
         let labels = std::mem::take(&mut self.labels);

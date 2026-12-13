@@ -2,7 +2,7 @@
 
 pub(crate) mod assess;
 pub(crate) mod budget;
-mod load;
+pub(crate) mod load;
 pub(crate) mod report;
 pub(crate) mod run;
 pub(crate) mod select;

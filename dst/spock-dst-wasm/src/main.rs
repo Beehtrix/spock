@@ -28,7 +28,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasmtime::{Caller, Config, Engine, Linker, Module, Store};
 
@@ -59,9 +59,21 @@ const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
 pub(crate) const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
 pub(crate) const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
 
-/// Load a pre-compiled `.cwasm` cache (invalidated automatically when mtime or file size changes),
-/// or compile once with Cranelift and save `.cwasm`.
+/// Load a pre-compiled `.cwasm` cache (from `SPOCK_CWASM_FILE` synced from R2, or next to
+/// `<module>.wasm` / temp cache), or compile once with Cranelift and save `.cwasm`.
 fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, bool)> {
+    if let Ok(cwasm_env) = std::env::var("SPOCK_CWASM_FILE")
+        && !cwasm_env.trim().is_empty()
+    {
+        let cwasm_path = PathBuf::from(cwasm_env.trim());
+        if cwasm_path.is_file() {
+            // SAFETY: `.cwasm` was produced by this exact `spock-dst-wasm` / wasmtime version.
+            if let Ok(module) = unsafe { Module::deserialize_file(engine, &cwasm_path) } {
+                return Ok((module, true));
+            }
+        }
+    }
+
     let meta = fs::metadata(wasm_path)
         .with_context(|| format!("failed to stat {}", wasm_path.display()))?;
     let mtime_ns = meta
@@ -1587,6 +1599,207 @@ impl CachedRunner {
     }
 }
 
+const SNAPSHOT_MAGIC: &[u8; 8] = b"SPOCKSNP";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WasiSnapshotMeta {
+    version: u32,
+    seed: u64,
+    steps: u64,
+    virtual_ns: u64,
+    rng_state: u64,
+    memory_pages: u64,
+    memory_bytes: usize,
+    prefix_ndjson: String,
+}
+
+struct LoadedSnapshot {
+    meta: WasiSnapshotMeta,
+    memory: Vec<u8>,
+}
+
+fn save_snapshot_file(path: &Path, meta: &WasiSnapshotMeta, memory: &[u8]) -> Result<()> {
+    let meta_bytes = serde_json::to_vec(meta)?;
+    let meta_len = u32::try_from(meta_bytes.len()).context("snapshot metadata too large")?;
+    let mut out = Vec::with_capacity(8 + 4 + meta_bytes.len() + memory.len());
+    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(memory);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(path, out).with_context(|| format!("failed writing snapshot {}", path.display()))
+}
+
+fn load_snapshot_file(path: &Path) -> Result<LoadedSnapshot> {
+    let raw =
+        fs::read(path).with_context(|| format!("failed reading snapshot {}", path.display()))?;
+    if raw.len() < 12 || &raw[..8] != SNAPSHOT_MAGIC {
+        bail!("invalid snapshot header in {}", path.display());
+    }
+    let meta_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    if raw.len() < 12 + meta_len {
+        bail!("truncated snapshot metadata in {}", path.display());
+    }
+    let meta: WasiSnapshotMeta = serde_json::from_slice(&raw[12..12 + meta_len])
+        .context("failed decoding snapshot metadata")?;
+    let memory = raw[12 + meta_len..].to_vec();
+    if memory.len() != meta.memory_bytes {
+        bail!(
+            "snapshot memory size mismatch: header={} actual={}",
+            meta.memory_bytes,
+            memory.len()
+        );
+    }
+    Ok(LoadedSnapshot { meta, memory })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_seed_with_snapshot(
+    engine: &Engine,
+    linker: &Linker<SandboxState>,
+    module: &Module,
+    seed: u64,
+    steps: u64,
+    faults: &BTreeMap<String, Value>,
+    extra_args: &[String],
+    base_vfs: &VirtualFs,
+    snapshot: &LoadedSnapshot,
+) -> Result<RunOutput> {
+    let mut state = SandboxState::new(seed, steps, faults, extra_args, base_vfs.clone());
+    state.virtual_ns = snapshot.meta.virtual_ns;
+    state.rng = SplitMix64::new(snapshot.meta.rng_state ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    state.envs.push(format!("SPOCK_SNAPSHOT_STEP={}", snapshot.meta.steps));
+    state.envs.push(format!("SPOCK_SNAPSHOT_SEED={}", snapshot.meta.seed));
+    state.envs.push(format!("SPOCK_BRANCH_SEED={seed}"));
+
+    let mut store = Store::new(engine, state);
+    store.set_fuel(DEFAULT_FUEL_LIMIT)?;
+
+    let instance = linker.instantiate(&mut store, module)?;
+    if let Some(mem) = instance.get_memory(&mut store, "memory") {
+        let cur_pages = mem.size(&store);
+        if snapshot.meta.memory_pages > cur_pages {
+            mem.grow(&mut store, snapshot.meta.memory_pages - cur_pages)
+                .context("failed growing linear memory to match snapshot")?;
+        }
+        let data = mem.data_mut(&mut store);
+        let copy_len = data.len().min(snapshot.memory.len());
+        data[..copy_len].copy_from_slice(&snapshot.memory[..copy_len]);
+    }
+
+    let entry_func =
+        if let Ok(resume) = instance.get_typed_func::<(), ()>(&mut store, "spock_resume") {
+            resume
+        } else {
+            instance
+                .get_typed_func::<(), ()>(&mut store, "_start")
+                .context("WASM module must export WASI `_start` function")?
+        };
+
+    let exit_code = match entry_func.call(&mut store, ()) {
+        Ok(()) => 0,
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<WasiExit>() {
+                exit.0
+            } else {
+                return Err(err);
+            }
+        }
+    };
+
+    let fuel_remaining = store.get_fuel().unwrap_or(0);
+    let fuel_used = DEFAULT_FUEL_LIMIT.saturating_sub(fuel_remaining);
+    let st = store.into_data();
+    let suffix = String::from_utf8_lossy(&st.stdout).into_owned();
+    let suffix_restarts_initial = suffix
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .is_some_and(|v| v.get("state").is_some() && v.get("action").is_none());
+    let stdout = if !snapshot.meta.prefix_ndjson.is_empty() && !suffix_restarts_initial {
+        let mut combined = snapshot.meta.prefix_ndjson.clone();
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&suffix);
+        combined
+    } else {
+        suffix
+    };
+    Ok(RunOutput {
+        stdout,
+        stderr: String::from_utf8_lossy(&st.stderr).into_owned(),
+        exit_code,
+        warped_ns: st.warped_ns,
+        random_bytes: st.random_bytes,
+        fuel_used,
+        used_snapshot: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_snapshot(
+    engine: &Engine,
+    linker: &Linker<SandboxState>,
+    module: &Module,
+    out_path: &Path,
+    seed: u64,
+    steps: u64,
+    extra_args: &[String],
+    base_vfs: &VirtualFs,
+) -> Result<WasiSnapshotMeta> {
+    let faults = BTreeMap::new();
+    let state = SandboxState::new(seed, steps, &faults, extra_args, base_vfs.clone());
+    let mut store = Store::new(engine, state);
+    store.set_fuel(DEFAULT_FUEL_LIMIT)?;
+
+    let instance = linker.instantiate(&mut store, module)?;
+    let start = instance
+        .get_typed_func::<(), ()>(&mut store, "_start")
+        .context("WASM module must export WASI `_start` function")?;
+
+    let exit_code = match start.call(&mut store, ()) {
+        Ok(()) => 0,
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<WasiExit>() {
+                exit.0
+            } else {
+                return Err(err);
+            }
+        }
+    };
+    if exit_code != 0 {
+        let st = store.into_data();
+        bail!(
+            "snapshot guest exited with code {exit_code}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+
+    let (memory_pages, memory_bytes) = if let Some(mem) = instance.get_memory(&mut store, "memory")
+    {
+        (mem.size(&store), mem.data(&store).to_vec())
+    } else {
+        (0, Vec::new())
+    };
+
+    let st = store.into_data();
+    let meta = WasiSnapshotMeta {
+        version: 1,
+        seed,
+        steps,
+        virtual_ns: st.virtual_ns,
+        rng_state: st.rng.state,
+        memory_pages,
+        memory_bytes: memory_bytes.len(),
+        prefix_ndjson: String::from_utf8_lossy(&st.stdout).into_owned(),
+    };
+    save_snapshot_file(out_path, &meta, &memory_bytes)?;
+    Ok(meta)
+}
+
 #[derive(Deserialize)]
 struct WorkerReq {
     #[serde(default)]
@@ -1617,6 +1830,64 @@ fn main() -> Result<()> {
     let mut linker: Linker<SandboxState> = Linker::new(&engine);
     register_deterministic_wasi(&mut linker)?;
     register_spock_dst_extensions(&mut linker)?;
+
+    // Pre-compile mode for R2 `.cwasm` artifact snapshots: `--precompile <in.wasm> <out.cwasm>`.
+    if argv[0] == "--precompile" {
+        if argv.len() < 3 {
+            bail!("usage: spock-dst-wasm --precompile <MODULE.wasm> <OUT.cwasm>");
+        }
+        let wasm_path = PathBuf::from(&argv[1]);
+        let out_path = PathBuf::from(&argv[2]);
+        let module = Module::from_file(&engine, &wasm_path)
+            .with_context(|| format!("failed to compile {}", wasm_path.display()))?;
+        let bytes = module.serialize()?;
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&out_path, &bytes)
+            .with_context(|| format!("failed writing {}", out_path.display()))?;
+        println!("{}", json!({ "ok": true, "cwasm_bytes": bytes.len() }));
+        return Ok(());
+    }
+
+    // Snapshot capture mode for R2 branching search:
+    // `--snapshot-save <in.wasm> <out.snap> <seed> <steps> [guest_args...]`.
+    if argv[0] == "--snapshot-save" {
+        if argv.len() < 5 {
+            bail!(
+                "usage: spock-dst-wasm --snapshot-save <MODULE.wasm> <OUT.snap> <SEED> <STEPS> [ARGS...]"
+            );
+        }
+        let wasm_path = PathBuf::from(&argv[1]);
+        let out_path = PathBuf::from(&argv[2]);
+        let seed: u64 = argv[3].parse().context("parse SEED")?;
+        let steps: u64 = argv[4].parse().context("parse STEPS")?;
+        let flags = parse_host_flags(&argv[5..], false)?;
+        let (module, _) = load_or_compile_module(&engine, &wasm_path)?;
+        let meta = capture_snapshot(
+            &engine,
+            &linker,
+            &module,
+            &out_path,
+            seed,
+            steps,
+            &flags.guest_args,
+            &flags.vfs,
+        )?;
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "seed": meta.seed,
+                "steps": meta.steps,
+                "virtual_ns": meta.virtual_ns,
+                "memory_pages": meta.memory_pages,
+                "memory_bytes": meta.memory_bytes,
+                "prefix_lines": meta.prefix_ndjson.lines().count(),
+            })
+        );
+        return Ok(());
+    }
 
     // Standalone benchmark mode: `--bench <wasm> <seeds> [steps] [--vfs-dir=...] [guest_args...]`.
     if argv[0] == "--bench" {
@@ -1705,6 +1976,10 @@ fn main() -> Result<()> {
     // Persistent `spock test` (`mode = dst`) worker mode.
     let default_wasm = PathBuf::from(&argv[0]);
     let flags = parse_host_flags(&argv[1..], is_wasm_component(&default_wasm))?;
+    let loaded_snapshot = match std::env::var("SPOCK_WASI_SNAPSHOT") {
+        Ok(path) if !path.trim().is_empty() => Some(load_snapshot_file(Path::new(path.trim()))?),
+        _ => None,
+    };
     let mut cached: Option<(PathBuf, CachedRunner)> = None;
 
     let stdin = io::stdin();
@@ -1753,15 +2028,31 @@ fn main() -> Result<()> {
             },
         };
 
-        match runner.run_seed(
-            &engine,
-            &linker,
-            req.seed,
-            req.steps,
-            &req.faults,
-            &flags.guest_args,
-            &flags.vfs,
-        ) {
+        let run_result =
+            if let (Some(snap), CachedRunner::Fresh(m)) = (loaded_snapshot.as_ref(), &*runner) {
+                run_seed_with_snapshot(
+                    &engine,
+                    &linker,
+                    m,
+                    req.seed,
+                    req.steps,
+                    &req.faults,
+                    &flags.guest_args,
+                    &flags.vfs,
+                    snap,
+                )
+            } else {
+                runner.run_seed(
+                    &engine,
+                    &linker,
+                    req.seed,
+                    req.steps,
+                    &req.faults,
+                    &flags.guest_args,
+                    &flags.vfs,
+                )
+            };
+        match run_result {
             Ok(out) if out.exit_code == 0 => {
                 let _ = out.used_snapshot;
                 if !out.stdout.is_empty() {

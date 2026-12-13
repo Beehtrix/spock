@@ -132,6 +132,28 @@ struct WatchToolArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct LintToolArgs {
+    /// Path to a `.spock` file or directory to search recursively. If omitted, discovers
+    /// `./spec` inside the workspace root (or `root` if provided).
+    spec: Option<String>,
+    /// Optional exact model name to lint across selected files.
+    model: Option<String>,
+    /// Optional substring filter matching `FILE MODEL`.
+    filter: Option<String>,
+    /// Optional source root directory for `use` imports.
+    root: Option<String>,
+    /// Optional distinct-state budget for measuring suggested symmetries with vs. without.
+    measure: Option<u64>,
+    /// Distinct-state budget for state-space lints (`dead-action`, `redundant-guard`,
+    /// `dead-arm`). Defaults to 100000 (capped at 1000000).
+    #[serde(default)]
+    max_distinct: Option<u64>,
+    /// If true, skip state-space exploration and report only static IR lints.
+    #[serde(default)]
+    no_search: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CheckToolArgs {
     /// Path to the `.spock` specification file.
     spec: String,
@@ -296,6 +318,8 @@ impl ServerHandler for SpockMcpServer {
         info.instructions = Some(
             "Spock formal verification & trace-driving MCP server backed by spockd. \
              Use spock_check for bounded model checking, spock_prove for unbounded SMT proofs, \
+             spock_lint for static and state-space model linting (symmetry, dead actions, \
+             redundant guards, dead arms), \
              spock_trace_check / spock_trace_gen for NDJSON trace verification & generation, \
              and spock_session_{open,steps,choose,push,finish} to interactively drive and verify \
              implementations step-by-step against a warm JIT-compiled .spock model."
@@ -369,6 +393,82 @@ impl SpockMcpServer {
             },
         )?;
         serde_json::to_string_pretty(&res).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "spock_lint",
+        description = "Lint one or more `.spock` models (a file, a directory, or default `./spec`) for symmetry issues, dead actions, redundant guards, and unreachable decision arms, with structured fixes and optional measured reductions."
+    )]
+    fn spock_lint(&self, Parameters(args): Parameters<LintToolArgs>) -> Result<String, String> {
+        let root_path = self.resolve_opt_path(args.root.as_deref(), "root")?.map(PathBuf::from);
+        let paths = match args.spec.as_deref() {
+            Some(raw) => vec![self.resolve_path(raw, "spec")?],
+            None => {
+                if let Some(root) = &root_path {
+                    vec![root.clone()]
+                } else if let Some(ws) = &self.workspace_root {
+                    vec![self.resolve_path(&ws.join("spec").display().to_string(), "spec")?]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        let selection = crate::suite::select::Selection {
+            paths,
+            root: root_path.clone(),
+            model: args.model,
+            filter: args.filter,
+        };
+        let cases = crate::suite::select::select(&selection, false).map_err(|e| e.to_string())?;
+        let options = spock_lint::LintOptions {
+            measure: args.measure.map(|n| n.clamp(1, 1_000_000)),
+            max_distinct: args.max_distinct.unwrap_or(100_000).clamp(1, 1_000_000),
+            no_search: args.no_search,
+        };
+        let mut reports = Vec::with_capacity(cases.len());
+        for case in &cases {
+            match &case.subject {
+                crate::suite::select::Subject::File(problem) => {
+                    return Err(problem.detail.clone());
+                }
+                crate::suite::select::Subject::Model(model_name) => {
+                    let (loaded, unbounded) = match crate::suite::load::load(
+                        case,
+                        model_name,
+                        crate::suite::load::Binding::Concrete,
+                        root_path.as_deref(),
+                        false,
+                    ) {
+                        Ok(loaded) => (loaded, false),
+                        Err(concrete_err) => match crate::suite::load::load(
+                            case,
+                            model_name,
+                            crate::suite::load::Binding::AllowAbstract,
+                            root_path.as_deref(),
+                            false,
+                        ) {
+                            Ok(loaded) => (loaded, true),
+                            Err(_) => return Err(concrete_err.detail),
+                        },
+                    };
+                    let is_negative_test = loaded.expect != spock_types::Expect::Ok;
+                    let model_opts = spock_lint::LintOptions {
+                        measure: if unbounded || is_negative_test { None } else { options.measure },
+                        max_distinct: options.max_distinct,
+                        no_search: options.no_search || unbounded || is_negative_test,
+                    };
+                    let mut report =
+                        spock_lint::lint(&case.spec, &case.source, &loaded.program, &model_opts);
+                    if is_negative_test || unbounded {
+                        report.lints.retain(|l| l.code != "symmetry-undeclared");
+                    }
+                    reports.push(spock_lint::to_json(&report));
+                }
+            }
+        }
+        let payload =
+            if reports.len() == 1 { reports.pop().unwrap() } else { json!({ "reports": reports }) };
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
     }
 
     #[tool(

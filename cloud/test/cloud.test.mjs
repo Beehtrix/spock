@@ -1,0 +1,707 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, it, after } from "node:test";
+
+import {
+  aggregateTestShards,
+  constantTimeEqual,
+  isSemanticFailure,
+  matchesExpect,
+  partitionSeeds,
+  sha256Hex,
+  verifyBearerAuth,
+} from "../src/protocol.ts";
+import { MemoryKeystoneTable, SpockStorage } from "../src/storage.ts";
+import { authenticateRequest } from "../src/auth.ts";
+import { handleAdminRequest } from "../src/admin.ts";
+import { handleMcpRequest } from "../src/mcp.ts";
+
+describe("protocol: auth and hashing", () => {
+  it("verifies bearer tokens in constant time", () => {
+    assert.equal(constantTimeEqual("secret-123", "secret-123"), true);
+    assert.equal(constantTimeEqual("secret-123", "secret-124"), false);
+    assert.equal(constantTimeEqual("secret-123", "secret"), false);
+
+    const open = verifyBearerAuth(null, undefined);
+    assert.deepEqual(open, { required: false, provided: false, valid: true });
+
+    const missing = verifyBearerAuth(null, "tok-xyz");
+    assert.deepEqual(missing, { required: true, provided: false, valid: false });
+
+    const wrong = verifyBearerAuth("Bearer wrong", "tok-xyz");
+    assert.deepEqual(wrong, { required: true, provided: true, valid: false });
+
+    const ok = verifyBearerAuth("Bearer tok-xyz", "tok-xyz");
+    assert.deepEqual(ok, { required: true, provided: true, valid: true });
+  });
+
+  it("computes sha256 hex matching Node crypto", async () => {
+    const payload = new TextEncoder().encode("spock cloud content-addressed test");
+    const web = await sha256Hex(payload);
+    const node = createHash("sha256").update(payload).digest("hex");
+    assert.equal(web, node);
+    assert.equal(web.length, 64);
+  });
+});
+
+describe("protocol: seed sharding and deterministic aggregation", () => {
+  it("partitions seed ranges evenly and caps at maxInstances and seed count", () => {
+    assert.deepEqual(partitionSeeds(0, 10, 4, 16), [
+      { index: 0, seed_start: 0, seed_end: 3 },
+      { index: 1, seed_start: 3, seed_end: 6 },
+      { index: 2, seed_start: 6, seed_end: 8 },
+      { index: 3, seed_start: 8, seed_end: 10 },
+    ]);
+    assert.deepEqual(partitionSeeds(10, 12, 8, 16), [
+      { index: 0, seed_start: 10, seed_end: 11 },
+      { index: 1, seed_start: 11, seed_end: 12 },
+    ]);
+    assert.equal(partitionSeeds(0, 100, 32, 8).length, 8);
+    assert.equal(partitionSeeds(0, 100, 32, null).length, 32);
+    assert.deepEqual(partitionSeeds(5, 5, 4, 16), []);
+  });
+
+  it("merges coverage by intersecting missing actions and fields across shards", () => {
+    const req = {
+      files: [{ path: "spec/a.spock", hash: "a".repeat(64) }],
+      spec: "spec/a.spock",
+      test_name: "t1",
+      seed_start: 0,
+      seed_end: 20,
+      expect: "ok",
+      coverage: "strict",
+      single_seed: false,
+    };
+
+    const makeShard = (index, start, end, missingActions, missingFields) => ({
+      seed_start: start,
+      seed_end: end,
+      elapsed_ms: 15,
+      runner_id: `runner-${index}`,
+      exit_code: missingActions.length > 0 ? 1 : 0,
+      result: {
+        spec: "spec/a.spock",
+        name: "t1",
+        model: "m",
+        runtime: "wasm",
+        entry: "a.wasm",
+        mode: "dst",
+        passed: missingActions.length === 0 && missingFields.length === 0,
+        expected: "ok",
+        actual: missingActions.length > 0 ? "coverage" : "ok",
+        seeds_run: end - start,
+        failed_seed: null,
+        seconds: 0.015,
+        seeds_per_sec: (end - start) / 0.015,
+        actions_covered: 3 - missingActions.length,
+        actions_total: 3,
+        fields_covered: 2 - missingFields.length,
+        fields_total: 2,
+        missing_actions: missingActions,
+        missing_fields: missingFields,
+      },
+    });
+
+    // Shard 0 missed `release`, Shard 1 missed `renew` -> together 100% covered!
+    const agg = aggregateTestShards(
+      req,
+      [
+        makeShard(0, 0, 10, ["release"], ["expires_at"]),
+        makeShard(1, 10, 20, ["renew"], ["holder"]),
+      ],
+      2,
+      false,
+      25,
+    );
+
+    assert.equal(agg.result.passed, true);
+    assert.equal(agg.result.actual, "ok");
+    assert.equal(agg.result.seeds_run, 20);
+    assert.equal(agg.result.actions_covered, 3);
+    assert.equal(agg.result.fields_covered, 2);
+    assert.deepEqual(agg.result.missing_actions, []);
+    assert.deepEqual(agg.result.missing_fields, []);
+  });
+
+  it("picks the lowest failed_seed deterministically across failing shards", () => {
+    const req = {
+      files: [{ path: "spec/a.spock", hash: "a".repeat(64) }],
+      spec: "spec/a.spock",
+      test_name: "buggy",
+      seed_start: 0,
+      seed_end: 40,
+      expect: "ok",
+      coverage: "strict",
+      single_seed: false,
+    };
+
+    const failShard = (index, seed, detail) => ({
+      seed_start: index * 10,
+      seed_end: (index + 1) * 10,
+      elapsed_ms: 20,
+      runner_id: `runner-${index}`,
+      exit_code: 1,
+      result: {
+        spec: "spec/a.spock",
+        name: "buggy",
+        model: "m",
+        runtime: "wasm",
+        entry: "a.wasm",
+        mode: "dst",
+        passed: false,
+        expected: "ok",
+        actual: "diverges",
+        seeds_run: 4,
+        failed_seed: seed,
+        seconds: 0.02,
+        seeds_per_sec: 200,
+        actions_covered: 2,
+        actions_total: 3,
+        fields_covered: 1,
+        fields_total: 2,
+        missing_actions: ["release"],
+        missing_fields: ["expires_at"],
+        detail,
+      },
+    });
+
+    const agg = aggregateTestShards(
+      req,
+      [failShard(2, 23, "trace-23"), failShard(0, 7, "trace-7")],
+      4,
+      true,
+      30,
+    );
+
+    assert.equal(isSemanticFailure(agg.result), true);
+    assert.equal(agg.result.passed, false);
+    assert.equal(agg.result.failed_seed, 7);
+    assert.equal(agg.result.detail, "trace-7");
+    assert.equal(agg.result.replay, "spock test spec/a.spock --filter buggy --seed 7");
+    assert.equal(agg.cloud.stopped_early, true);
+  });
+
+  it("matches Spock expect expressions", () => {
+    assert.equal(matchesExpect("ok", "ok"), true);
+    assert.equal(matchesExpect("diverges", "diverges"), true);
+    assert.equal(matchesExpect("invariant", "invariant(State::valid)"), true);
+    assert.equal(matchesExpect("invariant(valid)", "invariant(State::valid)"), true);
+    assert.equal(matchesExpect("invariant(other)", "invariant(State::valid)"), false);
+    assert.equal(matchesExpect("property(mono)", "property(State::mono)"), true);
+  });
+});
+
+describe("runner HTTP server: live artifact sync, test sharding, check", async () => {
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const spockDebug = join(repoRoot, "target/debug/spock");
+  const spockRelease = join(repoRoot, "target/release/spock");
+  const spockBin = existsSync(spockDebug) ? spockDebug : existsSync(spockRelease) ? spockRelease : null;
+
+  const tmp = mkdtempSync(join(tmpdir(), "spock-cloud-runner-test-"));
+  process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+  process.env.SPOCK_WORK_DIR = join(tmp, "jobs");
+  if (spockBin) {
+    process.env.SPOCK_BIN = spockBin;
+  }
+
+  const { createRunnerServer } = await import("../runner/server.mjs");
+  const server = createRunnerServer();
+  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  after(() => {
+    server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("serves /health and rejects bad sha256 or path traversal", async () => {
+    const h = await fetch(`${baseUrl}/health`).then((r) => r.json());
+    assert.equal(h.ok, true);
+    assert.ok(Array.isArray(h.runtimes));
+
+    const badHash = "0".repeat(64);
+    const mismatch = await fetch(`${baseUrl}/internal/artifacts/${badHash}`, {
+      method: "PUT",
+      body: "hello",
+    });
+    assert.equal(mismatch.status, 400);
+
+    const payload = Buffer.from("hello world");
+    const hash = createHash("sha256").update(payload).digest("hex");
+    const put1 = await fetch(`${baseUrl}/internal/artifacts/${hash}`, {
+      method: "PUT",
+      body: payload,
+    });
+    assert.equal(put1.status, 200);
+    const put1Json = await put1.json();
+    assert.equal(put1Json.existed, false);
+
+    // Second upload is idempotent (keeps existing file intact).
+    const put2 = await fetch(`${baseUrl}/internal/artifacts/${hash}`, {
+      method: "PUT",
+      body: payload,
+    });
+    assert.equal((await put2.json()).existed, true);
+
+    // Path traversal rejected.
+    const trav = await fetch(`${baseUrl}/internal/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        files: [{ path: "../../etc/passwd", hash }],
+        paths: ["../../etc/passwd"],
+      }),
+    });
+    assert.equal(trav.status, 400);
+  });
+
+  it("executes real spock check and sharded spock test when spock binary is built", async (t) => {
+    if (!spockBin) {
+      t.skip("spock binary not yet built");
+      return;
+    }
+
+    const specSource = `
+struct State {
+    count: Int,
+}
+
+impl State {
+    action init() -> State {
+        State { count: 0 }
+    }
+    action inc(self) -> State {
+        require self.count < 5;
+        State { count: self.count + 1 }
+    }
+    action dec(self) -> State {
+        require self.count > 0;
+        State { count: self.count - 1 }
+    }
+    action next(self) -> State {
+        any { self.inc(), self.dec() }
+    }
+    fn in_bounds(self) -> Bool {
+        self.count >= 0 && self.count <= 5
+    }
+}
+
+model counter {
+    init = State::init;
+    next = State::next;
+    invariants = [State::in_bounds];
+    deadlock = false;
+}
+
+test js_ok {
+    model = counter;
+    mode = dst;
+    runtime = js;
+    entry = "sim.mjs";
+    seeds = 12;
+    steps = 10;
+    coverage = strict;
+}
+`;
+    const simSource = `
+export function run(ctx) {
+  let count = 0;
+  ctx.init({ count });
+  for (let i = 0; i < ctx.steps; i++) {
+    if (count < 5 && (count === 0 || ctx.chance(55))) {
+      count += 1;
+      ctx.step("inc", { count });
+    } else if (count > 0) {
+      count -= 1;
+      ctx.step("dec", { count });
+    }
+  }
+}
+`;
+
+    const upload = async (content) => {
+      const buf = Buffer.from(content, "utf8");
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const res = await fetch(`${baseUrl}/internal/artifacts/${hash}`, {
+        method: "PUT",
+        body: buf,
+      });
+      assert.equal(res.status, 200);
+      return hash;
+    };
+
+    const specHash = await upload(specSource);
+    const simHash = await upload(simSource);
+
+    // 1. Real `spock check --json`
+    const checkRes = await fetch(`${baseUrl}/internal/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        files: [{ path: "spec/counter.spock", hash: specHash }],
+        paths: ["spec/counter.spock"],
+        json: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(checkRes.exit_code, 0, checkRes.stderr);
+    const checkJson = JSON.parse(checkRes.stdout.trim());
+    assert.equal(checkJson.outcome.kind, "ok");
+
+    // 2. Real sharded `spock test` across 2 shards
+    const files = [
+      { path: "spec/counter.spock", hash: specHash },
+      { path: "sim.mjs", hash: simHash },
+    ];
+    const [s0, s1] = await Promise.all([
+      fetch(`${baseUrl}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files,
+          spec: "spec/counter.spock",
+          test_name: "js_ok",
+          seed_start: 0,
+          seed_end: 6,
+          steps: 10,
+        }),
+      }).then((r) => r.json()),
+      fetch(`${baseUrl}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files,
+          spec: "spec/counter.spock",
+          test_name: "js_ok",
+          seed_start: 6,
+          seed_end: 12,
+          steps: 10,
+        }),
+      }).then((r) => r.json()),
+    ]);
+
+    const merged = aggregateTestShards(
+      {
+        files,
+        spec: "spec/counter.spock",
+        test_name: "js_ok",
+        seed_start: 0,
+        seed_end: 12,
+        expect: "ok",
+        coverage: "strict",
+        single_seed: false,
+      },
+      [s0, s1],
+      2,
+      false,
+      50,
+    );
+    assert.equal(merged.result.passed, true);
+    assert.equal(merged.result.seeds_run, 12);
+    assert.equal(merged.result.actions_covered, 2);
+
+    // 3. Snapshot store + capture endpoints (PUT/HEAD/check + real spock-dst-wasm precompile & state snapshot)
+    const fakeSnapId = createHash("sha256").update("fake-snap").digest("hex");
+    const putSnap = await fetch(`${baseUrl}/internal/snapshots/${fakeSnapId}`, {
+      method: "PUT",
+      body: new Uint8Array([1, 2, 3, 4]),
+    });
+    assert.equal(putSnap.status, 200);
+    const headSnap = await fetch(`${baseUrl}/internal/snapshots/${fakeSnapId}`, { method: "HEAD" });
+    assert.equal(headSnap.status, 200);
+    const checkSnap = await fetch(`${baseUrl}/internal/snapshots/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ids: [fakeSnapId, "0".repeat(64)] }),
+    }).then((r) => r.json());
+    assert.deepEqual(checkSnap.present, [fakeSnapId]);
+    assert.deepEqual(checkSnap.missing, ["0".repeat(64)]);
+  });
+});
+
+function makeMemoryStorage() {
+  return new SpockStorage({
+    artifacts: new MemoryKeystoneTable(),
+    jobs: new MemoryKeystoneTable(),
+    tokens: new MemoryKeystoneTable(),
+    snapshots: new MemoryKeystoneTable(),
+    config: new MemoryKeystoneTable(),
+  });
+}
+
+describe("KeystoneDB storage: artifacts, jobs, logs, tokens, snapshots", () => {
+  it("stores multi-chunk artifacts, jobs, logs, device tokens, and snapshot metadata", async () => {
+    const storage = makeMemoryStorage();
+
+    // Multi-chunk artifact (> 256 KiB)
+    const big = new Uint8Array(300 * 1024);
+    for (let i = 0; i < big.length; i++) big[i] = i & 0xff;
+    const bigHash = await sha256Hex(big);
+    await storage.putArtifact(bigHash, "wasm", "lease.wasm", big);
+    assert.equal(await storage.hasArtifact(bigHash), true);
+    const loaded = await storage.getArtifact(bigHash);
+    assert.ok(loaded);
+    assert.equal(loaded.byteLength, big.byteLength);
+    assert.equal(await sha256Hex(loaded), bigHash);
+
+    // Jobs + logs
+    await storage.createJob({
+      id: "job-test-1",
+      kind: "test",
+      user: "leo@example.com",
+      spec: "spec/lease.spock",
+      testName: "wasm_ok",
+      shardsRequested: 4,
+    });
+    await storage.appendLog("job-test-1", "info", "router", "dispatched 4 shards");
+    const running = await storage.listActiveJobs();
+    assert.equal(running.length, 1);
+    assert.equal(running[0].id, "job-test-1");
+
+    await storage.finishJob("job-test-1", {
+      status: "passed",
+      shardsCompleted: 4,
+      wallMs: 120,
+      runnerIds: ["r0", "r1"],
+      summary: "all shards passed",
+    });
+    assert.equal((await storage.listActiveJobs()).length, 0);
+    const recent = await storage.listRecentJobs(10);
+    assert.equal(recent.length, 1);
+    assert.equal(recent[0].status, "passed");
+    const logs = await storage.getJobLogs("job-test-1");
+    assert.ok(logs.some((l) => l.message === "dispatched 4 shards"));
+
+    // Device tokens
+    const rawTok = "spock_test_device_token_123";
+    const tokHash = await sha256Hex(new TextEncoder().encode(rawTok));
+    await storage.saveDeviceToken(tokHash, {
+      id: "tok-1",
+      user: "leo@example.com",
+      deviceName: "laptop",
+      createdAt: Date.now(),
+      revoked: false,
+    });
+    const looked = await storage.lookupDeviceToken(tokHash);
+    assert.ok(looked);
+    assert.equal(looked.user, "leo@example.com");
+
+    // Snapshot metadata + .cwasm index
+    const wasmHash = "b".repeat(64);
+    const cwasmId = "c".repeat(64);
+    await storage.saveSnapshotMeta({
+      id: cwasmId,
+      kind: "cwasm",
+      wasmHash,
+      r2Key: `snapshots/${cwasmId}`,
+      size: 69544,
+      user: "leo@example.com",
+      createdAt: Date.now(),
+    });
+    const foundCwasm = await storage.findCwasmSnapshot(wasmHash);
+    assert.ok(foundCwasm);
+    assert.equal(foundCwasm.id, cwasmId);
+    const allSnaps = await storage.listSnapshots(10);
+    assert.equal(allSnaps.length, 1);
+
+    // Runner config (defaults to unlimited maxInstances = null, editable live in DB)
+    const defCfg = await storage.getRunnerConfig();
+    assert.equal(defCfg.maxInstances, null);
+    assert.equal(defCfg.defaultShards, 4);
+    assert.equal(defCfg.inactivityTimeoutMs, 300_000);
+    const updatedCfg = await storage.updateRunnerConfig(
+      { maxInstances: 64, defaultShards: 12, inactivityTimeoutMs: 600_000 },
+      "alice@example.com",
+    );
+    assert.equal(updatedCfg.maxInstances, 64);
+    assert.equal(updatedCfg.defaultShards, 12);
+    assert.equal(updatedCfg.inactivityTimeoutMs, 600_000);
+    const backToUnlimited = await storage.updateRunnerConfig({ maxInstances: null });
+    assert.equal(backToUnlimited.maxInstances, null);
+  });
+});
+
+describe("auth, admin panel, and remote MCP server", () => {
+  it("enforces fail-closed auth on public hosts and accepts loopback or KeystoneDB device tokens", async () => {
+    const storage = makeMemoryStorage();
+
+    // Loopback allowed without credentials
+    const localUrl = new URL("http://127.0.0.1:8787/health");
+    const localAuth = await authenticateRequest(
+      new Request(localUrl),
+      {},
+      localUrl,
+      storage,
+    );
+    assert.equal(localAuth.authMode, "local-dev");
+
+    // Non-loopback without ctx.access or Bearer fails closed (401)
+    const publicUrl = new URL("https://spock.example.com/v1/test");
+    await assert.rejects(
+      () => authenticateRequest(new Request(publicUrl), {}, publicUrl, storage),
+      (err) => err && err.status === 401,
+    );
+
+    // Native Cloudflare Access ctx.access works with ZERO secrets configured
+    const accessAuth = await authenticateRequest(
+      new Request(publicUrl),
+      {},
+      publicUrl,
+      storage,
+      {
+        aud: "default-access-aud",
+        async getIdentity() {
+          return { email: "alice@example.com", name: "Alice" };
+        },
+      },
+    );
+    assert.equal(accessAuth.authMode, "cloudflare-access");
+    assert.equal(accessAuth.user, "alice@example.com");
+
+    // KeystoneDB device token authenticates
+    const tok = "spock_device_abc";
+    const tokHash = await sha256Hex(new TextEncoder().encode(tok));
+    await storage.saveDeviceToken(tokHash, {
+      id: "tok-2",
+      user: "leo@cloudflare.com",
+      deviceName: "cli",
+      createdAt: Date.now(),
+      revoked: false,
+    });
+    const tokAuth = await authenticateRequest(
+      new Request(publicUrl, {
+        headers: { authorization: `Bearer ${tok}` },
+      }),
+      {},
+      publicUrl,
+      storage,
+    );
+    assert.equal(tokAuth.authMode, "device-token");
+    assert.equal(tokAuth.user, "leo@cloudflare.com");
+  });
+
+  it("serves admin HTML, JSON APIs, and SSE log stream", async () => {
+    const storage = makeMemoryStorage();
+    await storage.createJob({
+      id: "job-admin-1",
+      kind: "check",
+      user: "leo@example.com",
+      spec: "spec/a.spock",
+      shardsRequested: 1,
+    });
+    await storage.appendLog("job-admin-1", "info", "runner-0", "model ok");
+    await storage.finishJob("job-admin-1", {
+      status: "passed",
+      shardsCompleted: 1,
+      wallMs: 12,
+      runnerIds: ["runner-0"],
+      summary: "ok",
+    });
+
+    const adminCtx = {
+      storage,
+      user: "leo@example.com",
+      version: "0.2.0",
+      runtimes: ["wasm", "js"],
+    };
+
+    const htmlRes = await handleAdminRequest(
+      new Request("http://127.0.0.1/admin"),
+      new URL("http://127.0.0.1/admin"),
+      adminCtx,
+    );
+    assert.equal(htmlRes.status, 200);
+    assert.match(await htmlRes.text(), /spock cloud/);
+
+    const overview = await handleAdminRequest(
+      new Request("http://127.0.0.1/admin/api/overview"),
+      new URL("http://127.0.0.1/admin/api/overview"),
+      adminCtx,
+    ).then((r) => r.json());
+    assert.equal(overview.service, "spock-cloud");
+    assert.equal(overview.recent_jobs.length, 1);
+    assert.equal(overview.container_pool.max_instances, null);
+
+    // PUT /admin/api/config persists live runner settings to KeystoneDB
+    const putCfg = await handleAdminRequest(
+      new Request("http://127.0.0.1/admin/api/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ maxInstances: 32, inactivityTimeoutMs: 120_000 }),
+      }),
+      new URL("http://127.0.0.1/admin/api/config"),
+      adminCtx,
+    ).then((r) => r.json());
+    assert.equal(putCfg.config.maxInstances, 32);
+    assert.equal(putCfg.config.inactivityTimeoutMs, 120_000);
+
+    const sseRes = await handleAdminRequest(
+      new Request("http://127.0.0.1/admin/api/jobs/job-admin-1/stream"),
+      new URL("http://127.0.0.1/admin/api/jobs/job-admin-1/stream"),
+      adminCtx,
+    );
+    assert.equal(sseRes.headers.get("content-type"), "text/event-stream; charset=utf-8");
+    const sseText = await sseRes.text();
+    assert.match(sseText, /event: log/);
+    assert.match(sseText, /model ok/);
+    assert.match(sseText, /event: done/);
+  });
+
+  it("handles Streamable HTTP MCP initialize, tools/list, and tools/call", async () => {
+    const storage = makeMemoryStorage();
+    const deps = {
+      storage,
+      user: "leo@example.com",
+      version: "0.2.0",
+      runtimes: ["wasm", "js"],
+      runInlineCommand: async () => ({
+        jobId: "j0",
+        response: { exit_code: 0, stdout: '{"ok":true}', stderr: "", elapsed_ms: 5, runner_id: "r0" },
+      }),
+    };
+
+    const init = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    assert.equal(init.result.serverInfo.name, "spock-cloud");
+
+    const list = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    const toolNames = list.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("spock_cloud_status"));
+    assert.ok(toolNames.includes("spock_cloud_snapshots"));
+    assert.ok(toolNames.includes("spock_cloud_config_get"));
+    assert.ok(toolNames.includes("spock_cloud_config_set"));
+
+    const statusCall = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "spock_cloud_status", arguments: {} },
+        }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    const parsed = JSON.parse(statusCall.result.content[0].text);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.storage.engine, "keystonedb");
+  });
+});

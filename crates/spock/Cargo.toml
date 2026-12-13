@@ -34,6 +34,7 @@ spock_check = { workspace = true }
 spock_engine = { workspace = true }
 spock_gpu = { workspace = true }
 spock_ir = { workspace = true }
+spock_lint = { workspace = true }
 spock_lsp = { workspace = true }
 spock_migrate = { workspace = true }
 spock_report = { workspace = true }
@@ -42,9 +43,11 @@ spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
 toml = { workspace = true }
+ureq = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -7,12 +7,14 @@ pub mod cfg;
 pub mod emit;
 pub mod infer;
 pub mod parse;
+pub mod quint;
 
 use std::path::Path;
 
 pub use cfg::TlcConfig;
 pub use emit::{EmitOptions as MigrateOptions, EmitOutput as MigrateResult};
 pub use infer::{Diagnostic, TypeEnv};
+pub use quint::{migrate_quint_file, migrate_quint_str};
 
 /// Migrate a single in-memory TLA+ source string and optional `.cfg` string into idiomatic Spock.
 pub fn migrate_str(
@@ -36,6 +38,9 @@ pub fn migrate_file(
     cfg_path: Option<&Path>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
+    if tla_path.extension().and_then(|e| e.to_str()) == Some("qnt") {
+        return quint::migrate_quint_file(tla_path, opts);
+    }
     let modules = parse::load_module_graph(tla_path)?;
     let mut merged = parse::merge_extended_modules(modules);
     let dir = tla_path.parent().unwrap_or_else(|| Path::new("."));

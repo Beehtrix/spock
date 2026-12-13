@@ -19,11 +19,21 @@ use crate::{
     overlay::Overlay,
 };
 
+/// Severity of a diagnostic published to the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Note,
+}
+
 /// A diagnostic attributed to a path. A diagnostic the compiler left without a path is in
 /// the file that was checked.
 #[derive(Clone, Debug)]
 pub struct FileDiagnostic {
     pub path: String,
+    pub severity: DiagnosticSeverity,
+    pub code: Option<String>,
     pub message: String,
     pub span: Span,
     pub notes: Vec<(Span, String)>,
@@ -93,16 +103,61 @@ impl Checked {
     }
 
     pub fn diagnostics(&self) -> Vec<FileDiagnostic> {
-        self.authored
+        let mut out: Vec<FileDiagnostic> = self
+            .authored
             .diagnostics
             .iter()
             .map(|diagnostic| FileDiagnostic {
                 path: diagnostic.file.clone().unwrap_or_else(|| self.path.clone()),
+                severity: DiagnosticSeverity::Error,
+                code: None,
                 message: diagnostic.message.clone(),
                 span: diagnostic.span,
                 notes: diagnostic.notes.clone(),
             })
-            .collect()
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+        // Run fast, static-only lints (`no_search: true`) on every lowered model so editors
+        // surface `symmetry-choose`, `symmetry-undeclared`, and `symmetry-inert` live without
+        // running state-space exploration on keystrokes.
+        let opts =
+            spock_lint::LintOptions { no_search: true, ..spock_lint::LintOptions::default() };
+        let mut seen = std::collections::HashSet::new();
+        for view in &self.authored.views {
+            if view.model.is_none() {
+                continue;
+            }
+            let report = spock_lint::lint(&self.path, &self.source, &view.program, &opts);
+            for lint in report.lints {
+                let path = lint
+                    .location
+                    .as_ref()
+                    .map(|l| l.file.clone())
+                    .unwrap_or_else(|| self.path.clone());
+                let ir_span = lint.span.unwrap_or(view.program.model.span);
+                let span = Span { lo: ir_span.lo, hi: ir_span.hi };
+                let message = format!("{}\nfix: {}", lint.message, lint.fix);
+                let key = (path.clone(), span.lo, span.hi, lint.code, message.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let severity = match lint.severity {
+                    "warning" => DiagnosticSeverity::Warning,
+                    _ => DiagnosticSeverity::Note,
+                };
+                out.push(FileDiagnostic {
+                    path,
+                    severity,
+                    code: Some(lint.code.to_owned()),
+                    message,
+                    span,
+                    notes: Vec::new(),
+                });
+            }
+        }
+        out
     }
 
     pub fn format(&self) -> Result<Option<String>, String> {

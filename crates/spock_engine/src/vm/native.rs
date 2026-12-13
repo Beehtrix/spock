@@ -441,6 +441,9 @@ struct Mem {
     any: MemFlagsData,
     /// The store's chunk tables and entries: an entry never changes once its word exists.
     store: MemFlagsData,
+    /// `Code::hits`, which only `Inst::Hit` writes and machine code never reads except to skip
+    /// redundant stores.
+    hits: MemFlagsData,
 }
 
 impl Mem {
@@ -453,6 +456,7 @@ impl Mem {
         let (iters, epochs) = (region(3, "iters"), region(4, "epochs"));
         let (builders, built) = (region(5, "builders"), region(6, "built"));
         let (any, store) = (region(7, "any"), region(8, "store"));
+        let hits = region(9, "hits");
         let regs = std::array::from_fn(|i| region(16 + i as u32, "registers"));
         Mem {
             regs,
@@ -464,6 +468,7 @@ impl Mem {
             builders,
             built,
             any,
+            hits,
             store: store.with_readonly(true),
         }
     }
@@ -845,6 +850,18 @@ impl Gen<'_, '_> {
             }
             Inst::Unsplit => {
                 self.call(H::Unsplit, &[]);
+            }
+            Inst::Hit { arm } => {
+                let flag = self.code.hits[arm as usize].as_ptr() as i64;
+                let addr = self.imm(flag);
+                let was = self.b.ins().load(I8, self.mem.hits, addr, 0);
+                let (set, done) = (self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(was, done, &[], set, &[]);
+                self.b.switch_to_block(set);
+                let one = self.b.ins().iconst(I8, 1);
+                self.b.ins().store(self.mem.hits, one, addr, 0);
+                self.b.ins().jump(done, &[]);
+                self.b.switch_to_block(done);
             }
             Inst::Fail { message } => {
                 let s = self.call(H::Fail, &[message.into(), at]);
