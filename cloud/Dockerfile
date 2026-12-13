@@ -3,7 +3,7 @@
 # Builds both `spock` (model checker / prover / DST harness) and `spock-dst-wasm`
 # (universal deterministic WASI Preview 1 sandbox host) plus the lightweight HTTP runner.
 
-FROM rust:bookworm AS builder
+FROM rust:bookworm AS builder-base
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates cmake \
@@ -18,20 +18,28 @@ RUN if [ -f /usr/local/share/ca-certificates/.docker-build-ca.crt ]; then \
 
 WORKDIR /src
 
-# Copy workspace manifests and crates to compile `spock` and `spock-dst-wasm`.
+FROM builder-base AS builder-cli
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+
+RUN --mount=type=cache,id=spock-cargo-registry,sharing=shared,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=spock-cargo-git,sharing=shared,target=/usr/local/cargo/git \
+    --mount=type=cache,id=spock-cli-target,target=/src/target \
+    cargo build --release --locked -p spock-cli --bin spock \
+ && cp target/release/spock /usr/local/bin/spock \
+ && strip /usr/local/bin/spock
+
+FROM builder-base AS builder-dst
+
 COPY dst/spock-dst-wasm ./dst/spock-dst-wasm
 
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,target=/src/target \
-    --mount=type=cache,target=/src/dst/spock-dst-wasm/target \
-    cargo build --release --locked -p spock-cli --bin spock \
- && cargo build --release --locked --manifest-path dst/spock-dst-wasm/Cargo.toml \
- && cp target/release/spock /usr/local/bin/spock \
+RUN --mount=type=cache,id=spock-cargo-registry,sharing=shared,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=spock-cargo-git,sharing=shared,target=/usr/local/cargo/git \
+    --mount=type=cache,id=spock-dst-target,target=/src/dst/spock-dst-wasm/target \
+    cargo build --release --locked --manifest-path dst/spock-dst-wasm/Cargo.toml \
  && cp dst/spock-dst-wasm/target/release/spock-dst-wasm /usr/local/bin/spock-dst-wasm \
- && strip /usr/local/bin/spock /usr/local/bin/spock-dst-wasm
+ && strip /usr/local/bin/spock-dst-wasm
 
 FROM node:22-bookworm-slim AS runtime
 
@@ -46,8 +54,8 @@ RUN useradd --system --uid 10001 --create-home spock \
  && mkdir -p /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs \
  && chown -R spock:spock /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs
 
-COPY --from=builder /usr/local/bin/spock /usr/local/bin/spock
-COPY --from=builder /usr/local/bin/spock-dst-wasm /usr/local/bin/spock-dst-wasm
+COPY --from=builder-cli /usr/local/bin/spock /usr/local/bin/spock
+COPY --from=builder-dst /usr/local/bin/spock-dst-wasm /usr/local/bin/spock-dst-wasm
 COPY cloud/runner/server.mjs /opt/spock-runner/server.mjs
 
 USER spock
