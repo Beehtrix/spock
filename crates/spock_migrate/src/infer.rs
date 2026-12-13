@@ -231,12 +231,20 @@ impl TypeEnv {
         &self,
         fields: &[(String, Expr)],
     ) -> Option<(&TaggedEnumDef, &TaggedVariant)> {
+        let rec_keys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
         for te in self.tagged_enums.values() {
             if let Some((_, val)) = fields.iter().find(|(k, _)| k == &te.tag_field)
                 && let ExprKind::Str(tag) = &val.kind
-                && let Some(v) = te.variants.iter().find(|v| &v.tla_tag == tag)
             {
-                return Some((te, v));
+                // Prefer exact match on both tag AND payload field set (needed when two
+                // variants share a tag with different payload fields, e.g. VoucherCancel).
+                if let Some(v) = te.variants.iter().find(|v| {
+                    &v.tla_tag == tag
+                        && v.fields.len() + 1 == rec_keys.len()
+                        && v.fields.iter().all(|(fk, _)| rec_keys.contains(fk.as_str()))
+                }) {
+                    return Some((te, v));
+                }
             }
         }
         None
@@ -377,7 +385,16 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             && mv == &assign.name
             && matches!(
                 assign.name.as_str(),
-                "None" | "NONE" | "none" | "Nil" | "NIL" | "NoVal" | "NULL" | "Null" | "UNDEFINED" | "Undefined"
+                "None"
+                    | "NONE"
+                    | "none"
+                    | "Nil"
+                    | "NIL"
+                    | "NoVal"
+                    | "NULL"
+                    | "Null"
+                    | "UNDEFINED"
+                    | "Undefined"
             )
         {
             env.sentinels
@@ -475,6 +492,42 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         info.ty =
             finalize_ty(solver.resolve(&info.ty), &format!("const {c}"), &mut env.diagnostics);
         env.consts.insert(c, info);
+    }
+
+    // Resolve all Struct & TaggedEnum field types and Sentinel base types (including structs
+    // synthesized from ad-hoc RecordLits during pass 9!).
+    let struct_names: Vec<_> = env.structs.keys().cloned().collect();
+    for sn in struct_names {
+        if let Some(mut sd) = env.structs.remove(&sn) {
+            for (fk, ft) in &mut sd.fields {
+                let resolved = solver.resolve(ft);
+                *ft = finalize_ty(resolved, &format!("field {fk} of {sn}"), &mut env.diagnostics);
+            }
+            env.structs.insert(sn, sd);
+        }
+    }
+    let te_names: Vec<_> = env.tagged_enums.keys().cloned().collect();
+    for tn in te_names {
+        if let Some(mut te) = env.tagged_enums.remove(&tn) {
+            for v in &mut te.variants {
+                for (fk, ft) in &mut v.fields {
+                    let resolved = solver.resolve(ft);
+                    *ft = finalize_ty(
+                        resolved,
+                        &format!("field {fk} of {}::{}", tn, v.ctor_name),
+                        &mut env.diagnostics,
+                    );
+                }
+            }
+            env.tagged_enums.insert(tn, te);
+        }
+    }
+    let sent_names: Vec<_> = env.sentinels.keys().cloned().collect();
+    for sn in sent_names {
+        if let Some(mut si) = env.sentinels.remove(&sn) {
+            si.base_ty = solver.resolve(&si.base_ty);
+            env.sentinels.insert(sn, si);
+        }
     }
 
     // 11. Detect total maps (initialized over full key type & only updated via EXCEPT).
@@ -739,7 +792,11 @@ fn classify_constants(
                             spock_name,
                             ty,
                             derived_expr: None,
-                            model_value: Some(render_simple_tla_const(&def.body, defs_by_name)),
+                            model_value: Some(render_simple_tla_const(
+                                &def.body,
+                                defs_by_name,
+                                env,
+                            )),
                         },
                     );
                     handled.insert(a.name.clone());
@@ -748,13 +805,15 @@ fn classify_constants(
         }
     }
 
-    // Any remaining CONSTANT declared in the .tla file (not absorbed into an atom set).
+    // Any remaining CONSTANT declared in the .tla file (not absorbed into an atom set
+    // and not shadowed by a zero-arg definition in an extending MC wrapper like `MCChangRoberts`'s `Id`).
     for c in &module.constants {
         if handled.contains(&c.name)
             || env.sentinels.contains_key(&c.name)
             || env.atom_members.contains_key(&c.name)
             || standalone_mvs.contains(&c.name)
             || c.arity > 0
+            || defs_by_name.get(&c.name).is_some_and(|d| d.params.is_empty())
         {
             continue;
         }
@@ -826,34 +885,95 @@ pub fn render_cfg_val(val: &CfgVal) -> String {
     }
 }
 
-fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>) -> String {
+fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) -> String {
     match &expr.kind {
         ExprKind::Int(n) => n.to_string(),
         ExprKind::Bool(b) => b.to_string(),
-        ExprKind::Str(s) => format!("{s:?}"),
+        ExprKind::Str(s) => {
+            if let Some((en, ctor)) = env.resolve_enum_lit(s, None) {
+                env.format_ctor(&en, &ctor)
+            } else {
+                format!("{s:?}")
+            }
+        }
         ExprKind::Ident(s) => {
             if let Some(d) = defs.get(s)
                 && d.params.is_empty()
                 && s.starts_with("MC")
             {
-                return render_simple_tla_const(&d.body, defs);
+                return render_simple_tla_const(&d.body, defs, env);
+            }
+            if let Some(c) = env.consts.get(s) {
+                return c.spock_name.clone();
             }
             s.clone()
         }
         ExprKind::SetLit(items) => {
-            let inner: Vec<_> = items.iter().map(|e| render_simple_tla_const(e, defs)).collect();
+            let inner: Vec<_> =
+                items.iter().map(|e| render_simple_tla_const(e, defs, env)).collect();
             format!("{{{}}}", inner.join(", "))
         }
+        ExprKind::TupleLit(items) => {
+            let inner: Vec<_> =
+                items.iter().map(|e| render_simple_tla_const(e, defs, env)).collect();
+            format!("[{}]", inner.join(", "))
+        }
+        ExprKind::Infix(InfixOp::MapTo, _, _) | ExprKind::Infix(InfixOp::FuncOverride, _, _) => {
+            let mut entries = Vec::new();
+            collect_const_map_entries(expr, defs, env, &mut entries);
+            format!("{{{}}}", entries.join(", "))
+        }
         ExprKind::Infix(InfixOp::Range, lo, hi) => {
-            format!("{}..={}", render_simple_tla_const(lo, defs), render_simple_tla_const(hi, defs))
+            format!(
+                "{}..={}",
+                render_simple_tla_const(lo, defs, env),
+                render_simple_tla_const(hi, defs, env)
+            )
         }
         ExprKind::Infix(InfixOp::Sub, a, b) => {
-            format!("{} - {}", render_simple_tla_const(a, defs), render_simple_tla_const(b, defs))
+            format!(
+                "{} - {}",
+                render_simple_tla_const(a, defs, env),
+                render_simple_tla_const(b, defs, env)
+            )
         }
         ExprKind::Infix(InfixOp::Add, a, b) => {
-            format!("{} + {}", render_simple_tla_const(a, defs), render_simple_tla_const(b, defs))
+            format!(
+                "{} + {}",
+                render_simple_tla_const(a, defs, env),
+                render_simple_tla_const(b, defs, env)
+            )
+        }
+        ExprKind::Infix(InfixOp::Mul, a, b) => {
+            format!(
+                "{} * {}",
+                render_simple_tla_const(a, defs, env),
+                render_simple_tla_const(b, defs, env)
+            )
         }
         _ => "/* TODO: const expr */ 0".into(),
+    }
+}
+
+fn collect_const_map_entries(
+    expr: &Expr,
+    defs: &HashMap<String, &OpDef>,
+    env: &TypeEnv,
+    out: &mut Vec<String>,
+) {
+    match &expr.kind {
+        ExprKind::Infix(InfixOp::MapTo, k, v) => {
+            out.push(format!(
+                "{} -> {}",
+                render_simple_tla_const(k, defs, env),
+                render_simple_tla_const(v, defs, env)
+            ));
+        }
+        ExprKind::Infix(InfixOp::FuncOverride, l, r) => {
+            collect_const_map_entries(l, defs, env, out);
+            collect_const_map_entries(r, defs, env, out);
+        }
+        _ => {}
     }
 }
 
@@ -1071,21 +1191,37 @@ fn try_build_tagged_enum(
     };
 
     let candidate_tag = first_fields.iter().find_map(|(fname, _)| {
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<(String, Vec<String>)> = HashSet::new();
         for arm in arms {
             let ExprKind::RecordSet(fs) = &arm.kind else {
                 return None;
             };
             let (_, fset) = fs.iter().find(|(k, _)| k == fname)?;
             let tags = extract_string_set(fset)?;
+            let mut payload_keys: Vec<String> =
+                fs.iter().filter(|(k, _)| k != fname).map(|(k, _)| k.clone()).collect();
+            payload_keys.sort();
             for t in tags {
-                if !seen.insert(t) {
+                if !seen.insert((t, payload_keys.clone())) {
                     return None;
                 }
             }
         }
         Some(fname.clone())
     })?;
+
+    // Count how many arms share each tag string so colliding tags get disambiguated by field name.
+    let mut tag_arm_counts: HashMap<String, usize> = HashMap::new();
+    for arm in arms {
+        if let ExprKind::RecordSet(fs) = &arm.kind
+            && let Some((_, tag_set)) = fs.iter().find(|(k, _)| k == &candidate_tag)
+            && let Some(tags) = extract_string_set(tag_set)
+        {
+            for t in tags {
+                *tag_arm_counts.entry(t).or_default() += 1;
+            }
+        }
+    }
 
     let ename = to_pascal(def_name);
     let mut variants = Vec::new();
@@ -1104,7 +1240,12 @@ fn try_build_tagged_enum(
             payload.push((fname.clone(), fty));
         }
         for tag in tags {
-            let ctor_name = to_variant_name(&tag);
+            let mut ctor_name = to_variant_name(&tag);
+            if tag_arm_counts.get(&tag).copied().unwrap_or(0) > 1
+                && let Some((first_f, _)) = payload.first()
+            {
+                ctor_name = format!("{ctor_name}{}", to_pascal(first_f));
+            }
             variants.push(TaggedVariant { tla_tag: tag, ctor_name, fields: payload.clone() });
         }
     }
@@ -1243,7 +1384,18 @@ fn type_from_set_expr(
                     return Ty::Struct(existing_name.clone());
                 }
             }
-            let sname = to_pascal(hint_name);
+            let base_name = to_pascal(hint_name);
+            let mut sname = base_name.clone();
+            let mut idx = 2usize;
+            while env.structs.contains_key(&sname)
+                || env.enums.contains_key(&sname)
+                || env.tagged_enums.contains_key(&sname)
+                || env.aliases.contains_key(&sname)
+                || env.atom_types.values().any(|a| a.spock_name == sname)
+            {
+                sname = format!("{base_name}Rec{idx}");
+                idx += 1;
+            }
             env.structs.insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
             Ty::Struct(sname)
         }
@@ -1300,6 +1452,7 @@ fn try_range_extend_cup(base: &Expr, singleton: &Expr, env: &TypeEnv) -> Option<
         && let ExprKind::Int(n) = items[0].kind
     {
         let base_range = match &base.kind {
+            ExprKind::NatSet => env.nat_override.clone(),
             ExprKind::Ident(name) => env.set_def_types.get(name).and_then(|t| match t {
                 Ty::Alias(a) => env.aliases.get(a).cloned(),
                 other => Some(other.clone()),
@@ -1793,10 +1946,7 @@ fn infer_expr(
             let field_tys: Vec<(String, Ty)> = fields
                 .iter()
                 .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        infer_expr(v, locals, defs, op_sigs, var_set, env, solver),
-                    )
+                    (k.clone(), infer_expr(v, locals, defs, op_sigs, var_set, env, solver))
                 })
                 .collect();
             if let Some((te, _)) = env.match_tagged_record(fields) {
@@ -1824,20 +1974,13 @@ fn infer_expr(
                     idx += 1;
                     sname = format!("Rec{idx}");
                 }
-                let sfields: Vec<(String, Ty)> = fields
-                    .iter()
-                    .map(|(k, _)| (k.clone(), solver.fresh()))
-                    .collect();
+                let sfields: Vec<(String, Ty)> =
+                    fields.iter().map(|(k, _)| (k.clone(), solver.fresh())).collect();
                 for ((_, ft), (_, et)) in sfields.iter().zip(field_tys.iter()) {
                     solver.unify(ft, et);
                 }
-                env.structs.insert(
-                    sname.clone(),
-                    StructDef {
-                        name: sname.clone(),
-                        fields: sfields,
-                    },
-                );
+                env.structs
+                    .insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
                 return Ty::Struct(sname);
             }
             solver.fresh()
@@ -2036,8 +2179,14 @@ fn classify_operators(module: &TlaModule, var_set: &HashSet<String>) -> HashMap<
     let mut map: HashMap<String, OpClass> = HashMap::new();
     for def in &module.defs {
         let mut c = OpClass::default();
-        // Top-level `[][A]_v` is a step property (`fn(self, next: State) -> Bool`), not a temporal formula or action!
-        if let ExprKind::Prefix(PrefixOp::Always, inner) = &def.body.kind
+        // Top-level `[][A]_v` (even wrapped in a 1-item ConjList) is a step property
+        // (`fn(self, next: State) -> Bool`), not a temporal formula or action!
+        let unwrapped = match &def.body.kind {
+            ExprKind::ConjList(xs) if xs.len() == 1 => &xs[0],
+            ExprKind::DisjList(xs) if xs.len() == 1 => &xs[0],
+            _ => &def.body,
+        };
+        if let ExprKind::Prefix(PrefixOp::Always, inner) = &unwrapped.kind
             && matches!(inner.kind, ExprKind::Stutter { .. })
         {
             c.is_step_prop = true;
@@ -2054,6 +2203,10 @@ fn classify_operators(module: &TlaModule, var_set: &HashSet<String>) -> HashMap<
         for def in &module.defs {
             let mut c = map[&def.name];
             propagate_calls(&def.body, &prev, &mut c);
+            if c.is_step_prop {
+                c.is_action = false;
+                c.is_temporal = false;
+            }
             let old = map[&def.name];
             if (old.is_action, old.is_temporal, old.is_step_prop, old.uses_state)
                 != (c.is_action, c.is_temporal, c.is_step_prop, c.uses_state)
@@ -2087,12 +2240,7 @@ fn scan_expr_class(expr: &Expr, vars: &HashSet<String>, c: &mut OpClass) {
             scan_expr_class(inner, vars, c);
         }
         ExprKind::Prefix(PrefixOp::Always, inner) => {
-            if matches!(inner.kind, ExprKind::Stutter { .. }) {
-                c.is_temporal = true;
-                c.is_step_prop = true;
-            } else {
-                c.is_temporal = true;
-            }
+            c.is_temporal = true;
             scan_expr_class(inner, vars, c);
         }
         ExprKind::Prefix(PrefixOp::Eventually, inner) => {

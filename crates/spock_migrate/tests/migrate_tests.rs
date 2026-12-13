@@ -350,6 +350,45 @@ fn tlaplus_examples_corpus_exact_parity() {
             10,
         ),
         ("StaleViewShrink/StaleShrink.tla", "StaleViewShrink/StaleShrink.cfg", true, 16848, 52),
+        (
+            "Disruptor/MCDisruptor_SPMC.tla",
+            "Disruptor/MCDisruptor_SPMC.cfg",
+            true,
+            8496,
+            82,
+        ),
+        (
+            "bcastByz/bcastByz.tla",
+            "bcastByz/bcastByzNoBcast.cfg",
+            true,
+            45,
+            1,
+        ),
+        (
+            "Moving_Cat_Puzzle/Cat.tla",
+            "Moving_Cat_Puzzle/CatEvenBoxes.cfg",
+            true,
+            48,
+            1,
+        ),
+        ("barriers/Barrier.tla", "barriers/Barrier.cfg", true, 64, 7),
+        ("glowingRaccoon/clean.tla", "glowingRaccoon/clean.cfg", true, 63, 10),
+        (
+            "ewd840/SyncTerminationDetection.tla",
+            "ewd840/SyncTerminationDetection.cfg",
+            true,
+            129,
+            1,
+        ),
+        (
+            "SpecifyingSystems/Liveness/LiveHourClock.tla",
+            "SpecifyingSystems/Liveness/LiveHourClock.cfg",
+            true,
+            12,
+            1,
+        ),
+        ("byihive/VoucherCancel.tla", "byihive/VoucherCancel.cfg", true, 4199, 11),
+        ("DieHard/MCDieHarder.tla", "DieHard/MCDieHarder.cfg", false, 14, 7),
     ];
 
     for &(tla_rel, cfg_rel, expect_ok, exp_distinct, exp_depth) in cases {

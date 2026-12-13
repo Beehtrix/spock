@@ -192,11 +192,10 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
         // Map internal operator definitions of the instanced module to `{alias}_{name}`,
         // unless explicitly substituted or overridden by a same-named constant/var/type in parent
         // (e.g. `Ballot` in `Paxos` overriding `Voting.Ballot`).
+        // Keep `Spec` / `vars` as `{alias}_Spec` / `{alias}_vars` so `PROPERTY Alias!Spec`
+        // refinement properties can be lowered into real Spock temporal refinement checks!
         let mut to_emit = Vec::new();
         for d in &sub.defs {
-            if d.name == "Spec" || d.name.ends_with("Spec") || d.name == "vars" {
-                continue;
-            }
             if sub_map.contains_key(&d.name) {
                 continue;
             }

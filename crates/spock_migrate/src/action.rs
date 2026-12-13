@@ -112,12 +112,14 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                 });
             }
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
-                if let ExprKind::Fairness { strong, action, .. } = &body.kind {
-                    out.fairness.push(FairnessSpec {
-                        strong: *strong,
-                        action: (**action).clone(),
-                        binders: bounds.clone(),
-                    });
+                for fc in split_conjuncts(body) {
+                    if let ExprKind::Fairness { strong, action, .. } = &fc.kind {
+                        out.fairness.push(FairnessSpec {
+                            strong: *strong,
+                            action: (**action).clone(),
+                            binders: bounds.clone(),
+                        });
+                    }
                 }
             }
             _ => {}
@@ -134,6 +136,7 @@ fn contains_temporal_or_stutter(expr: &Expr) -> bool {
         ExprKind::Infix(InfixOp::And, a, b) => {
             contains_temporal_or_stutter(a) || contains_temporal_or_stutter(b)
         }
+        ExprKind::Quant { body, .. } => contains_temporal_or_stutter(body),
         _ => false,
     }
 }
@@ -180,13 +183,21 @@ pub fn detect_inline_subactions(
         {
             let mut mentioned = HashSet::new();
             collect_primed_or_unchanged(&def.body, &var_set, &mut mentioned);
+            // Also detect partial sub-actions that READ a primed variable `v'` they never assign
+            // or UNCHANGED (e.g. `bcastByz`'s `UponNonFaulty` reading `rcvd'[p]` assigned by
+            // `ReceiveFromAnySender` in `Step`).
+            let mut all_primed = HashSet::new();
+            primed_refs(&def.body, &mut all_primed);
+            let reads_external_prime =
+                all_primed.iter().any(|v| var_set.contains(v.as_str()) && !mentioned.contains(v));
             // If it touches fewer than all state variables, has NO UNCHANGED (meaning caller
             // supplies UNCHANGED for the rest), and has no disjunction/action-calls, it's a
             // partial update helper like `Send(m)` or `InChan_Rcv`!
-            if !mentioned.is_empty()
-                && mentioned.len() < var_set.len()
-                && !expr_has_unchanged(&def.body)
-                && !has_disj_or_exists_action(&def.body)
+            if reads_external_prime
+                || (!mentioned.is_empty()
+                    && mentioned.len() < var_set.len()
+                    && !expr_has_unchanged(&def.body)
+                    && !has_disj_or_exists_action(&def.body))
             {
                 out.insert(def.name.clone());
             }
@@ -457,9 +468,7 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
             codomain: Box::new(subst_expr(codomain, bindings)),
         },
         ExprKind::RecordSet(fs) => ExprKind::RecordSet(
-            fs.iter()
-                .map(|(k, v)| (k.clone(), subst_expr(v, bindings)))
-                .collect(),
+            fs.iter().map(|(k, v)| (k.clone(), subst_expr(v, bindings))).collect(),
         ),
         ExprKind::Case { arms, other } => ExprKind::Case {
             arms: arms
@@ -491,6 +500,16 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
                 body: Box::new(subst_expr(body, &inner)),
             }
         }
+        ExprKind::Stutter { no_stutter, action, vars } => ExprKind::Stutter {
+            no_stutter: *no_stutter,
+            action: Box::new(subst_expr(action, bindings)),
+            vars: Box::new(subst_expr(vars, bindings)),
+        },
+        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+            strong: *strong,
+            vars: Box::new(subst_expr(vars, bindings)),
+            action: Box::new(subst_expr(action, bindings)),
+        },
         other => other.clone(),
     };
     Expr::new(kind, sp)
@@ -519,11 +538,11 @@ pub fn analyze_tag_set_splitting(
         let Some(te) = env.tagged_enums.get(enum_name) else {
             continue;
         };
-        // Only split if at least 2 variants have non-empty payload fields (e.g. Paxos messages).
-        // For simple enums like TwoPhase (1 payload variant + 2 unit variants), a single
-        // `Set<Message>` is cleaner and already fast.
+        // Only split if at least 2 variants have non-empty payload fields (e.g. Paxos messages)
+        // AND all variant tag strings are distinct (unlike VoucherCancel's two "Prepared" variants).
         let payload_variants = te.variants.iter().filter(|v| !v.fields.is_empty()).count();
-        if payload_variants < 2 {
+        let unique_tags: HashSet<&str> = te.variants.iter().map(|v| v.tla_tag.as_str()).collect();
+        if payload_variants < 2 || unique_tags.len() != te.variants.len() {
             continue;
         }
 
