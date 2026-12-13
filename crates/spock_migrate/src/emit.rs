@@ -496,6 +496,7 @@ impl<'a> Emitter<'a> {
         // 9d. State functions, invariants, constraints, step properties, temporal properties.
         for def in &self.module.defs {
             if skip_ops.contains(&def.name)
+                || self.env.polymorphic_ops.contains(&def.name)
                 || self.spec.init_op.as_deref() == Some(&def.name)
                 || next_name.as_deref() == Some(&def.name)
             {
@@ -726,6 +727,33 @@ impl<'a> Emitter<'a> {
             for id in ids {
                 if self.defs.contains_key(id.as_str()) {
                     enqueue(&id, &mut queue, &mut reachable);
+                }
+            }
+        }
+        // Also keep pure helper ops referenced by `.cfg` constant overrides / derived consts
+        // (e.g. `SuccSet <- RandomSuccSet` -> `succ_set2(RANDOM_SUCC_COUNT)` in MCReachabilityTestRandomGraphs)!
+        for ci in self.env.consts.values() {
+            if let Some(de) = &ci.derived_expr {
+                let mut ids = HashSet::new();
+                free_idents(de, &mut ids);
+                for id in ids {
+                    if self.defs.contains_key(id.as_str()) {
+                        enqueue(&id, &mut queue, &mut reachable);
+                    }
+                }
+            }
+        }
+        for a in &self.cfg.constants {
+            if let crate::cfg::AssignKind::Override(target) = &a.kind
+                && let Some(tdef) = self.defs.get(target.as_str())
+                && self.env.consts.contains_key(&a.name)
+            {
+                let mut ids = HashSet::new();
+                free_idents(&tdef.body, &mut ids);
+                for id in ids {
+                    if self.defs.contains_key(id.as_str()) {
+                        enqueue(&id, &mut queue, &mut reachable);
+                    }
                 }
             }
         }
@@ -1816,6 +1844,79 @@ impl<'a> Emitter<'a> {
         {
             return self.emit_action_expr(&xs[0], scope);
         }
+        // Expand `[A]_v` (`ExprKind::Stutter { action, vars, is_box: true }`) inside an action
+        // conjunction (e.g. `BigNext == [NowNext]_now /\ [HCnxt]_hr /\ TNext /\ ...` in
+        // MCRealTimeHourClock): distribute into `any { A /\ ..., UNCHANGED v /\ ... }`, and when
+        // `A` is a named zero-arg action (like `HCnxt`), substitute `HCnxt -> true` in the `A`
+        // branch and `HCnxt -> false` in the `UNCHANGED v` branch!
+        {
+            let conjs = split_conjuncts(expr);
+            if let Some(sidx) = conjs.iter().position(|c| {
+                matches!(&c.kind, ExprKind::Stutter { no_stutter: false, .. })
+            }) {
+                let ExprKind::Stutter { action: st_act, vars: st_vars, .. } = &conjs[sidx].kind
+                else {
+                    unreachable!()
+                };
+                let act_name_opt = match &st_act.kind {
+                    ExprKind::Ident(n) => Some(n.clone()),
+                    _ => None,
+                };
+                let mut rest_true: Vec<Expr> = Vec::new();
+                let mut rest_false: Vec<Expr> = Vec::new();
+                for (i, c) in conjs.iter().enumerate() {
+                    if i == sidx {
+                        rest_true.push((**st_act).clone());
+                        rest_false.push(Expr::new(
+                            ExprKind::Prefix(PrefixOp::Unchanged, st_vars.clone()),
+                            c.span,
+                        ));
+                    } else if let Some(ref aname) = act_name_opt {
+                        // Inline zero-arg action op conjuncts (e.g. `TNext` referencing `HCnxt`)
+                        // before substituting `aname -> true/false`!
+                        let expanded_c = if let ExprKind::Ident(cn) = &c.kind
+                            && let Some(def) = self.defs.get(cn.as_str())
+                            && def.params.is_empty()
+                            && self.env.ops.get(cn).is_some_and(|s| s.is_action)
+                        {
+                            def.body.clone()
+                        } else {
+                            (*c).clone()
+                        };
+                        let mut bt = HashMap::new();
+                        bt.insert(aname.clone(), Expr::new(ExprKind::Bool(true), c.span));
+                        let mut bf = HashMap::new();
+                        bf.insert(aname.clone(), Expr::new(ExprKind::Bool(false), c.span));
+                        rest_true.push(subst_expr(&expanded_c, &bt));
+                        rest_false.push(subst_expr(&expanded_c, &bf));
+                    } else {
+                        rest_true.push((*c).clone());
+                        rest_false.push((*c).clone());
+                    }
+                }
+                let arm_t = self.emit_action_expr(
+                    &Expr::new(ExprKind::ConjList(rest_true), expr.span),
+                    scope,
+                );
+                let arm_f = self.emit_action_expr(
+                    &Expr::new(ExprKind::ConjList(rest_false), expr.span),
+                    scope,
+                );
+                let wrap = |s: String| {
+                    if s.contains(';')
+                        && !s.starts_with('{')
+                        && !s.starts_with("any ")
+                        && !s.starts_with("if ")
+                    {
+                        format!("{{ {s} }}")
+                    } else {
+                        s
+                    }
+                };
+                return format!("any {{ {}, {} }}", wrap(arm_t), wrap(arm_f));
+            }
+        }
+
         // Disjunction of actions -> `any { ... }` (wrap multi-statement arms in `{ ... }`).
         if is_action_disjunction(expr, self.env) {
             let forbidden = self.forbidden_action_constraint_ops();
@@ -2929,6 +3030,27 @@ impl<'a> Emitter<'a> {
             }
             return unwrapped;
         }
+        // Auto-wrap `Set<Member>` into `Set<Sum>` via `{ Ctor { val: _sv } for _sv in raw }`!
+        if let Some(Ty::Set(exp_elem)) = expected
+            && let Ty::Sum(sum_name) = exp_elem.as_ref()
+            && !matches!(
+                expr.kind,
+                ExprKind::SetLit(_)
+                    | ExprKind::SetMap { .. }
+                    | ExprKind::RecordSet(_)
+                    | ExprKind::Infix(InfixOp::Cup | InfixOp::SetMinus | InfixOp::Cap, _, _)
+                    | ExprKind::If { .. }
+                    | ExprKind::Case { .. }
+            )
+            && let Some(Ty::Set(got_elem)) = self.guess_expr_ty(expr, scope)
+            && got_elem.as_ref() != exp_elem.as_ref()
+            && let Some((ctor, _)) = self.env.find_sum_variant(sum_name, &got_elem)
+        {
+            let fq = self.env.format_ctor(sum_name, &ctor);
+            if !raw.contains(&format!("{fq} {{ val:")) {
+                return format!("{{ {fq} {{ val: _sv }} for _sv in {raw} }}");
+            }
+        }
         raw
     }
 
@@ -3899,6 +4021,16 @@ impl<'a> Emitter<'a> {
                     }
                     if let Some((ctor, inner_ty)) = matching.into_iter().next() {
                         let fq = self.env.format_ctor(sn, &ctor);
+                        if let Ty::Struct(stn) = &inner_ty
+                            && let Some(st) = self.env.structs.get(stn)
+                            && let Some((_, fty)) = st.fields.iter().find(|(k, _)| k == field)
+                        {
+                            let sp_f = to_snake(field);
+                            let def_s = self.emit_default_val(fty);
+                            return format!(
+                                "(match {b} {{ {fq} {{ val }} => val.{sp_f}, _ => {def_s} }})"
+                            );
+                        }
                         b = format!(
                             "(match {b} {{ {fq} {{ val }} => val, _ => choose _d: {} {{ false }} }})",
                             inner_ty.render()
@@ -4332,11 +4464,7 @@ impl<'a> Emitter<'a> {
                     };
                 }
                 let os = self.emit_set_value(other, scope);
-                let base_call = if os.starts_with('(') {
-                    format!("{os}.is_empty()")
-                } else {
-                    format!("{}.is_empty()", wrap_recv(&os, other))
-                };
+                let base_call = format!("{}.is_empty()", wrap_recv(&os, other));
                 return if is_neq { format!("!{base_call}") } else { base_call };
             }
         }
@@ -4813,12 +4941,18 @@ impl<'a> Emitter<'a> {
                         self.guess_expr_ty(rhs, scope).filter(|t| matches!(t, Ty::Set(_)))
                     })
             };
-            let l = if matches!(lhs.kind, ExprKind::SetLit(_)) && set_exp.is_some() {
+            let is_sum_set = matches!(
+                set_exp.as_ref(),
+                Some(Ty::Set(el)) if matches!(el.as_ref(), Ty::Sum(_))
+            );
+            let l = if (matches!(lhs.kind, ExprKind::SetLit(_)) || is_sum_set) && set_exp.is_some()
+            {
                 self.emit_expr(lhs, scope, set_exp.as_ref())
             } else {
                 self.emit_set_value(lhs, scope)
             };
-            let r = if matches!(rhs.kind, ExprKind::SetLit(_)) && set_exp.is_some() {
+            let r = if (matches!(rhs.kind, ExprKind::SetLit(_)) || is_sum_set) && set_exp.is_some()
+            {
                 self.emit_expr(rhs, scope, set_exp.as_ref())
             } else {
                 self.emit_set_value(rhs, scope)
@@ -6779,6 +6913,20 @@ impl<'a> Emitter<'a> {
                         }
                         _ => {
                             let eff_name = self.env.cfg_overrides.get(fname).unwrap_or(fname);
+                            if self.env.polymorphic_ops.contains(eff_name)
+                                && let Some(def) = self.defs.get(eff_name.as_str())
+                                && def.params.len() == args.len()
+                            {
+                                let mut sub_scope = scope.clone();
+                                for (p, a) in def.params.iter().zip(args) {
+                                    if let Some(at) = self.guess_expr_ty(a, scope) {
+                                        sub_scope.local_tys.insert(p.name.clone(), at);
+                                    }
+                                }
+                                if let Some(bt) = self.guess_expr_ty(&def.body, &sub_scope) {
+                                    return Some(bt);
+                                }
+                            }
                             if let Some(sig) = self.env.ops.get(eff_name) {
                                 return Some(sig.ret.clone());
                             }

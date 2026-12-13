@@ -877,10 +877,51 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         // `[type |-> "pl"]` in EWD998PCal), synthesize a `Ty::TaggedEnum` and re-infer cleanly!
         let mut reset_needed = false;
         let mut synthesized_sums: Vec<(Ty, Ty, String)> = Vec::new();
-        if pass == 0 && !solver.struct_clashes.is_empty() {
+        let mut struct_sum_upgrades: Vec<(String, String, String)> = Vec::new();
+        if (pass == 0 || pass == 1) && !solver.struct_clashes.is_empty() {
             let clashes = std::mem::take(&mut solver.struct_clashes);
             if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env) {
                 reset_needed = true;
+            } else {
+                // Untagged distinct-struct clash (e.g. `Rec4` vs `Rec5` in `DataKnowledge` in
+                // `SDP_Verification`): find any state var assigned sets of BOTH clashing structs
+                // and upgrade ONLY that var to `Set<Sum(sa | sb)>`!
+                for (sa, sb) in &clashes {
+                    let ta = Ty::Struct(sa.clone());
+                    let tb = Ty::Struct(sb.clone());
+                    let mut mixed_vars = Vec::new();
+                    for vname in &module.variables {
+                        let mut saw_a = false;
+                        let mut saw_b = false;
+                        for def in &module.defs {
+                            check_var_set_rhs_structs(
+                                &def.body,
+                                vname,
+                                sa,
+                                sb,
+                                &defs_by_name,
+                                &op_raw_sigs,
+                                &var_set,
+                                &mut env,
+                                &mut solver,
+                                &mut saw_a,
+                                &mut saw_b,
+                            );
+                        }
+                        if saw_a && saw_b {
+                            mixed_vars.push(vname.clone());
+                        }
+                    }
+                    if !mixed_vars.is_empty()
+                        && let Ty::Sum(sname) =
+                            find_or_create_sum_type(&ta, &tb, "DataMsg", &mut env)
+                    {
+                        for vn in mixed_vars {
+                            struct_sum_upgrades.push((vn, sa.clone(), sname.clone()));
+                        }
+                        reset_needed = true;
+                    }
+                }
             }
         }
         if pass == 0 && !solver.value_set_clashes.is_empty() {
@@ -948,6 +989,11 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                             }
                             _ => {}
                         }
+                    }
+                }
+                for (target_var, _, sname) in &struct_sum_upgrades {
+                    if vname == target_var {
+                        *vty = Ty::Set(Box::new(Ty::Sum(sname.clone())));
                     }
                 }
             }
@@ -3353,6 +3399,14 @@ fn bind_one_bound(
 ) -> Ty {
     let rich = type_from_set_expr(&b.domain, "elem", defs, env, solver);
     let elem_ty = if !matches!(rich, Ty::Var(_)) {
+        // Still infer domain expression when it calls a `.cfg`-overridden operator
+        // (e.g. `Seq <- LimitedSeq` in `\E p \in Seq(Nodes)`) so the override op's params unify!
+        if let ExprKind::Apply { callee, .. } = &b.domain.kind
+            && let ExprKind::Ident(f) = &callee.kind
+            && env.cfg_overrides.contains_key(f)
+        {
+            let _ = infer_expr(&b.domain, locals, defs, op_sigs, var_set, env, solver);
+        }
         rich
     } else {
         let dt = infer_expr(&b.domain, locals, defs, op_sigs, var_set, env, solver);
@@ -5034,8 +5088,14 @@ fn detect_polymorphic_struct_ops(
 ) {
     fn extract_struct_name(ty: &Ty) -> Option<String> {
         match ty {
-            Ty::Struct(s) => Some(s.clone()),
-            Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => extract_struct_name(t),
+            Ty::Struct(s) => Some(format!("S:{s}")),
+            Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => match t.as_ref() {
+                Ty::Struct(s) => Some(format!("S:{s}")),
+                Ty::TaggedEnum(s) => Some(format!("T:{s}")),
+                Ty::Atom(s) => Some(format!("A:{s}")),
+                Ty::Enum(s) => Some(format!("E:{s}")),
+                _ => extract_struct_name(t),
+            },
             Ty::Map(_, v) => extract_struct_name(v),
             _ => None,
         }
@@ -5058,6 +5118,7 @@ fn detect_polymorphic_struct_ops(
                     && let Some(d) = defs.get(fname)
                     && !d.is_recursive
                     && !d.params.is_empty()
+                    && !crate::action::expr_has_prime(&d.body)
                 {
                     for (i, a) in args.iter().enumerate() {
                         let at = infer_expr(a, locals, defs, op_sigs, var_set, env, solver);
@@ -5095,17 +5156,21 @@ fn detect_polymorphic_struct_ops(
             ExprKind::Quant { bounds, body, .. }
             | ExprKind::SetMap { bounds, expr: body }
             | ExprKind::FuncLit { bounds, body } => {
+                let mut inner = locals.clone();
                 for b in bounds {
-                    walk_calls(&b.domain, locals, defs, var_set, op_sigs, env, solver, seen);
+                    walk_calls(&b.domain, &mut inner, defs, var_set, op_sigs, env, solver, seen);
+                    bind_one_bound(b, &mut inner, defs, op_sigs, var_set, env, solver);
                 }
-                walk_calls(body, locals, defs, var_set, op_sigs, env, solver, seen);
+                walk_calls(body, &mut inner, defs, var_set, op_sigs, env, solver, seen);
             }
             ExprKind::UnboundedQuant { body, .. } => {
                 walk_calls(body, locals, defs, var_set, op_sigs, env, solver, seen);
             }
             ExprKind::SetFilter { bound, filter } => {
-                walk_calls(&bound.domain, locals, defs, var_set, op_sigs, env, solver, seen);
-                walk_calls(filter, locals, defs, var_set, op_sigs, env, solver, seen);
+                let mut inner = locals.clone();
+                walk_calls(&bound.domain, &mut inner, defs, var_set, op_sigs, env, solver, seen);
+                bind_one_bound(bound, &mut inner, defs, op_sigs, var_set, env, solver);
+                walk_calls(filter, &mut inner, defs, var_set, op_sigs, env, solver, seen);
             }
             ExprKind::Choose { domain, body, .. } => {
                 if let Some(d) = domain {
@@ -5235,7 +5300,16 @@ fn detect_polymorphic_struct_ops(
 /// `{"ClientRequest"}` in `ProcSet == (SlushQueryProcess) \cup (SlushLoopProcess) \cup {"ClientRequest"}`)
 /// and register them as atom members of that `AtomType`!
 fn collect_string_atoms_unioned_with_atoms(module: &TlaModule, env: &mut TypeEnv) {
-    fn atom_type_of_expr(e: &Expr, env: &TypeEnv) -> Option<String> {
+    let defs: HashMap<String, &OpDef> = module.defs.iter().map(|d| (d.name.clone(), d)).collect();
+    fn atom_type_of_expr(
+        e: &Expr,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
         match &e.kind {
             ExprKind::Ident(n) => {
                 if env.atom_types.contains_key(n) {
@@ -5247,18 +5321,27 @@ fn collect_string_atoms_unioned_with_atoms(module: &TlaModule, env: &mut TypeEnv
                 {
                     return Some(at.clone());
                 }
+                if let Some(d) = defs.get(n)
+                    && d.params.is_empty()
+                {
+                    return atom_type_of_expr(&d.body, defs, env, depth + 1);
+                }
                 None
             }
-            ExprKind::Infix(InfixOp::Cup, a, b) => {
-                atom_type_of_expr(a, env).or_else(|| atom_type_of_expr(b, env))
-            }
+            ExprKind::Infix(InfixOp::Cup, a, b) => atom_type_of_expr(a, defs, env, depth + 1)
+                .or_else(|| atom_type_of_expr(b, defs, env, depth + 1)),
             _ => None,
         }
     }
-    fn collect_unioned_strs(e: &Expr, env: &TypeEnv, out: &mut Vec<(String, String)>) {
+    fn collect_unioned_strs(
+        e: &Expr,
+        defs: &HashMap<String, &OpDef>,
+        env: &TypeEnv,
+        out: &mut Vec<(String, String)>,
+    ) {
         match &e.kind {
             ExprKind::Infix(InfixOp::Cup, a, b) => {
-                if let Some(at) = atom_type_of_expr(a, env)
+                if let Some(at) = atom_type_of_expr(a, defs, env, 0)
                     && let ExprKind::SetLit(items) = &b.kind
                     && !items.is_empty()
                     && items.iter().all(|it| matches!(it.kind, ExprKind::Str(_)))
@@ -5268,7 +5351,7 @@ fn collect_string_atoms_unioned_with_atoms(module: &TlaModule, env: &mut TypeEnv
                             out.push((at.clone(), s.clone()));
                         }
                     }
-                } else if let Some(at) = atom_type_of_expr(b, env)
+                } else if let Some(at) = atom_type_of_expr(b, defs, env, 0)
                     && let ExprKind::SetLit(items) = &a.kind
                     && !items.is_empty()
                     && items.iter().all(|it| matches!(it.kind, ExprKind::Str(_)))
@@ -5279,36 +5362,45 @@ fn collect_string_atoms_unioned_with_atoms(module: &TlaModule, env: &mut TypeEnv
                         }
                     }
                 }
-                collect_unioned_strs(a, env, out);
-                collect_unioned_strs(b, env, out);
+                collect_unioned_strs(a, defs, env, out);
+                collect_unioned_strs(b, defs, env, out);
+            }
+            ExprKind::RecordSet(fs) | ExprKind::RecordLit(fs) => {
+                for (_, v) in fs {
+                    collect_unioned_strs(v, defs, env, out);
+                }
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                collect_unioned_strs(domain, defs, env, out);
+                collect_unioned_strs(codomain, defs, env, out);
             }
             ExprKind::Prefix(_, x) | ExprKind::Postfix(_, x) | ExprKind::FieldAccess(x, _) => {
-                collect_unioned_strs(x, env, out);
+                collect_unioned_strs(x, defs, env, out);
             }
             ExprKind::Infix(_, a, b) => {
-                collect_unioned_strs(a, env, out);
-                collect_unioned_strs(b, env, out);
+                collect_unioned_strs(a, defs, env, out);
+                collect_unioned_strs(b, defs, env, out);
             }
             ExprKind::ConjList(xs)
             | ExprKind::DisjList(xs)
             | ExprKind::SetLit(xs)
             | ExprKind::TupleLit(xs) => {
                 for x in xs {
-                    collect_unioned_strs(x, env, out);
+                    collect_unioned_strs(x, defs, env, out);
                 }
             }
-            ExprKind::Let { defs, body } => {
-                for d in defs {
-                    collect_unioned_strs(&d.body, env, out);
+            ExprKind::Let { defs: ldefs, body } => {
+                for d in ldefs {
+                    collect_unioned_strs(&d.body, defs, env, out);
                 }
-                collect_unioned_strs(body, env, out);
+                collect_unioned_strs(body, defs, env, out);
             }
             _ => {}
         }
     }
     let mut found: Vec<(String, String)> = Vec::new();
     for d in &module.defs {
-        collect_unioned_strs(&d.body, env, &mut found);
+        collect_unioned_strs(&d.body, &defs, env, &mut found);
     }
     for (at_name, raw_str) in found {
         if env.str_atom_members.contains_key(&raw_str) {
@@ -5333,6 +5425,124 @@ fn collect_string_atoms_unioned_with_atoms(module: &TlaModule, env: &mut TypeEnv
             );
             env.str_atom_members.insert(raw_str, (at_spock, const_name));
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_var_set_rhs_structs(
+    e: &Expr,
+    vname: &str,
+    sa: &str,
+    sb: &str,
+    defs: &HashMap<String, &OpDef>,
+    op_sigs: &RawOpSigs,
+    var_set: &HashSet<String>,
+    env: &mut TypeEnv,
+    solver: &mut Solver,
+    saw_a: &mut bool,
+    saw_b: &mut bool,
+) {
+    fn check_rhs_ty(
+        rhs: &Expr,
+        sa: &str,
+        sb: &str,
+        defs: &HashMap<String, &OpDef>,
+        op_sigs: &RawOpSigs,
+        var_set: &HashSet<String>,
+        env: &mut TypeEnv,
+        solver: &mut Solver,
+        saw_a: &mut bool,
+        saw_b: &mut bool,
+    ) {
+        match &rhs.kind {
+            ExprKind::Infix(InfixOp::Cup | InfixOp::SetMinus | InfixOp::Cap, l, r) => {
+                check_rhs_ty(l, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b);
+                check_rhs_ty(r, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b);
+            }
+            ExprKind::Apply { callee, .. } => {
+                if let ExprKind::Ident(fn_n) = &callee.kind
+                    && let Some((params, ret)) = op_sigs.get(fn_n)
+                {
+                    let mut check_ty = |t: &Ty| {
+                        let resolved = solver.resolve(t);
+                        let inner_sn = match &resolved {
+                            Ty::Set(inn) | Ty::Seq(inn) => match inn.as_ref() {
+                                Ty::Struct(sn) => Some(sn.as_str()),
+                                _ => None,
+                            },
+                            Ty::Struct(sn) => Some(sn.as_str()),
+                            _ => None,
+                        };
+                        if let Some(sn) = inner_sn {
+                            if sn == sa {
+                                *saw_a = true;
+                            }
+                            if sn == sb {
+                                *saw_b = true;
+                            }
+                        }
+                    };
+                    check_ty(ret);
+                    for (_, pt) in params {
+                        check_ty(pt);
+                    }
+                }
+            }
+            _ => {
+                let mut locals = HashMap::new();
+                let ty = infer_expr(rhs, &mut locals, defs, op_sigs, var_set, env, solver);
+                let resolved = solver.resolve(&ty);
+                if let Ty::Set(inner) = resolved
+                    && let Ty::Struct(sn) = inner.as_ref()
+                {
+                    if sn == sa {
+                        *saw_a = true;
+                    }
+                    if sn == sb {
+                        *saw_b = true;
+                    }
+                }
+            }
+        }
+    }
+    match &e.kind {
+        ExprKind::Infix(InfixOp::Eq, lhs, rhs) => {
+            if let ExprKind::Postfix(PostfixOp::Prime, inner) = &lhs.kind
+                && let ExprKind::Ident(vn) = &inner.kind
+                && vn == vname
+            {
+                check_rhs_ty(rhs, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b);
+            }
+        }
+        ExprKind::ConjList(xs) | ExprKind::DisjList(xs) => {
+            for x in xs {
+                check_var_set_rhs_structs(
+                    x, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+                );
+            }
+        }
+        ExprKind::Infix(_, l, r) => {
+            check_var_set_rhs_structs(
+                l, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+            );
+            check_var_set_rhs_structs(
+                r, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+            );
+        }
+        ExprKind::Quant { body, .. } | ExprKind::Let { body, .. } => {
+            check_var_set_rhs_structs(
+                body, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+            );
+        }
+        ExprKind::If { then_br, else_br, .. } => {
+            check_var_set_rhs_structs(
+                then_br, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+            );
+            check_var_set_rhs_structs(
+                else_br, vname, sa, sb, defs, op_sigs, var_set, env, solver, saw_a, saw_b,
+            );
+        }
+        _ => {}
     }
 }
 

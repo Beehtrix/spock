@@ -179,14 +179,15 @@ fn expand_aliased_instances_rec(
     let parent_defs: HashSet<String> = merged.defs.iter().map(|d| d.name.clone()).collect();
 
     let mut alias_renames: HashMap<(String, String), String> = HashMap::new();
+    let mut param_inst_renames: HashMap<(String, String), String> = HashMap::new();
     let mut added_defs: Vec<OpDef> = Vec::new();
 
     for inst in &instances {
-        if !inst.params.is_empty() || is_stdlib_module(&inst.module) {
+        if is_stdlib_module(&inst.module) {
             continue;
         }
         // Unaliased `INSTANCE Mod` with NO substitutions is already merged by `load_module_graph`.
-        if inst.alias.is_none() && inst.substitutions.is_empty() {
+        if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
         let Some(sub_path) = find_module_file(&inst.module, dir) else {
@@ -233,6 +234,7 @@ fn expand_aliased_instances_rec(
         // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
         // or overridden by a same-named constant/var/type in parent.
         let mut to_emit = Vec::new();
+        let mut internal_param_ops: HashMap<String, String> = HashMap::new();
         for d in &sub.defs {
             if sub_map.contains_key(&d.name) {
                 continue;
@@ -248,9 +250,20 @@ fn expand_aliased_instances_rec(
             }
             if let Some(alias) = &inst.alias {
                 let prefixed = format!("{alias}_{}", d.name);
-                sub_map.insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
-                alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
-                to_emit.push((prefixed, d.clone()));
+                if !inst.params.is_empty() {
+                    internal_param_ops.insert(d.name.clone(), prefixed.clone());
+                    param_inst_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                    let mut nd = d.clone();
+                    let mut new_params: Vec<OpParam> = inst.params.clone();
+                    new_params.extend(nd.params);
+                    nd.params = new_params;
+                    to_emit.push((prefixed, nd));
+                } else {
+                    sub_map
+                        .insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
+                    alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                    to_emit.push((prefixed, d.clone()));
+                }
             } else if !parent_defs.contains(&d.name) {
                 to_emit.push((d.name.clone(), d.clone()));
             }
@@ -262,18 +275,22 @@ fn expand_aliased_instances_rec(
                 local_map.remove(&p.name);
             }
             d.name = prefixed;
+            if !inst.params.is_empty() && !internal_param_ops.is_empty() {
+                let pnames: Vec<String> = inst.params.iter().map(|p| p.name.clone()).collect();
+                d.body = rewrite_param_inst_internal(&d.body, &internal_param_ops, &pnames);
+            }
             d.body = crate::action::subst_expr(&d.body, &local_map);
             added_defs.push(d);
         }
     }
 
-    if !alias_renames.is_empty() {
-        // Rewrite `Alias!Op` and `Alias!Op(args)` in existing defs (leaving `Alias!Spec` intact).
+    if !alias_renames.is_empty() || !param_inst_renames.is_empty() {
+        // Rewrite `Alias!Op`, `Alias!Op(args)`, and parameterized `Alias(a)!Op` in existing defs.
         for d in &mut merged.defs {
-            d.body = rewrite_alias_refs(&d.body, &alias_renames);
+            d.body = rewrite_alias_refs(&d.body, &alias_renames, &param_inst_renames);
         }
         for a in &mut merged.assumes {
-            a.expr = rewrite_alias_refs(&a.expr, &alias_renames);
+            a.expr = rewrite_alias_refs(&a.expr, &alias_renames, &param_inst_renames);
         }
     }
     if !added_defs.is_empty() {
@@ -1154,12 +1171,111 @@ fn find_module_file(mod_name: &str, dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) -> Expr {
+fn rewrite_param_inst_internal(
+    expr: &Expr,
+    op_map: &HashMap<String, String>,
+    inst_params: &[String],
+) -> Expr {
+    let sp = expr.span;
+    match &expr.kind {
+        ExprKind::Ident(n) => {
+            if let Some(prefixed) = op_map.get(n) {
+                let args: Vec<Expr> = inst_params
+                    .iter()
+                    .map(|p| Expr::new(ExprKind::Ident(p.clone()), sp))
+                    .collect();
+                return Expr::new(
+                    ExprKind::Apply {
+                        callee: Box::new(Expr::new(ExprKind::Ident(prefixed.clone()), sp)),
+                        args,
+                    },
+                    sp,
+                );
+            }
+            expr.clone()
+        }
+        ExprKind::Apply { callee, args } => {
+            if let ExprKind::Ident(n) = &callee.kind
+                && let Some(prefixed) = op_map.get(n)
+            {
+                let mut new_args: Vec<Expr> = inst_params
+                    .iter()
+                    .map(|p| Expr::new(ExprKind::Ident(p.clone()), sp))
+                    .collect();
+                for a in args {
+                    new_args.push(rewrite_param_inst_internal(a, op_map, inst_params));
+                }
+                return Expr::new(
+                    ExprKind::Apply {
+                        callee: Box::new(Expr::new(ExprKind::Ident(prefixed.clone()), callee.span)),
+                        args: new_args,
+                    },
+                    sp,
+                );
+            }
+            map_expr_children(expr, &|c| rewrite_param_inst_internal(c, op_map, inst_params))
+        }
+        _ => map_expr_children(expr, &|c| rewrite_param_inst_internal(c, op_map, inst_params)),
+    }
+}
+
+fn rewrite_alias_refs(
+    expr: &Expr,
+    renames: &HashMap<(String, String), String>,
+    param_renames: &HashMap<(String, String), String>,
+) -> Expr {
     let sp = expr.span;
     if let ExprKind::ModuleRef { prefix, op } = &expr.kind
         && prefix.len() == 1
     {
-        let alias = &prefix[0];
+        let raw_alias = &prefix[0];
+        // Handle parameterized instance ref `P(Succ)!Reachable0` -> `P_Reachable0(Succ)`!
+        if let Some(lparen) = raw_alias.find('(')
+            && raw_alias.ends_with(')')
+        {
+            let alias = raw_alias[..lparen].trim();
+            let args_str = &raw_alias[lparen + 1..raw_alias.len() - 1];
+            let inst_args: Vec<Expr> = args_str
+                .split(',')
+                .map(|s| Expr::new(ExprKind::Ident(s.trim().to_string()), sp))
+                .collect();
+            match &op.kind {
+                ExprKind::Ident(name) => {
+                    if let Some(prefixed) = param_renames.get(&(alias.to_string(), name.clone())) {
+                        return Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(ExprKind::Ident(prefixed.clone()), sp)),
+                                args: inst_args,
+                            },
+                            sp,
+                        );
+                    }
+                }
+                ExprKind::Apply { callee, args } => {
+                    if let ExprKind::Ident(name) = &callee.kind
+                        && let Some(prefixed) =
+                            param_renames.get(&(alias.to_string(), name.clone()))
+                    {
+                        let mut new_args = inst_args;
+                        for a in args {
+                            new_args.push(rewrite_alias_refs(a, renames, param_renames));
+                        }
+                        return Expr::new(
+                            ExprKind::Apply {
+                                callee: Box::new(Expr::new(
+                                    ExprKind::Ident(prefixed.clone()),
+                                    callee.span,
+                                )),
+                                args: new_args,
+                            },
+                            sp,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        let alias = raw_alias;
         match &op.kind {
             ExprKind::Ident(name) => {
                 if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
@@ -1170,8 +1286,10 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
                 if let ExprKind::Ident(name) = &callee.kind
                     && let Some(prefixed) = renames.get(&(alias.clone(), name.clone()))
                 {
-                    let new_args =
-                        args.iter().map(|a| rewrite_alias_refs(a, renames)).collect();
+                    let new_args = args
+                        .iter()
+                        .map(|a| rewrite_alias_refs(a, renames, param_renames))
+                        .collect();
                     return Expr::new(
                         ExprKind::Apply {
                             callee: Box::new(Expr::new(
@@ -1187,7 +1305,7 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
             _ => {}
         }
     }
-    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames))
+    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames, param_renames))
 }
 
 fn sanitize_custom_op_name(raw: &str) -> String {
