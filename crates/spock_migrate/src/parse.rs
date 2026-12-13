@@ -164,6 +164,15 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
 /// from `dir` (or sibling subdirectories under `dir.parent()`), substituting `WITH` bindings,
 /// prefixing its definitions as `{Alias}_{Op}`, and rewriting `Alias!Op` references.
 pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
+    let mut visited = HashSet::new();
+    expand_aliased_instances_rec(merged, dir, &mut visited);
+}
+
+fn expand_aliased_instances_rec(
+    merged: &mut TlaModule,
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+) {
     let instances = merged.instances.clone();
     let parent_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
     let parent_vars: HashSet<String> = merged.variables.iter().cloned().collect();
@@ -183,10 +192,19 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
         let Some(sub_path) = find_module_file(&inst.module, dir) else {
             continue;
         };
-        let Ok(sub_graph) = load_module_graph(&sub_path) else {
+        let Ok(sub_canon) = sub_path.canonicalize() else {
             continue;
         };
-        let sub = merge_extended_modules(sub_graph);
+        if !visited.insert(sub_canon.clone()) {
+            continue;
+        }
+        let Ok(sub_graph) = load_module_graph(&sub_path) else {
+            visited.remove(&sub_canon);
+            continue;
+        };
+        let mut sub = merge_extended_modules(sub_graph);
+        expand_aliased_instances_rec(&mut sub, sub_path.parent().unwrap_or(dir), visited);
+        visited.remove(&sub_canon);
 
         let mut sub_map: HashMap<String, Expr> = HashMap::new();
         for (lhs, rhs) in &inst.substitutions {
@@ -635,33 +653,50 @@ fn hoist_rec_let_in_expr(
 ) -> Expr {
     let sp = expr.span;
     if let ExprKind::Let { defs, body } = &expr.kind {
-        let mut remaining_defs = Vec::new();
+        let mut remaining_defs: Vec<OpDef> = Vec::new();
         let mut rewrites: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut op_rewrites: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut prior_zero_defs: HashMap<String, Expr> = HashMap::new();
         for ld in defs {
             if ld.params.is_empty()
                 && let ExprKind::FuncLit { bounds, body: fbody } = &ld.body.kind
-                && bounds.len() == 1
-                && bounds[0].pats.len() == 1
-                && let BoundPat::Ident(param_name) = &bounds[0].pats[0]
+                && !bounds.is_empty()
+                && bounds.iter().all(|b| b.pats.len() == 1)
                 && expr_mentions_ident(fbody, &ld.name)
             {
-                let param_name = param_name.clone();
+                let mut param_names: Vec<String> = Vec::new();
+                for b in bounds {
+                    match &b.pats[0] {
+                        BoundPat::Ident(n) => param_names.push(n.clone()),
+                        BoundPat::Tuple(ns) => param_names.extend(ns.iter().cloned()),
+                    }
+                }
                 let mut fn_name = format!("{parent_name}_{}", ld.name);
                 let mut idx = 2;
                 while !used_names.insert(fn_name.clone()) {
                     fn_name = format!("{parent_name}_{}_{idx}", ld.name);
                     idx += 1;
                 }
+                let fbody_inlined = if prior_zero_defs.is_empty() {
+                    (**fbody).clone()
+                } else {
+                    crate::action::subst_expr(fbody, &prior_zero_defs)
+                };
                 let captured: Vec<String> = outer_params
                     .iter()
-                    .filter(|op| *op != &param_name && expr_mentions_ident(fbody, op))
+                    .filter(|op| !param_names.contains(*op) && expr_mentions_ident(&fbody_inlined, op))
                     .cloned()
                     .collect();
-                let mut new_fbody = rewrite_func_apply_to_call(fbody, &ld.name, &fn_name, &captured);
+                let mut new_fbody =
+                    rewrite_func_apply_to_call(&fbody_inlined, &ld.name, &fn_name, &captured);
                 for (old_f, new_f, cap) in &rewrites {
                     new_fbody = rewrite_func_apply_to_call(&new_fbody, old_f, new_f, cap);
                 }
-                let mut params = vec![OpParam { name: param_name, arity: 0 }];
+                for (old_o, new_o, cap) in &op_rewrites {
+                    new_fbody = rewrite_op_apply_to_call(&new_fbody, old_o, new_o, cap);
+                }
+                let mut params: Vec<OpParam> =
+                    param_names.into_iter().map(|name| OpParam { name, arity: 0 }).collect();
                 for c in &captured {
                     params.push(OpParam { name: c.clone(), arity: 0 });
                 }
@@ -674,11 +709,63 @@ fn hoist_rec_let_in_expr(
                     span: ld.span,
                 });
                 rewrites.push((ld.name.clone(), fn_name, captured));
+            } else if !ld.params.is_empty() && expr_mentions_ident(&ld.body, &ld.name) {
+                // Hoist recursive local `LET` operators (e.g. `LET RECURSIVE IsLexLeq(s1, s2, i) == ...`
+                // in ZSequences, `LET RECURSIVE RS(F, D) == ...` in ReachabilityTest) into top-level defs!
+                let mut fn_name = format!("{parent_name}_{}", ld.name);
+                let mut idx = 2;
+                while !used_names.insert(fn_name.clone()) {
+                    fn_name = format!("{parent_name}_{}_{idx}", ld.name);
+                    idx += 1;
+                }
+                let param_names: HashSet<String> =
+                    ld.params.iter().map(|p| p.name.clone()).collect();
+                let body_inlined = if prior_zero_defs.is_empty() {
+                    ld.body.clone()
+                } else {
+                    let mut sub = prior_zero_defs.clone();
+                    for p in &param_names {
+                        sub.remove(p);
+                    }
+                    crate::action::subst_expr(&ld.body, &sub)
+                };
+                let captured: Vec<String> = outer_params
+                    .iter()
+                    .filter(|op| !param_names.contains(*op) && expr_mentions_ident(&body_inlined, op))
+                    .cloned()
+                    .collect();
+                let mut new_fbody =
+                    rewrite_op_apply_to_call(&body_inlined, &ld.name, &fn_name, &captured);
+                for (old_f, new_f, cap) in &rewrites {
+                    new_fbody = rewrite_func_apply_to_call(&new_fbody, old_f, new_f, cap);
+                }
+                for (old_o, new_o, cap) in &op_rewrites {
+                    new_fbody = rewrite_op_apply_to_call(&new_fbody, old_o, new_o, cap);
+                }
+                let mut params = ld.params.clone();
+                for c in &captured {
+                    params.push(OpParam { name: c.clone(), arity: 0 });
+                }
+                hoisted.push(OpDef {
+                    name: fn_name.clone(),
+                    params,
+                    body: new_fbody,
+                    is_local: true,
+                    is_recursive: true,
+                    span: ld.span,
+                });
+                op_rewrites.push((ld.name.clone(), fn_name, captured));
             } else {
                 let mut nd = ld.clone();
                 nd.body = hoist_rec_let_in_expr(&nd.body, parent_name, outer_params, used_names, hoisted);
                 for (old_f, new_f, cap) in &rewrites {
                     nd.body = rewrite_func_apply_to_call(&nd.body, old_f, new_f, cap);
+                }
+                for (old_o, new_o, cap) in &op_rewrites {
+                    nd.body = rewrite_op_apply_to_call(&nd.body, old_o, new_o, cap);
+                }
+                if nd.params.is_empty() {
+                    prior_zero_defs.insert(nd.name.clone(), nd.body.clone());
                 }
                 remaining_defs.push(nd);
             }
@@ -686,6 +773,9 @@ fn hoist_rec_let_in_expr(
         let mut new_body = hoist_rec_let_in_expr(body, parent_name, outer_params, used_names, hoisted);
         for (old_f, new_f, cap) in &rewrites {
             new_body = rewrite_func_apply_to_call(&new_body, old_f, new_f, cap);
+        }
+        for (old_o, new_o, cap) in &op_rewrites {
+            new_body = rewrite_op_apply_to_call(&new_body, old_o, new_o, cap);
         }
         if remaining_defs.is_empty() {
             return new_body;
@@ -780,9 +870,21 @@ fn rewrite_func_apply_to_call(
     if let ExprKind::FuncApply { base, args } = &expr.kind
         && let ExprKind::Ident(n) = &base.kind
         && n == old_name
-        && args.len() == 1
+        && !args.is_empty()
     {
-        let mut new_args = vec![rewrite_func_apply_to_call(&args[0], old_name, new_fn, captured)];
+        let mut new_args: Vec<Expr> = Vec::new();
+        for a in args {
+            // Unpack `cr[<<n, v>>]` tuple arg into flattened params matching `BoundPat::Tuple`.
+            if args.len() == 1
+                && let ExprKind::TupleLit(items) = &a.kind
+            {
+                for item in items {
+                    new_args.push(rewrite_func_apply_to_call(item, old_name, new_fn, captured));
+                }
+            } else {
+                new_args.push(rewrite_func_apply_to_call(a, old_name, new_fn, captured));
+            }
+        }
         for c in captured {
             new_args.push(Expr::new(ExprKind::Ident(c.clone()), sp));
         }
@@ -795,6 +897,35 @@ fn rewrite_func_apply_to_call(
         );
     }
     map_expr_children(expr, &|c| rewrite_func_apply_to_call(c, old_name, new_fn, captured))
+}
+
+fn rewrite_op_apply_to_call(
+    expr: &Expr,
+    old_name: &str,
+    new_fn: &str,
+    captured: &[String],
+) -> Expr {
+    let sp = expr.span;
+    if let ExprKind::Apply { callee, args } = &expr.kind
+        && let ExprKind::Ident(n) = &callee.kind
+        && n == old_name
+    {
+        let mut new_args: Vec<Expr> = args
+            .iter()
+            .map(|a| rewrite_op_apply_to_call(a, old_name, new_fn, captured))
+            .collect();
+        for c in captured {
+            new_args.push(Expr::new(ExprKind::Ident(c.clone()), sp));
+        }
+        return Expr::new(
+            ExprKind::Apply {
+                callee: Box::new(Expr::new(ExprKind::Ident(new_fn.to_string()), callee.span)),
+                args: new_args,
+            },
+            sp,
+        );
+    }
+    map_expr_children(expr, &|c| rewrite_op_apply_to_call(c, old_name, new_fn, captured))
 }
 
 fn map_expr_children<F: Fn(&Expr) -> Expr>(expr: &Expr, f: &F) -> Expr {
@@ -1564,6 +1695,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
         "nat_number_set" => Expr::new(ExprKind::NatSet, sp),
         "int_number_set" => Expr::new(ExprKind::IntSet, sp),
+        "real_number_set" => Expr::new(ExprKind::Ident("Real".into()), sp),
         "boolean_set" => Expr::new(ExprKind::BoolSet, sp),
         "string_set" => Expr::new(ExprKind::StrSet, sp),
         "identifier_ref" | "identifier" => {

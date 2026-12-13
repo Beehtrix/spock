@@ -376,7 +376,10 @@ impl<'a> Emitter<'a> {
         // Pure helper operators (don't use state, not actions, not temporal, not types/MC wrappers/vars/Spec).
         let skip_ops = self.compute_skipped_ops();
         for def in &self.module.defs {
-            if skip_ops.contains(&def.name) || !emitted_pure_fns.insert(def.name.clone()) {
+            if skip_ops.contains(&def.name)
+                || self.env.polymorphic_ops.contains(&def.name)
+                || !emitted_pure_fns.insert(def.name.clone())
+            {
                 continue;
             }
             // Skip polymorphic `Print(_, res)` wrapper ops (like `PrintVal(id, exp) == Print(..., TRUE)`)
@@ -522,7 +525,7 @@ impl<'a> Emitter<'a> {
 
         for (elem_ty, fn_name) in &self.select_seq_helpers {
             out.push_str(&format!(
-                "fn {fn_name}(s: Seq<{elem_ty}>, f: fn({elem_ty}) -> Bool) -> Seq<{elem_ty}> {{\n    if s.is_empty() {{\n        []\n    }} else {{\n        let rest = {fn_name}(s.tail(), f);\n        if f(s.head()) {{ [s.head()] + rest }} else {{ rest }}\n    }}\n}}\n\n"
+                "fn {fn_name}(s: Seq<{elem_ty}>, f: fn({elem_ty}) -> Bool) -> Seq<{elem_ty}> {{\n    if s.is_empty() {{\n        []\n    }} else {{\n        let rest = {fn_name}(s.tail(), f);\n        if f(s.head()) {{ [s.head()] ++ rest }} else {{ rest }}\n    }}\n}}\n\n"
             ));
         }
 
@@ -1513,6 +1516,50 @@ impl<'a> Emitter<'a> {
                     .map(|t| format!(": {}", t.render()))
                     .unwrap_or_default();
                 let_stmts.push(format!("let {sname}{ty_ann} = one_of({d_str});"));
+            }
+        }
+
+        // Also hoist deterministic `assigns` referenced by other `assigns` (e.g. `n = ZLen(b)`
+        // referenced by `f = [index \in 0..(2*n) |-> Nil]` in LeastCircularSubstring!) after
+        // `choices` are bound so dependent `State { ... }` fields see `n` in scope!
+        let mut assign_rhs_refs: HashSet<String> = HashSet::new();
+        for rhs in assigns.values() {
+            free_idents(rhs, &mut assign_rhs_refs);
+        }
+        for _ in 0..assigns.len() {
+            let mut progressed = false;
+            for v in &self.module.variables {
+                if hoisted_assigns.contains(v) || !assign_rhs_refs.contains(v) {
+                    continue;
+                }
+                if let Some(rhs) = assigns.get(v) {
+                    let mut rhs_refs = HashSet::new();
+                    free_idents(rhs, &mut rhs_refs);
+                    if rhs_refs.iter().all(|r| {
+                        !self.var_set.contains(r.as_str())
+                            || hoisted_assigns.contains(r)
+                            || scope.locals.contains_key(r)
+                    }) {
+                        let sname = self.var_names[v].clone();
+                        let vty = self.env.vars.get(v).cloned();
+                        let val_s = self.emit_expr(rhs, &scope, vty.as_ref());
+                        let ty_ann = vty
+                            .as_ref()
+                            .filter(|t| !matches!(t, Ty::Unknown(_)))
+                            .map(|t| format!(": {}", t.render()))
+                            .unwrap_or_default();
+                        let_stmts.push(format!("let {sname}{ty_ann} = {val_s};"));
+                        scope.locals.insert(v.clone(), sname);
+                        if let Some(t) = vty {
+                            scope.local_tys.insert(v.clone(), t);
+                        }
+                        hoisted_assigns.insert(v.clone());
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                break;
             }
         }
 
@@ -2756,6 +2803,17 @@ impl<'a> Emitter<'a> {
             );
         }
 
+        // Coerce a homogeneous tuple `(T, T, ...)` into `Seq<T>` when `Seq<_>` is expected
+        // (e.g. `sumList(tup)` where `tup \in (0..a) \X (0..b) \X (0..c)` in glowingRaccoon/product!).
+        if let Some(Ty::Seq(_)) = expected
+            && let Some(Ty::Tuple(ts)) = self.guess_expr_ty(expr, scope)
+            && !ts.is_empty()
+            && matches!(expr.kind, ExprKind::Ident(_))
+        {
+            let elems: Vec<String> = (0..ts.len()).map(|i| format!("{raw}.{i}")).collect();
+            return format!("[{}]", elems.join(", "));
+        }
+
         // Auto-wrap plain value into `Some(v)` when expected type is `Option<T>` and expr isn't
         // already `None` or an `Option<T>` variable!
         if let Some(Ty::Option(_)) = expected {
@@ -2833,6 +2891,11 @@ impl<'a> Emitter<'a> {
             ExprKind::Str(s) => {
                 if matches!(expected, Some(Ty::Str)) {
                     format!("{s:?}")
+                } else if let Some((at_name, mv_ident)) = self.env.str_atom_members.get(s)
+                    && (expected.is_none()
+                        || matches!(expected, Some(Ty::Atom(a)) if a == at_name))
+                {
+                    mv_ident.clone()
                 } else if let Some((ename, vname)) = self.env.resolve_enum_lit(s, expected) {
                     self.env.format_ctor(&ename, &vname)
                 } else {
@@ -2961,10 +3024,10 @@ impl<'a> Emitter<'a> {
                 PrefixOp::Neg => format!("-{}", self.emit_expr(rhs, scope, Some(&Ty::Int))),
                 PrefixOp::Domain => {
                     let s = self.emit_expr(rhs, scope, None);
-                    if matches!(self.guess_expr_ty(rhs, scope), Some(Ty::Seq(_))) {
-                        format!("1..={}.len()", wrap_recv(&s, rhs))
-                    } else {
-                        format!("{}.keys()", wrap_recv(&s, rhs))
+                    match self.guess_expr_ty(rhs, scope) {
+                        Some(Ty::Seq(_)) => format!("1..={}.len()", wrap_recv(&s, rhs)),
+                        Some(Ty::Tuple(ts)) => format!("1..={}", ts.len()),
+                        _ => format!("{}.keys()", wrap_recv(&s, rhs)),
                     }
                 }
                 PrefixOp::Powerset => {
@@ -3471,8 +3534,60 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::RecordLit(fields) => self.emit_record_lit(fields, scope, expected),
             ExprKind::RecordSet(fields) => {
-                // Find the struct definition whose field names match `fields`.
+                // Check if this RecordSet matches a single variant of a `TaggedEnum`
+                // (e.g. `TerminationMessage == [type : {TerminationMessageType}, pid : SlushLoopProcess]`).
                 let fkeys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+                for te in self.env.tagged_enums.values() {
+                    if let Some((_, fdom)) = fields.iter().find(|(k, _)| k == &te.tag_field)
+                        && let ExprKind::SetLit(items) = &fdom.kind
+                        && items.len() == 1
+                    {
+                        let tag_opt = match &items[0].kind {
+                            ExprKind::Str(s) => Some(s.as_str()),
+                            ExprKind::Ident(n) => self.env.str_const_ops.get(n).map(String::as_str),
+                            _ => None,
+                        };
+                        if let Some(tag) = tag_opt
+                            && let Some(variant) = te.variants.iter().find(|v| {
+                                v.tla_tag == tag
+                                    && v.fields.len() + 1 == fkeys.len()
+                                    && v.fields.iter().all(|(fk, _)| fkeys.contains(fk.as_str()))
+                            })
+                        {
+                            let ctor = self.env.format_ctor(&te.name, &variant.ctor_name);
+                            let mut binders = Vec::new();
+                            let mut finits = Vec::new();
+                            for (fk, vdom) in fields {
+                                if fk == &te.tag_field {
+                                    continue;
+                                }
+                                let sp_f = to_snake(fk);
+                                let fty = variant.fields.iter().find(|(k, _)| k == fk).map(|(_, t)| t);
+                                if let ExprKind::SetLit(vitems) = &vdom.kind
+                                    && vitems.len() == 1
+                                {
+                                    let val_s = self.emit_expr(&vitems[0], scope, fty);
+                                    finits.push(format!("{sp_f}: {val_s}"));
+                                } else {
+                                    let ds = self.emit_set_value(vdom, scope);
+                                    binders.push(format!("{sp_f} in {ds}"));
+                                    finits.push(sp_f);
+                                }
+                            }
+                            let ctor_expr = if finits.is_empty() {
+                                ctor
+                            } else {
+                                format!("{ctor} {{ {} }}", finits.join(", "))
+                            };
+                            return if binders.is_empty() {
+                                format!("{{{ctor_expr}}}")
+                            } else {
+                                format!("{{{ctor_expr} for {}}}", binders.join(", "))
+                            };
+                        }
+                    }
+                }
+                // Find the struct definition whose field names match `fields`.
                 let sname = match expected {
                     Some(Ty::Set(inner)) => match inner.as_ref() {
                         Ty::Struct(sn) => Some(sn.clone()),
@@ -3537,6 +3652,19 @@ impl<'a> Emitter<'a> {
                 }
             }
             ExprKind::FieldAccess(base, field) => {
+                // `TLCGet("config").mode` / `.worker` / `.depth` (e.g. MCDieHardest).
+                if let ExprKind::Apply { callee, args } = &base.kind
+                    && let ExprKind::Ident(fn_n) = &callee.kind
+                    && fn_n == "TLCGet"
+                    && args.len() == 1
+                    && matches!(&args[0].kind, ExprKind::Str(s) if s == "config")
+                {
+                    return match field.as_str() {
+                        "mode" => "\"bfs\"".into(),
+                        "worker" => "1".into(),
+                        _ => "0".into(),
+                    };
+                }
                 // Check destructured tagged-enum fields first!
                 if let ExprKind::Ident(n) = &base.kind
                     && let Some(fmap) = scope.destructured_fields.get(n)
@@ -3822,6 +3950,19 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::TupleLit(items) => {
                 if items.is_empty() {
+                    if let Some(Ty::Map(kt, vt)) = expected {
+                        let default_v = match vt.as_ref() {
+                            Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Alias(_) => "0".to_string(),
+                            Ty::Bool => "false".to_string(),
+                            Ty::Str => "\"\"".to_string(),
+                            Ty::Option(_) => "None".to_string(),
+                            _ => format!("choose _dv: {} {{ false }}", vt.render()),
+                        };
+                        return format!(
+                            "{{ let _ek: Set<{}> = {{}}; {{ _k -> {default_v} for _k in _ek }} }}",
+                            kt.render()
+                        );
+                    }
                     return "[]".into();
                 }
                 if let Some(Ty::Map(_, vty)) = expected {
@@ -3920,12 +4061,15 @@ impl<'a> Emitter<'a> {
                 sp.clone()
             };
         }
-        // DyadicRationals zero-arg constants `Zero` / `One` when not defined in module.
+        // DyadicRationals zero-arg constants `Zero` / `One` & TLCExt `Trace` when not defined in module.
         if name == "Zero" {
             return "(0, 1)".into();
         }
         if name == "One" {
             return "(1, 1)".into();
+        }
+        if name == "Trace" {
+            return "[]".into();
         }
         to_snake(name)
     }
@@ -4857,6 +5001,26 @@ impl<'a> Emitter<'a> {
             return format!("{{ {l} -> {r} }}");
         }
 
+        if matches!(op, InfixOp::FuncOverride) {
+            let l = self.emit_expr(lhs, scope, expected);
+            let l_recv = wrap_recv(&l, lhs);
+            if let ExprKind::Infix(InfixOp::MapTo, k, v) = &rhs.kind {
+                let (k_exp, v_exp) = match expected {
+                    Some(Ty::Map(kt, vt)) => (Some(kt.as_ref()), Some(vt.as_ref())),
+                    _ => (None, None),
+                };
+                let ks = self.emit_expr(k, scope, k_exp);
+                let vs = self.emit_expr(v, scope, v_exp);
+                return format!("{l_recv}.update({ks}, {vs})");
+            }
+            let r = self.emit_expr(rhs, scope, expected);
+            let r_recv = wrap_recv(&r, rhs);
+            let kvar = fresh_local_name("_k", scope);
+            return format!(
+                "{{ {kvar} -> if {kvar} in {r_recv}.keys() {{ {r_recv}[{kvar}] }} else {{ {l_recv}[{kvar}] }} for {kvar} in {l_recv}.keys() | {r_recv}.keys() }}"
+            );
+        }
+
         let (l_exp, r_exp) = match op {
             InfixOp::And | InfixOp::Or | InfixOp::Implies | InfixOp::Iff => {
                 (Some(Ty::Bool), Some(Ty::Bool))
@@ -5021,9 +5185,30 @@ impl<'a> Emitter<'a> {
                 let res = subst_expr(&pargs[1], &bindings);
                 return self.emit_expr(&res, scope, None);
             }
+            // Inline structurally-polymorphic pure operators (called with distinct `Ty::Struct`
+            // types across call sites, e.g. `hasMatchLink` / `pureChannel` in SDP_Verification)!
+            if self.env.polymorphic_ops.contains(fname)
+                && let Some(&d) = self.defs.get(fname.as_str())
+                && d.params.len() == args.len()
+            {
+                let bindings: HashMap<String, Expr> = d
+                    .params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(p, a)| (p.name.clone(), a.clone()))
+                    .collect();
+                let inlined = subst_expr(&d.body, &bindings);
+                return format!("({})", self.emit_expr(&inlined, scope, None));
+            }
             match fname.as_str() {
                 "IsFiniteSet" if args.len() == 1 => {
                     return "true".into();
+                }
+                "JsonSerialize" | "TLCSet" if args.len() == 2 => {
+                    return "true".into();
+                }
+                "TLCGet" if args.len() == 1 => {
+                    return "0".into();
                 }
                 "PrintT" if args.len() == 1 => {
                     return "true".into();
@@ -6569,6 +6754,13 @@ impl<'a> Emitter<'a> {
                 None
             }
             ExprKind::Postfix(PostfixOp::Prime, inner) => self.guess_expr_ty(inner, scope),
+            ExprKind::Prefix(PrefixOp::Domain, inner) => {
+                match self.guess_expr_ty(inner, scope) {
+                    Some(Ty::Map(k, _)) => Some(Ty::Set(k)),
+                    Some(Ty::Seq(_)) | Some(Ty::Tuple(_)) => Some(Ty::Set(Box::new(Ty::Int))),
+                    _ => None,
+                }
+            }
             ExprKind::Prefix(PrefixOp::Powerset, inner) => {
                 let inner_ty = self.guess_expr_ty(inner, scope).unwrap_or(Ty::Set(Box::new(Ty::Int)));
                 Some(Ty::Set(Box::new(inner_ty)))
@@ -6657,6 +6849,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn is_unused_bare_mv_const(&self, ci: &crate::infer::ConstInfo, used: &HashSet<String>) -> bool {
+        if self.env.str_atom_members.values().any(|(_, mv)| mv == &ci.spock_name) {
+            return false;
+        }
         !used.contains(&ci.tla_name)
             && (self.is_bare_mv_const(ci)
                 || (matches!(ci.ty, Ty::Atom(_)) && ci.model_value.is_some()))

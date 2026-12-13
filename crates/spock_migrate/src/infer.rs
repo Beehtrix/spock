@@ -66,6 +66,7 @@ impl Ty {
             | Ty::TaggedEnum(n)
             | Ty::Sum(n)
             | Ty::Struct(n) => n.clone(),
+            Ty::Range { lo, hi, .. } if lo == "0" && hi == "__zseq__" => "Int".into(),
             Ty::Range { lo, hi, inclusive } => {
                 if *inclusive {
                     format!("{lo}..={hi}")
@@ -82,6 +83,7 @@ impl Ty {
                 format!("({})", inner.join(", "))
             }
             Ty::Temporal => "Temporal".into(),
+            Ty::Unknown(hint) if hint == "empty_seq" => "Int".into(),
             Ty::Unknown(hint) => format!("Int /* TODO: {hint} */"),
         }
     }
@@ -221,6 +223,17 @@ pub struct TypeEnv {
     pub diagnostics: Vec<Diagnostic>,
     /// Map variables whose domain is statically total over their key type `K` (enables `DOMAIN f` -> `K`).
     pub total_maps: HashSet<String>,
+    /// Non-recursive pure operators called with incompatible concrete struct types across call
+    /// sites (structural subtyping, e.g. `hasMatchLink` / `pureChannel` in SDP_Verification):
+    /// inlined at each call site by the emitter.
+    pub polymorphic_ops: HashSet<String>,
+    /// String literals unioned into an `AtomType` set (e.g. `{"ClientRequest"}` in SlushProtocol's
+    /// `ProcSet == SlushQueryProcess \cup SlushLoopProcess \cup {"ClientRequest"}`): maps raw string
+    /// -> `(atom_type_name, spock_const_ident)`.
+    pub str_atom_members: HashMap<String, (String, String)>,
+    /// Zero-arg operators whose body is a single string literal (e.g. `Red == "Red"`,
+    /// `QueryMessageType == "QueryMessageType"` in SlushProtocol): maps op name -> raw string.
+    pub str_const_ops: HashMap<String, String>,
 }
 
 impl TypeEnv {
@@ -274,13 +287,19 @@ impl TypeEnv {
     ) -> Option<(&TaggedEnumDef, &TaggedVariant)> {
         let rec_keys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
         for te in self.tagged_enums.values() {
-            if let Some((_, val)) = fields.iter().find(|(k, _)| k == &te.tag_field)
-                && let ExprKind::Str(tag) = &val.kind
-            {
+            let tag_opt: Option<&str> =
+                fields.iter().find(|(k, _)| k == &te.tag_field).and_then(|(_, val)| {
+                    match &val.kind {
+                        ExprKind::Str(s) => Some(s.as_str()),
+                        ExprKind::Ident(n) => self.str_const_ops.get(n).map(String::as_str),
+                        _ => None,
+                    }
+                });
+            if let Some(tag) = tag_opt {
                 // Prefer exact match on both tag AND payload field set (needed when two
                 // variants share a tag with different payload fields, e.g. VoucherCancel).
                 if let Some(v) = te.variants.iter().find(|v| {
-                    &v.tla_tag == tag
+                    v.tla_tag == tag
                         && v.fields.len() + 1 == rec_keys.len()
                         && v.fields.iter().all(|(fk, _)| rec_keys.contains(fk.as_str()))
                 }) {
@@ -339,11 +358,14 @@ struct Solver {
     next_var: usize,
     subst: HashMap<usize, Ty>,
     pass: usize,
+    /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
+    /// for synthesizing a `TaggedEnum` when they share a string-literal tag field, e.g. EWD998PCal).
+    struct_clashes: Vec<(String, String)>,
 }
 
 impl Solver {
     fn new() -> Self {
-        Self { next_var: 0, subst: HashMap::new(), pass: 0 }
+        Self { next_var: 0, subst: HashMap::new(), pass: 0, struct_clashes: Vec::new() }
     }
 
     fn fresh(&mut self) -> Ty {
@@ -420,13 +442,44 @@ impl Solver {
             (Ty::Option(inner), other) => Ty::Option(Box::new(self.unify(inner, other))),
             (other, Ty::Option(inner)) => Ty::Option(Box::new(self.unify(other, inner))),
             (Ty::TaggedEnum(_), Ty::Struct(_)) => a.clone(),
+            (Ty::Struct(a), Ty::Struct(b)) if a != b => {
+                self.struct_clashes.push((a.clone(), b.clone()));
+                Ty::Struct(a.clone())
+            }
             (Ty::Struct(_), Ty::TaggedEnum(_)) => b.clone(),
             (Ty::Sum(_), _) => a.clone(),
             (_, Ty::Sum(_)) => b.clone(),
             (Ty::Set(x), Ty::Set(y)) => Ty::Set(Box::new(self.unify(x, y))),
+            (Ty::Unknown(u), other) | (other, Ty::Unknown(u)) if u == "empty_seq" => other.clone(),
             (Ty::Seq(x), Ty::Seq(y)) => Ty::Seq(Box::new(self.unify(x, y))),
+            // In TLA+, `<<>>` (`Ty::Seq(Var(_))`) is BOTH the empty sequence AND the empty
+            // function! Never revert a `Map<K, V>` back to `Seq` when unified with `<<>>`.
+            (Ty::Seq(x), Ty::Map(k, y)) | (Ty::Map(k, y), Ty::Seq(x))
+                if matches!(self.resolve_head(x), Ty::Var(_)) =>
+            {
+                let nk = if matches!(k.as_ref(), Ty::Range { lo, hi, .. } if lo == "0" && hi == "__zseq__") {
+                    Ty::Int
+                } else {
+                    (**k).clone()
+                };
+                Ty::Map(Box::new(nk), y.clone())
+            }
             // In TLA+, `[1..n -> T]` is a sequence of length `n`. When unified with `Seq<T>`,
-            // prefer `Seq<T>`!
+            // prefer `Seq<T>`! Conversely, `[0..n-1 -> T]` (0-indexed ZSequences) or non-Int keys
+            // (e.g. `Nodes` when `<<>>` is the empty function in ReachabilityTest) stay `Map<K, T>`.
+            (Ty::Seq(x), Ty::Map(k, y)) | (Ty::Map(k, y), Ty::Seq(x))
+                if matches!(k.as_ref(), Ty::Range { lo, .. } if lo == "0") =>
+            {
+                Ty::Map(Box::new(Ty::Int), Box::new(self.unify(x, y)))
+            }
+            (Ty::Seq(x), Ty::Map(k, y)) | (Ty::Map(k, y), Ty::Seq(x))
+                if matches!(
+                    k.as_ref(),
+                    Ty::Atom(_) | Ty::Enum(_) | Ty::Struct(_) | Ty::Tuple(_) | Ty::Bool | Ty::Str
+                ) =>
+            {
+                Ty::Map(k.clone(), Box::new(self.unify(x, y)))
+            }
             (Ty::Seq(x), Ty::Map(k, y)) | (Ty::Map(k, y), Ty::Seq(x))
                 if matches!(k.as_ref(), Ty::Int | Ty::Var(_) | Ty::Alias(_))
                     || matches!(k.as_ref(), Ty::Range { lo, .. } if lo == "1") =>
@@ -490,14 +543,18 @@ impl Solver {
         // (or `Set<...>` -> `Set<Seq<T>>`) so TLA+ sequences unify cleanly without over-narrowing `Int`/`Set`.
         fn is_type_upgrade(old: &Ty, new: &Ty) -> bool {
             match (old, new) {
+                (Ty::Unknown(_), other) if !matches!(other, Ty::Unknown(_) | Ty::Var(_)) => true,
                 (Ty::Map(..) | Ty::Tuple(..), Ty::Seq(..)) => true,
+                (Ty::Seq(..), Ty::Map(..)) => true,
                 (Ty::Struct(_), Ty::TaggedEnum(_)) => true,
                 (o, Ty::Sum(_)) if !matches!(o, Ty::Sum(_)) => true,
                 (o, Ty::Option(_)) if !matches!(o, Ty::Option(_)) => true,
                 (Ty::Option(o), Ty::Option(n))
                 | (Ty::Set(o), Ty::Set(n))
                 | (Ty::Seq(o), Ty::Seq(n)) => is_type_upgrade(o, n),
-                (Ty::Map(_, v1), Ty::Map(_, v2)) => is_type_upgrade(v1, v2),
+                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                    is_type_upgrade(k1, k2) || is_type_upgrade(v1, v2)
+                }
                 (Ty::Tuple(ts1), Ty::Tuple(ts2)) if ts1.len() == ts2.len() => {
                     ts1.iter().zip(ts2).any(|(a, b)| is_type_upgrade(a, b))
                 }
@@ -536,6 +593,13 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
 
     let defs_by_name: HashMap<String, &OpDef> =
         module.defs.iter().map(|d| (d.name.clone(), d)).collect();
+    for d in &module.defs {
+        if d.params.is_empty()
+            && let ExprKind::Str(s) = &d.body.kind
+        {
+            env.str_const_ops.insert(d.name.clone(), s.clone());
+        }
+    }
     let var_set: HashSet<String> = module.variables.iter().cloned().collect();
 
     // 1. Record `.cfg` overrides (`C <- MCOp`).
@@ -625,6 +689,10 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     //     -> unified `type Person;` + `const CANNIBALS: Set<Person>`, `const MISSIONARIES: Set<Person>`).
     merge_unioned_atom_types(module, cfg, &mut env);
 
+    // 3b2. Collect string literals unioned into an AtomType set (e.g. PlusCal single-process
+    //      `{"ClientRequest"}` in `ProcSet == SlushQueryProcess \cup SlushLoopProcess \cup {"ClientRequest"}`).
+    collect_string_atoms_unioned_with_atoms(module, &mut env);
+
     // 3c. Merge disjoint string-set enums that are unioned in the spec (e.g., SingleLaneBridge's
     //     `CarsRight \cup CarsLeft` -> unified `enum Car` + `const CARS_RIGHT: Set<Car>`).
     merge_unioned_enums(module, &mut env);
@@ -681,6 +749,10 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     }
 
     // 9. Multi-pass constraint propagation over `Init`, actions, invariants, and all defs.
+    // Snapshot `env.vars` and `solver.subst` so if polymorphic structural-subtyping ops are
+    // discovered on pass 0/1, we reset stale monomorphic pass-0 pollution cleanly!
+    let saved_vars = env.vars.clone();
+    let saved_subst = solver.subst.clone();
     for pass in 0..4 {
         solver.pass = pass;
         for def in &module.defs {
@@ -730,6 +802,45 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                 &mut env,
                 &mut solver,
             );
+        }
+        // After pass 0: if two distinct `Ty::Struct`s sharing a tag field (`type`/`kind`/`tag`/
+        // `mtype`) were unified (e.g. `[type |-> "tok", q |-> 0, color |-> "black"]` &
+        // `[type |-> "pl"]` in EWD998PCal), synthesize a `Ty::TaggedEnum` and re-infer cleanly!
+        let mut reset_needed = false;
+        if pass == 0 && !solver.struct_clashes.is_empty() {
+            let clashes = std::mem::take(&mut solver.struct_clashes);
+            if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env) {
+                reset_needed = true;
+            }
+        }
+        // Detect polymorphic struct ops after passes 0 and 1 (fixed point: e.g. pass 0 finds
+        // `pureChannel`, pass 1 then sees `selectNewDataMsg` with `Rec5` and finds `seq2set`!)
+        // so later passes inline them instead of polluting caller signatures.
+        if pass == 0 || pass == 1 {
+            let before = env.polymorphic_ops.len();
+            detect_polymorphic_struct_ops(
+                module,
+                &defs_by_name,
+                &var_set,
+                &op_raw_sigs,
+                &mut env,
+                &mut solver,
+            );
+            if env.polymorphic_ops.len() > before {
+                reset_needed = true;
+            }
+        }
+        if reset_needed {
+            env.vars = saved_vars.clone();
+            solver.subst = saved_subst.clone();
+            for def in &module.defs {
+                if !is_type_invariant_name(&def.name) && !env.set_def_types.contains_key(&def.name) {
+                    let params: Vec<(String, Ty)> =
+                        def.params.iter().map(|p| (p.name.clone(), solver.fresh())).collect();
+                    let ret = solver.fresh();
+                    op_raw_sigs.insert(def.name.clone(), (params, ret));
+                }
+            }
         }
     }
     // Resolve final op_raw_sigs after all passes so `Ty::Var` upgrades propagate transitively!
@@ -798,6 +909,10 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     // (e.g. `EXCEPT !.op = "Free"` in MCInnerSequential, `[type |-> "genesis", ...]` in NanoBlockchain)
     // is registered as a variant of that enum!
     expand_enum_variants_from_struct_uses(module, &mut env);
+
+    // 10c. Detect structurally-polymorphic non-recursive pure operators called with distinct
+    // `Ty::Struct` argument types across call sites (e.g. `hasMatchLink`, `pureChannel` in SDP).
+    detect_polymorphic_struct_ops(module, &defs_by_name, &var_set, &op_raw_sigs, &mut env, &mut solver);
 
     // 11. Detect total maps (initialized over full key type & only updated via EXCEPT).
     detect_total_maps(module, &defs_by_name, &mut env);
@@ -1350,7 +1465,24 @@ fn infer_const_expr_ty(
             Box::new(infer_const_expr_ty(v, defs, env, solver)),
         ),
         ExprKind::Infix(InfixOp::FuncOverride, l, _) => infer_const_expr_ty(l, defs, env, solver),
+        ExprKind::Prefix(PrefixOp::Powerset, inner) => {
+            Ty::Set(Box::new(infer_const_expr_ty(inner, defs, env, solver)))
+        }
+        ExprKind::FuncSet { domain, codomain } => {
+            let dk = match infer_const_expr_ty(domain, defs, env, solver) {
+                Ty::Set(e) => *e,
+                other => other,
+            };
+            let dv = match infer_const_expr_ty(codomain, defs, env, solver) {
+                Ty::Set(e) => *e,
+                other => other,
+            };
+            Ty::Set(Box::new(Ty::Map(Box::new(dk), Box::new(dv))))
+        }
         ExprKind::Ident(s) => {
+            if env.atom_types.contains_key(s) {
+                return Ty::Set(Box::new(Ty::Atom(s.clone())));
+            }
             if let Some(si) = env.sentinels.get(s) {
                 return Ty::Option(Box::new(si.base_ty.clone()));
             }
@@ -1603,6 +1735,14 @@ fn extract_string_set(expr: &Expr, defs: &HashMap<String, &OpDef>) -> Option<Vec
                 ExprKind::SetLit(items) if !items.is_empty() => {
                     for it in items {
                         if let ExprKind::Str(s) = &it.kind {
+                            if !out.contains(s) {
+                                out.push(s.clone());
+                            }
+                        } else if let ExprKind::Ident(n) = &it.kind
+                            && let Some(d) = defs.get(n.as_str())
+                            && d.params.is_empty()
+                            && let ExprKind::Str(s) = &d.body.kind
+                        {
                             if !out.contains(s) {
                                 out.push(s.clone());
                             }
@@ -1890,6 +2030,9 @@ fn type_from_set_expr(
                     }
                     return Ty::Enum(ename);
                 }
+                if strs.len() == 1 {
+                    return Ty::Str;
+                }
                 let ename = to_pascal(hint_name);
                 let variants = strs.into_iter().map(|s| (s.clone(), to_variant_name(&s))).collect();
                 env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
@@ -1905,7 +2048,7 @@ fn type_from_set_expr(
                     .collect();
                 let min = *ints.iter().min().unwrap();
                 let max = *ints.iter().max().unwrap();
-                if (max - min + 1) as usize == ints.len() {
+                if ints.len() >= 2 && (max - min + 1) as usize == ints.len() {
                     return Ty::Range { lo: min.to_string(), hi: max.to_string(), inclusive: true };
                 }
                 return Ty::Int;
@@ -1918,6 +2061,24 @@ fn type_from_set_expr(
             solver.fresh()
         }
         ExprKind::RecordSet(fields) => {
+            // If this RecordSet matches a variant of an existing `TaggedEnum` (e.g.
+            // `TerminationMessage == [type : {TerminationMessageType}, pid : SlushLoopProcess]`
+            // which is an arm of `Message` in SlushProtocol!), return `Ty::TaggedEnum` instead of
+            // creating a duplicate `Rec*` struct!
+            let rec_keys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+            for te in env.tagged_enums.values() {
+                if let Some((_, fdom)) = fields.iter().find(|(k, _)| k == &te.tag_field)
+                    && let Some(tags) = extract_string_set(fdom, defs)
+                    && tags.len() == 1
+                    && te.variants.iter().any(|v| {
+                        v.tla_tag == tags[0]
+                            && v.fields.len() + 1 == rec_keys.len()
+                            && v.fields.iter().all(|(fk, _)| rec_keys.contains(fk.as_str()))
+                    })
+                {
+                    return Ty::TaggedEnum(te.name.clone());
+                }
+            }
             let mut sfields = Vec::new();
             for (fname, fset) in fields {
                 let fty = type_from_set_expr(fset, fname, defs, env, solver);
@@ -2133,6 +2294,9 @@ fn infer_expr(
         ExprKind::Bool(_) => Ty::Bool,
         ExprKind::Int(_) => Ty::Int,
         ExprKind::Str(s) => {
+            if let Some((at_name, _)) = env.str_atom_members.get(s) {
+                return Ty::Atom(at_name.clone());
+            }
             if let Some((ename, _)) = env.resolve_enum_lit(s, None) {
                 Ty::Enum(ename)
             } else {
@@ -2192,18 +2356,31 @@ fn infer_expr(
                     Ty::Int
                 }
                 PrefixOp::Domain => {
-                    let k = solver.fresh();
-                    let v = solver.fresh();
-                    solver.unify(&rt, &Ty::Map(Box::new(k.clone()), Box::new(v)));
-                    Ty::Set(Box::new(solver.resolve(&k)))
+                    let r_res = solver.resolve(&rt);
+                    if let Ty::Tuple(ref ts) = r_res
+                        && ts.len() >= 3
+                        && ts.iter().all(|x| x == &ts[0])
+                    {
+                        solver.unify(&rt, &Ty::Seq(Box::new(ts[0].clone())));
+                        Ty::Set(Box::new(Ty::Int))
+                    } else {
+                        let k = solver.fresh();
+                        let v = solver.fresh();
+                        solver.unify(&rt, &Ty::Map(Box::new(k.clone()), Box::new(v)));
+                        Ty::Set(Box::new(solver.resolve(&k)))
+                    }
                 }
                 PrefixOp::Powerset => Ty::Set(Box::new(rt)),
                 PrefixOp::Union => {
                     // Detect bounded-sequence union: `UNION { [1..n -> S] : n \in lo..hi }` -> `Set<Seq<ElemTy>>`!
+                    // Keep 0-indexed `[0..n -> S]` (ZSequences) as `Set<Map<Int, ElemTy>>`.
                     if let ExprKind::SetMap { expr: body, bounds } = &rhs.kind
                         && bounds.len() == 1
                         && let ExprKind::FuncSet { domain, codomain } = &body.kind
-                        && matches!(domain.kind, ExprKind::Infix(InfixOp::Range, _, _))
+                        && matches!(
+                            &domain.kind,
+                            ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(1))
+                        )
                     {
                         let cod_ty = infer_expr(codomain, locals, defs, op_sigs, var_set, env, solver);
                         let elem = solver.fresh();
@@ -2520,7 +2697,9 @@ fn infer_expr(
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
                     }
-                    "IsFiniteSet" | "PrintT" | "IsDyadicRational" => return Ty::Bool,
+                    "IsFiniteSet" | "PrintT" | "IsDyadicRational" | "JsonSerialize" | "TLCSet" => {
+                        return Ty::Bool;
+                    }
                     "Print" if arg_tys.len() == 2 => return arg_tys[1].clone(),
                     "Half" if arg_tys.len() == 1 => {
                         let dr = Ty::Tuple(vec![Ty::Int, Ty::Int]);
@@ -2543,8 +2722,31 @@ fn infer_expr(
                         return arg_tys[1].clone();
                     }
                     _ => {
-                        let eff_name = env.cfg_overrides.get(fname).unwrap_or(fname);
-                        if let Some((params, ret)) = op_sigs.get(eff_name) {
+                        let eff_name = env.cfg_overrides.get(fname).unwrap_or(fname).clone();
+                        // For polymorphic structural-subtyping helpers (`pureChannel`, `seq2set`,
+                        // `hasMatchLink`), inline with the actual argument types rather than
+                        // unifying into one monomorphic signature!
+                        if env.polymorphic_ops.contains(&eff_name)
+                            && let Some(d) = defs.get(&eff_name)
+                            && d.params.len() == args.len()
+                        {
+                            let mut poly_locals: HashMap<String, Ty> = d
+                                .params
+                                .iter()
+                                .zip(arg_tys.iter())
+                                .map(|(p, at)| (p.name.clone(), at.clone()))
+                                .collect();
+                            return infer_expr(
+                                &d.body,
+                                &mut poly_locals,
+                                defs,
+                                op_sigs,
+                                var_set,
+                                env,
+                                solver,
+                            );
+                        }
+                        if let Some((params, ret)) = op_sigs.get(&eff_name) {
                             for ((_, pt), at) in params.iter().zip(&arg_tys) {
                                 solver.unify(pt, at);
                             }
@@ -2661,8 +2863,23 @@ fn infer_expr(
             Ty::Map(Box::new(kty), Box::new(vt))
         }
         ExprKind::FuncSet { domain, codomain } => {
-            let k = type_from_set_expr(domain, "key", defs, env, solver);
-            let v = type_from_set_expr(codomain, "val", defs, env, solver);
+            let k = if matches!(
+                &domain.kind,
+                ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(0))
+            ) {
+                Ty::Range { lo: "0".into(), hi: "__zseq__".into(), inclusive: true }
+            } else {
+                type_from_set_expr(domain, "key", defs, env, solver)
+            };
+            let v = if let ExprKind::Ident(p) = &codomain.kind
+                && let Some(lt) = locals.get(p)
+            {
+                let elem = solver.fresh();
+                solver.unify(lt, &Ty::Set(Box::new(elem.clone())));
+                solver.resolve(&elem)
+            } else {
+                type_from_set_expr(codomain, "val", defs, env, solver)
+            };
             Ty::Set(Box::new(Ty::Map(Box::new(k), Box::new(v))))
         }
         ExprKind::FuncApply { base, args } => {
@@ -4628,4 +4845,511 @@ fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) 
             ed.variants.push((raw, vname));
         }
     }
+}
+
+type OpRawSigs = HashMap<String, (Vec<(String, Ty)>, Ty)>;
+
+fn detect_polymorphic_struct_ops(
+    module: &TlaModule,
+    defs_by_name: &HashMap<String, &OpDef>,
+    var_set: &HashSet<String>,
+    op_raw_sigs: &OpRawSigs,
+    env: &mut TypeEnv,
+    solver: &mut Solver,
+) {
+    fn extract_struct_name(ty: &Ty) -> Option<String> {
+        match ty {
+            Ty::Struct(s) => Some(s.clone()),
+            Ty::Set(t) | Ty::Seq(t) | Ty::Option(t) => extract_struct_name(t),
+            Ty::Map(_, v) => extract_struct_name(v),
+            _ => None,
+        }
+    }
+    let mut seen: HashMap<(String, usize), HashSet<String>> = HashMap::new();
+    #[allow(clippy::too_many_arguments)]
+    fn walk_calls(
+        expr: &Expr,
+        locals: &mut HashMap<String, Ty>,
+        defs: &HashMap<String, &OpDef>,
+        var_set: &HashSet<String>,
+        op_sigs: &OpRawSigs,
+        env: &mut TypeEnv,
+        solver: &mut Solver,
+        seen: &mut HashMap<(String, usize), HashSet<String>>,
+    ) {
+        match &expr.kind {
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(fname) = &callee.kind
+                    && let Some(d) = defs.get(fname)
+                    && !d.is_recursive
+                    && !d.params.is_empty()
+                {
+                    for (i, a) in args.iter().enumerate() {
+                        let at = infer_expr(a, locals, defs, op_sigs, var_set, env, solver);
+                        let resolved = solver.resolve(&at);
+                        if let Some(sn) = extract_struct_name(&resolved) {
+                            seen.entry((fname.clone(), i)).or_default().insert(sn);
+                        }
+                    }
+                }
+                for a in args {
+                    walk_calls(a, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+            }
+            ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) | ExprKind::FieldAccess(e, _) => {
+                walk_calls(e, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::Infix(_, a, b) => {
+                walk_calls(a, locals, defs, var_set, op_sigs, env, solver, seen);
+                walk_calls(b, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::ConjList(xs)
+            | ExprKind::DisjList(xs)
+            | ExprKind::SetLit(xs)
+            | ExprKind::TupleLit(xs) => {
+                for x in xs {
+                    walk_calls(x, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+            }
+            ExprKind::FuncApply { base, args } => {
+                walk_calls(base, locals, defs, var_set, op_sigs, env, solver, seen);
+                for a in args {
+                    walk_calls(a, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+            }
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::SetMap { bounds, expr: body }
+            | ExprKind::FuncLit { bounds, body } => {
+                for b in bounds {
+                    walk_calls(&b.domain, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+                walk_calls(body, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::UnboundedQuant { body, .. } => {
+                walk_calls(body, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::SetFilter { bound, filter } => {
+                walk_calls(&bound.domain, locals, defs, var_set, op_sigs, env, solver, seen);
+                walk_calls(filter, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                if let Some(d) = domain {
+                    walk_calls(d, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+                walk_calls(body, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                walk_calls(cond, locals, defs, var_set, op_sigs, env, solver, seen);
+                walk_calls(then_br, locals, defs, var_set, op_sigs, env, solver, seen);
+                walk_calls(else_br, locals, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::Case { arms, other } => {
+                for (g, v) in arms {
+                    walk_calls(g, locals, defs, var_set, op_sigs, env, solver, seen);
+                    walk_calls(v, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+                if let Some(o) = other {
+                    walk_calls(o, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+            }
+            ExprKind::Let { defs: lds, body } => {
+                let mut inner = locals.clone();
+                for d in lds {
+                    walk_calls(&d.body, &mut inner, defs, var_set, op_sigs, env, solver, seen);
+                    if d.params.is_empty() {
+                        let dt = infer_expr(&d.body, &mut inner, defs, op_sigs, var_set, env, solver);
+                        inner.insert(d.name.clone(), dt);
+                    }
+                }
+                walk_calls(body, &mut inner, defs, var_set, op_sigs, env, solver, seen);
+            }
+            ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+                for (_, v) in fs {
+                    walk_calls(v, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+            }
+            ExprKind::Except { base, updates } => {
+                walk_calls(base, locals, defs, var_set, op_sigs, env, solver, seen);
+                for u in updates {
+                    walk_calls(&u.value, locals, defs, var_set, op_sigs, env, solver, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    for d in &module.defs {
+        let mut locals: HashMap<String, Ty> = op_raw_sigs
+            .get(&d.name)
+            .map(|(ps, _)| ps.iter().map(|(n, t)| (n.clone(), solver.resolve(t))).collect())
+            .unwrap_or_default();
+        walk_calls(&d.body, &mut locals, defs_by_name, var_set, op_raw_sigs, env, solver, &mut seen);
+    }
+    for ((fname, _), structs) in seen {
+        if structs.len() >= 2
+            && let Some(d) = defs_by_name.get(&fname)
+            && !crate::action::expr_has_prime(&d.body)
+        {
+            let mut ids = HashSet::new();
+            crate::action::free_idents(&d.body, &mut ids);
+            // Never mark self- or mutually-recursive ops (e.g. `TLC/TestGraphs`) polymorphic!
+            let is_rec = ids.contains(&fname)
+                || ids.iter().any(|cal| {
+                    defs_by_name.get(cal).is_some_and(|cd| {
+                        let mut cids = HashSet::new();
+                        crate::action::free_idents(&cd.body, &mut cids);
+                        cids.contains(&fname)
+                    })
+                });
+            if !is_rec {
+                env.polymorphic_ops.insert(fname);
+            }
+        }
+    }
+    // Also mark generic 1-param pure container helpers (e.g. `Seq2Set(s) == {s[i] : i \in 1..Len(s)}`)
+    // as polymorphic when the spec has >= 2 distinct struct types so calling `Seq2Set` from two
+    // different struct-typed helpers doesn't pollute one helper's struct type into the other!
+    if env.structs.len() >= 2 {
+        fn has_concrete_struct_or_field(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::RecordLit(_) | ExprKind::RecordSet(_) | ExprKind::FieldAccess(_, _) => {
+                    true
+                }
+                ExprKind::Prefix(_, x) | ExprKind::Postfix(_, x) => has_concrete_struct_or_field(x),
+                ExprKind::Infix(_, a, b) => {
+                    has_concrete_struct_or_field(a) || has_concrete_struct_or_field(b)
+                }
+                ExprKind::Apply { callee, args } => {
+                    has_concrete_struct_or_field(callee)
+                        || args.iter().any(has_concrete_struct_or_field)
+                }
+                ExprKind::FuncApply { base, args } => {
+                    has_concrete_struct_or_field(base)
+                        || args.iter().any(has_concrete_struct_or_field)
+                }
+                ExprKind::SetMap { bounds, expr } | ExprKind::Quant { bounds, body: expr, .. } => {
+                    bounds.iter().any(|b| has_concrete_struct_or_field(&b.domain))
+                        || has_concrete_struct_or_field(expr)
+                }
+                ExprKind::SetFilter { bound, filter } => {
+                    has_concrete_struct_or_field(&bound.domain)
+                        || has_concrete_struct_or_field(filter)
+                }
+                _ => false,
+            }
+        }
+        for d in &module.defs {
+            if d.params.len() == 1
+                && !d.is_recursive
+                && !crate::action::expr_has_prime(&d.body)
+                && !has_concrete_struct_or_field(&d.body)
+                && let Some((ps, ret)) = op_raw_sigs.get(&d.name)
+                && extract_struct_name(&solver.resolve(ret)).is_some()
+                && ps.iter().any(|(_, pt)| extract_struct_name(&solver.resolve(pt)).is_some())
+            {
+                let mut ids = HashSet::new();
+                crate::action::free_idents(&d.body, &mut ids);
+                if !ids.contains(&d.name) {
+                    env.polymorphic_ops.insert(d.name.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Detect string literals unioned with an `AtomType` set (e.g. PlusCal single-process
+/// `{"ClientRequest"}` in `ProcSet == (SlushQueryProcess) \cup (SlushLoopProcess) \cup {"ClientRequest"}`)
+/// and register them as atom members of that `AtomType`!
+fn collect_string_atoms_unioned_with_atoms(module: &TlaModule, env: &mut TypeEnv) {
+    fn atom_type_of_expr(e: &Expr, env: &TypeEnv) -> Option<String> {
+        match &e.kind {
+            ExprKind::Ident(n) => {
+                if env.atom_types.contains_key(n) {
+                    return Some(n.clone());
+                }
+                if let Some(c) = env.consts.get(n)
+                    && let Ty::Set(inner) = &c.ty
+                    && let Ty::Atom(at) = inner.as_ref()
+                {
+                    return Some(at.clone());
+                }
+                None
+            }
+            ExprKind::Infix(InfixOp::Cup, a, b) => {
+                atom_type_of_expr(a, env).or_else(|| atom_type_of_expr(b, env))
+            }
+            _ => None,
+        }
+    }
+    fn collect_unioned_strs(e: &Expr, env: &TypeEnv, out: &mut Vec<(String, String)>) {
+        match &e.kind {
+            ExprKind::Infix(InfixOp::Cup, a, b) => {
+                if let Some(at) = atom_type_of_expr(a, env)
+                    && let ExprKind::SetLit(items) = &b.kind
+                    && !items.is_empty()
+                    && items.iter().all(|it| matches!(it.kind, ExprKind::Str(_)))
+                {
+                    for it in items {
+                        if let ExprKind::Str(s) = &it.kind {
+                            out.push((at.clone(), s.clone()));
+                        }
+                    }
+                } else if let Some(at) = atom_type_of_expr(b, env)
+                    && let ExprKind::SetLit(items) = &a.kind
+                    && !items.is_empty()
+                    && items.iter().all(|it| matches!(it.kind, ExprKind::Str(_)))
+                {
+                    for it in items {
+                        if let ExprKind::Str(s) = &it.kind {
+                            out.push((at.clone(), s.clone()));
+                        }
+                    }
+                }
+                collect_unioned_strs(a, env, out);
+                collect_unioned_strs(b, env, out);
+            }
+            ExprKind::Prefix(_, x) | ExprKind::Postfix(_, x) | ExprKind::FieldAccess(x, _) => {
+                collect_unioned_strs(x, env, out);
+            }
+            ExprKind::Infix(_, a, b) => {
+                collect_unioned_strs(a, env, out);
+                collect_unioned_strs(b, env, out);
+            }
+            ExprKind::ConjList(xs)
+            | ExprKind::DisjList(xs)
+            | ExprKind::SetLit(xs)
+            | ExprKind::TupleLit(xs) => {
+                for x in xs {
+                    collect_unioned_strs(x, env, out);
+                }
+            }
+            ExprKind::Let { defs, body } => {
+                for d in defs {
+                    collect_unioned_strs(&d.body, env, out);
+                }
+                collect_unioned_strs(body, env, out);
+            }
+            _ => {}
+        }
+    }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for d in &module.defs {
+        collect_unioned_strs(&d.body, env, &mut found);
+    }
+    for (at_name, raw_str) in found {
+        if env.str_atom_members.contains_key(&raw_str) {
+            continue;
+        }
+        let const_name = raw_str.to_ascii_uppercase();
+        let mv_ident = format!("{}_atom", raw_str.to_ascii_lowercase());
+        if let Some(at) = env.atom_types.get_mut(&at_name) {
+            if !at.model_atoms.contains(&mv_ident) {
+                at.model_atoms.push(mv_ident.clone());
+            }
+            let at_spock = at.spock_name.clone();
+            env.consts.insert(
+                const_name.clone(),
+                ConstInfo {
+                    tla_name: const_name.clone(),
+                    spock_name: const_name.clone(),
+                    ty: Ty::Atom(at_spock.clone()),
+                    derived_expr: None,
+                    model_value: Some(mv_ident),
+                },
+            );
+            env.str_atom_members.insert(raw_str, (at_spock, const_name));
+        }
+    }
+}
+
+/// Synthesize a `TaggedEnum` when two or more distinct `Ty::Struct` types sharing a tag field
+/// (`type`, `kind`, `tag`, `mtype`, `op`) are unified (e.g. `[type |-> "tok", q |-> 0, color |-> "black"]`
+/// and `[type |-> "pl"]` in `EWD998PCal` without an explicit `TypeOK` record-set union!).
+fn synthesize_tagged_enums_from_clashes(
+    module: &TlaModule,
+    clashes: &[(String, String)],
+    env: &mut TypeEnv,
+) -> bool {
+    let mut rec_tags: HashMap<(Vec<String>, String), BTreeSet<String>> = HashMap::new();
+    fn walk_rec_lits(e: &Expr, out: &mut HashMap<(Vec<String>, String), BTreeSet<String>>) {
+        match &e.kind {
+            ExprKind::RecordLit(fs) => {
+                let mut fnames: Vec<String> = fs.iter().map(|(k, _)| k.clone()).collect();
+                fnames.sort();
+                for (k, v) in fs {
+                    if let ExprKind::Str(sv) = &v.kind {
+                        out.entry((fnames.clone(), k.clone())).or_default().insert(sv.clone());
+                    }
+                    walk_rec_lits(v, out);
+                }
+            }
+            ExprKind::Prefix(_, x) | ExprKind::Postfix(_, x) | ExprKind::FieldAccess(x, _) => {
+                walk_rec_lits(x, out);
+            }
+            ExprKind::Infix(_, a, b) => {
+                walk_rec_lits(a, out);
+                walk_rec_lits(b, out);
+            }
+            ExprKind::Apply { callee, args } => {
+                walk_rec_lits(callee, out);
+                for a in args {
+                    walk_rec_lits(a, out);
+                }
+            }
+            ExprKind::FuncApply { base, args } => {
+                walk_rec_lits(base, out);
+                for a in args {
+                    walk_rec_lits(a, out);
+                }
+            }
+            ExprKind::ConjList(xs)
+            | ExprKind::DisjList(xs)
+            | ExprKind::SetLit(xs)
+            | ExprKind::TupleLit(xs) => {
+                for x in xs {
+                    walk_rec_lits(x, out);
+                }
+            }
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::SetMap { bounds, expr: body }
+            | ExprKind::FuncLit { bounds, body } => {
+                for b in bounds {
+                    walk_rec_lits(&b.domain, out);
+                }
+                walk_rec_lits(body, out);
+            }
+            ExprKind::SetFilter { bound, filter } => {
+                walk_rec_lits(&bound.domain, out);
+                walk_rec_lits(filter, out);
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                if let Some(d) = domain {
+                    walk_rec_lits(d, out);
+                }
+                walk_rec_lits(body, out);
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                walk_rec_lits(cond, out);
+                walk_rec_lits(then_br, out);
+                walk_rec_lits(else_br, out);
+            }
+            ExprKind::Case { arms, other } => {
+                for (g, v) in arms {
+                    walk_rec_lits(g, out);
+                    walk_rec_lits(v, out);
+                }
+                if let Some(o) = other {
+                    walk_rec_lits(o, out);
+                }
+            }
+            ExprKind::Let { defs, body } => {
+                for d in defs {
+                    walk_rec_lits(&d.body, out);
+                }
+                walk_rec_lits(body, out);
+            }
+            ExprKind::Except { base, updates } => {
+                walk_rec_lits(base, out);
+                for u in updates {
+                    walk_rec_lits(&u.value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for d in &module.defs {
+        walk_rec_lits(&d.body, &mut rec_tags);
+    }
+
+    let mut adj: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for (a, b) in clashes {
+        adj.entry(a.clone()).or_default().insert(b.clone());
+        adj.entry(b.clone()).or_default().insert(a.clone());
+    }
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut synthesized = false;
+    let keys: Vec<String> = adj.keys().cloned().collect();
+    for start in keys {
+        if !visited.insert(start.clone()) {
+            continue;
+        }
+        let mut comp = vec![start.clone()];
+        let mut q = vec![start];
+        while let Some(u) = q.pop() {
+            if let Some(ns) = adj.get(&u) {
+                for v in ns {
+                    if visited.insert(v.clone()) {
+                        comp.push(v.clone());
+                        q.push(v.clone());
+                    }
+                }
+            }
+        }
+        if comp.len() < 2 {
+            continue;
+        }
+        let tag_candidates = ["type", "kind", "tag", "mtype", "op"];
+        let mut chosen_tag: Option<String> = None;
+        for cand in tag_candidates {
+            let mut all_ok = true;
+            let mut seen_tags: HashSet<String> = HashSet::new();
+            for sn in &comp {
+                let Some(sd) = env.structs.get(sn) else {
+                    all_ok = false;
+                    break;
+                };
+                let mut fnames: Vec<String> = sd.fields.iter().map(|(k, _)| k.clone()).collect();
+                fnames.sort();
+                let Some(tags) = rec_tags.get(&(fnames, cand.to_string())) else {
+                    all_ok = false;
+                    break;
+                };
+                if tags.is_empty() || tags.iter().any(|t| !seen_tags.insert(t.clone())) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                chosen_tag = Some(cand.to_string());
+                break;
+            }
+        }
+        let Some(tag_field) = chosen_tag else {
+            continue;
+        };
+        let mut variants: Vec<TaggedVariant> = Vec::new();
+        for sn in &comp {
+            let sd = env.structs.get(sn).unwrap();
+            let mut fnames: Vec<String> = sd.fields.iter().map(|(k, _)| k.clone()).collect();
+            fnames.sort();
+            let tags = rec_tags.get(&(fnames, tag_field.clone())).unwrap();
+            let payload_fields: Vec<(String, Ty)> =
+                sd.fields.iter().filter(|(k, _)| k != &tag_field).cloned().collect();
+            for t in tags {
+                variants.push(TaggedVariant {
+                    ctor_name: to_variant_name(t),
+                    tla_tag: t.clone(),
+                    fields: payload_fields.clone(),
+                });
+            }
+        }
+        let mut tname = "Msg".to_string();
+        let mut idx = 2;
+        while env.tagged_enums.contains_key(&tname)
+            || env.structs.contains_key(&tname)
+            || env.enums.contains_key(&tname)
+            || env.atom_types.contains_key(&tname)
+        {
+            tname = format!("Msg{idx}");
+            idx += 1;
+        }
+        env.tagged_enums.insert(
+            tname.clone(),
+            TaggedEnumDef { name: tname, tag_field, variants },
+        );
+        for sn in &comp {
+            env.structs.remove(sn);
+        }
+        synthesized = true;
+    }
+    synthesized
 }
