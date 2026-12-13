@@ -27,9 +27,37 @@ impl SpecFile {
 }
 
 pub(crate) fn default_files() -> Result<Vec<SpecFile>, String> {
+    let root = Path::new(DEFAULT_DIR);
+    match fs::metadata(root) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "`./{DEFAULT_DIR}` exists, but is not a directory\n  \
+                 hint: pass it explicitly (e.g. `spock {DEFAULT_DIR}`) or place specs in a `./{DEFAULT_DIR}/` directory"
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_default_dir_message());
+        }
+        Err(err) => return Err(format!("{}: {err}", root.display())),
+        Ok(_) => {}
+    }
     let mut found = Found::default();
-    found.directory(Path::new(DEFAULT_DIR))?;
+    found.directory(root)?;
     Ok(found.files)
+}
+
+fn missing_default_dir_message() -> String {
+    let mut msg = format!("We looked for specs in ./{DEFAULT_DIR} but could not find any.");
+    if Path::new("specs").is_dir() {
+        msg.push_str(
+            "\n  hint: found ./specs — run `spock check specs/`, or run `spock init` to initialize this project",
+        );
+    } else {
+        msg.push_str(
+            "\n  hint: run `spock init` to initialize this project, or pass a path with `spock check <path>`",
+        );
+    }
+    msg
 }
 
 /// The files under `roots`, in the order given, each directory's files sorted by path. A file
