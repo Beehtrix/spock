@@ -117,6 +117,7 @@ fn dead_arm(
                  this model's settings switch it off"
             ),
             location,
+            span: Some(arm.decision),
             fix: "nothing, if this model is meant to leave it out; otherwise change the \
                   model's constants"
                 .into(),
@@ -135,6 +136,7 @@ fn dead_arm(
              through it, so the code there never runs and its implementation goes untested"
         ),
         location,
+        span: Some(arm.decision),
         fix: "find what keeps the decision one way (an input `next` never offers, a value \
               that can't arise) and widen the model, or remove the arm if it can't happen"
             .into(),

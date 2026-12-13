@@ -69,6 +69,9 @@ pub struct Lint {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
+    /// Byte span in the file named by `location` (or the model's span), for editor/LSP ranges.
+    #[serde(skip)]
+    pub span: Option<Span>,
     pub fix: String,
     pub verify: String,
     pub breaks: Vec<String>,
@@ -255,6 +258,7 @@ fn symmetry_choose(
         class: "soundness",
         message,
         location,
+        span: Some(breaker.span),
         fix,
         verify,
         breaks: Vec::new(),
@@ -296,6 +300,7 @@ fn undeclared(program: &Program, candidate: &symmetry::Candidate, measure: Optio
             candidate.atoms
         ),
         location: None,
+        span: Some(program.model.span),
         fix: format!(
             "add `symmetry = [{}];` to a sibling model, `model {model}_sym {{ ..{model}; \
              symmetry = [{}]; }}`, and keep {model} for commands that refuse a symmetry",
@@ -342,6 +347,7 @@ fn inert_symmetry(
             if inert.atoms == 1 { "" } else { "s" }
         ),
         location: None,
+        span: Some(program.model.span),
         fix,
         verify: format!(
             "`spock check` of {model} finds the same distinct states with and without {ty} in \
@@ -425,7 +431,7 @@ fn coverage_lints(spec: &str, source: &str, program: &Program, budget: u64) -> V
                 if let Some(measured) = models.deletable(action, &location, goal.part.is_some()) {
                     let condition = span_text(spec, source, program, goal.span)
                         .unwrap_or_else(|| "?".to_string());
-                    lints.push(redundant_guard(&condition, location, action, measured));
+                    lints.push(redundant_guard(&condition, location, goal.span, action, measured));
                 }
             }
         }
@@ -461,6 +467,7 @@ fn note(code: &'static str, message: String, fix: String) -> Lint {
         class: "coverage",
         message,
         location: None,
+        span: None,
         fix,
         verify: String::new(),
         breaks: Vec::new(),
@@ -469,11 +476,8 @@ fn note(code: &'static str, message: String, fix: String) -> Lint {
 }
 
 fn dead_action(spec: &str, source: &str, program: &Program, name: &str, constrained: bool) -> Lint {
-    let location = program
-        .actions
-        .iter()
-        .find(|a| a.name == name)
-        .and_then(|a| span_location(spec, source, program, a.span));
+    let action_span = program.actions.iter().find(|a| a.name == name).map(|a| a.span);
+    let location = action_span.and_then(|span| span_location(spec, source, program, span));
     let within = if constrained { " within the model's constraints" } else { "" };
     Lint {
         code: "dead-action",
@@ -484,6 +488,7 @@ fn dead_action(spec: &str, source: &str, program: &Program, name: &str, constrai
              it and the invariants never see its steps"
         ),
         location,
+        span: action_span,
         fix: format!(
             "find the guard or the initial state that keeps {name} off, and fix it, or drop \
              {name} from `next` if the model is meant not to take it"
@@ -494,7 +499,13 @@ fn dead_action(spec: &str, source: &str, program: &Program, name: &str, constrai
     }
 }
 
-fn redundant_guard(condition: &str, location: Location, action: &str, measured: Value) -> Lint {
+fn redundant_guard(
+    condition: &str,
+    location: Location,
+    span: Span,
+    action: &str,
+    measured: Value,
+) -> Lint {
     let condition = condition.split_whitespace().collect::<Vec<_>>().join(" ");
     Lint {
         code: "redundant-guard",
@@ -506,6 +517,7 @@ fn redundant_guard(condition: &str, location: Location, action: &str, measured: 
              adds no behavior and no refusal test"
         ),
         location: Some(location),
+        span: Some(span),
         fix: format!(
             "remove `{condition}` from {action}, or keep it as documentation; if it should \
              matter, find the input that ought to reach it and let `next` offer it"
