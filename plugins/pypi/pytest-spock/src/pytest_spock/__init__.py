@@ -31,6 +31,7 @@ from spock_trace import (
     strip_action_prefix,
 )
 
+from . import dst
 from .plugin import SpockFixture, SpockTraceHelper
 
 __all__ = [
@@ -55,6 +56,7 @@ __all__ = [
     "current_recorder",
     "drive_object",
     "drive_stdio",
+    "dst",
     "emit_init",
     "emit_observe",
     "emit_step",

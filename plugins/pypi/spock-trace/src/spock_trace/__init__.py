@@ -1,5 +1,6 @@
 """Zero-dependency trace recorder, logging bridge, and `spock trace` verifier."""
 
+from . import dst
 from .coverage import CoverageResult, CoverageTracker
 from .drive import DriveContext, drive_object, drive_stdio, strip_action_prefix
 from .recorder import (
@@ -47,6 +48,7 @@ __all__ = [
     "current_recorder",
     "drive_object",
     "drive_stdio",
+    "dst",
     "emit_init",
     "emit_observe",
     "emit_step",

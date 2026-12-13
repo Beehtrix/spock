@@ -72,7 +72,9 @@ def test_with_explicit_recorder(spock):
 - `loggers=["pkg.mod"]` — attach `SpockLogHandler` to named loggers and restore levels on teardown
 - `log_mapper=fn` — map human-prose `logging.LogRecord`s into `("init", state)`, `("step", action, state)`, `("observe", state)`, or `None`
 
-## Example
+## Examples
+
+### 1. Pytest trace conformance (`examples/stock_ledger`)
 
 See [`examples/stock_ledger`](examples/stock_ledger/) for a standalone runnable project with both passing and intentionally failing tests:
 
@@ -80,4 +82,16 @@ See [`examples/stock_ledger`](examples/stock_ledger/) for a standalone runnable 
 cd examples/stock_ledger
 uv run pytest -v
 SPOCK_FAILING_EXAMPLES=1 uv run pytest -v tests/test_failing_examples.py
+```
+
+### 2. Deterministic Simulation Testing (`pytest_spock.dst` + `examples/dst_wal_cache`)
+
+`pytest_spock.dst` re-exports the full zero-dependency DST SDK from `spock_trace.dst` (`Ctl`, `WarmLoop`, `Rng`, `Emitter`, `Spy`, `Barrier`).
+
+See [`examples/dst_wal_cache`](examples/dst_wal_cache/) for a complete end-to-end WASI Python DST example exercising real `sqlite3`, a CRC32 POSIX VFS WAL, `time.sleep` virtual time-warp, `Ctl` fault injection (`vfs_power_loss`, `vfs_corrupt_file`, `vfs_set_max_bytes`, `time_jump_wall_ms`), `Spy`, and `WarmLoop`:
+
+```sh
+cd examples/dst_wal_cache
+spock test
+spock test --filter python_wal_cache_dst --seed 7
 ```

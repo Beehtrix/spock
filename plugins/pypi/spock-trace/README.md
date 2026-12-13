@@ -77,3 +77,27 @@ assert_conforms(trace, "spec/stock_ledger.spock", model="conserved")
 - `loggers=["my.service"]` — attach `SpockLogHandler` to existing named loggers and automatically restore levels on exit
 - `log_mapper=fn` — translate human-prose `logging.LogRecord`s into `("init", state)`, `("step", action, state)`, `("observe", state)`, or `None`
 - `coverage=tracker` — accumulate suite-wide coverage across multiple runs
+
+## Deterministic Simulation Testing (`spock_trace.dst`)
+
+Pure-Python DST guest SDK for harnesses running under `spock-dst-wasm` (`spock test` with `mode = dst; runtime = wasm`) or natively in Python:
+
+- `Ctl` — context-manager client for `/dev/spock_ctl` (`vfs_power_loss`, `vfs_inject_write_err`, `vfs_inject_torn_write`, `vfs_set_max_bytes`, `vfs_corrupt_file`, `vfs_stats`, `time_now`, `time_advance_ms`, `time_jump_wall_ms`, `net_partition`, `net_heal`, `faults_chaos`, `faults_clear`, `trace_enable`, `trace_read`, `snapshot_save`, `snapshot_restore`)
+- `WarmLoop` — `--warm` loop over `/dev/spock_seed` that boots Python once, yields `(seed, steps, faults)`, flushes stdio, and acknowledges `{"done":true}` (with single-seed env fallback outside `--warm`)
+- `Rng` — deterministic SplitMix64 PRNG seeded from `SPOCK_SEED` or `os.urandom`
+- `Emitter` — buffered JSONL emitter (`init(state)`, `step(action, args, state)`, `step0(action, state)`)
+- `Spy` — programmable monkeypatch spy context manager (`call_through`, `return_value`, `raise_error`, `sequence`, `calls`)
+- `Barrier` — deterministic cooperative race barrier for Python generators (`yield barrier.arrive()`) and coroutines (`await barrier.arrive()`)
+
+```python
+from spock_trace.dst import Ctl, Emitter, Rng, Spy, WarmLoop
+
+with Ctl() as ctl:
+    ctl.snapshot_save("boot")
+    for seed, steps, faults in WarmLoop(default_steps=30):
+        ctl.snapshot_restore("boot")
+        rng = Rng(seed)
+        with Emitter() as out:
+            out.init({"count": 0})
+            out.step("State::inc", [1], {"count": 1})
+```
