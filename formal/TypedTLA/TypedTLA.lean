@@ -25,6 +25,7 @@ import TypedTLA.Rational
 import TypedTLA.Ghost
 import TypedTLA.TraitsSROA
 import TypedTLA.Views
+import TypedTLA.ClosuresTry
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -238,3 +239,11 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.view_symmetry_commuting_rep_congruence
 #print axioms TypedTLA.view_noncongruent_drops_violation_counterexample
 #print axioms TypedTLA.view_noncongruent_breaks_liveness_counterexample
+-- v0.16-v0.17: Defunctionalized HOFs / Closures & `Result<T, E>` / `?` Hoisting
+#print axioms TypedTLA.defunc_eval_equiv
+#print axioms TypedTLA.hof_beta_reduce_equiv
+#print axioms TypedTLA.defunc_capture_preservation
+#print axioms TypedTLA.try_hoist_equiv_gen
+#print axioms TypedTLA.try_hoist_equiv
+#print axioms TypedTLA.try_short_circuit_skips_rhs
+#print axioms TypedTLA.try_hygiene_no_capture
