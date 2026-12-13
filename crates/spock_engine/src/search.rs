@@ -33,12 +33,12 @@ use crate::{
     Backend, branch,
     clock::Instant,
     code::{Arg, Compiled, Fields, Predicate, Src},
-    compile::{compile, compile_with_por},
+    compile::{compile, compile_with_options},
     hash, live, past,
     properties::{self, Live, Lowered},
     report::{
-        Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, Witness, decode,
-        decode_fields, decode_overflowing, decode_state,
+        Arm, Coverage, ENGINE_FAILED, Ending, Options, Outcome, Report, State, Value, Witness,
+        decode, decode_fields, decode_overflowing, decode_state,
     },
     rt::{Error, Heap},
     seen::{Inserted, SeenSet, StateId},
@@ -386,7 +386,7 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false).0
+    checked(program, options, backend, false, None).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -396,7 +396,19 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, true)
+    checked(program, options, backend, true, None)
+}
+
+/// [`check`], recording which arms of the model's decisions some reachable state's successors
+/// took.
+pub(crate) fn check_arms(
+    program: &Program,
+    options: &Options,
+    backend: Backend,
+) -> (Report, Vec<(Arm, bool)>) {
+    let mut arms = Vec::new();
+    let report = checked(program, options, backend, false, Some(&mut arms)).0;
+    (report, arms)
 }
 
 fn checked(
@@ -404,12 +416,17 @@ fn checked(
     options: &Options,
     backend: Backend,
     cover: bool,
+    arms: Option<&mut Vec<(Arm, bool)>>,
 ) -> (Report, Option<Coverage>) {
     let flat = spock_ir::sroa::flatten_opaque_fields(program);
     let active = flat.as_ref().map_or(program, |f| &f.program);
-    let coi = if options.coi && !cover { spock_ir::coi::project_dead_fields(active) } else { None };
+    let coi = if options.coi && !cover && arms.is_none() {
+        spock_ir::coi::project_dead_fields(active)
+    } else {
+        None
+    };
     let search_prog = coi.as_ref().map_or(active, |c| &c.program);
-    let (mut report, mut coverage) = checked_inner(search_prog, options, backend, cover);
+    let (mut report, mut coverage) = checked_inner(search_prog, options, backend, cover, arms);
     if let Some(c) = &coi {
         replay_coi_trace(active, &c.live_fields, &mut report, backend);
     }
@@ -566,6 +583,7 @@ fn checked_inner(
     options: &Options,
     backend: Backend,
     cover: bool,
+    arms: Option<&mut Vec<(Arm, bool)>>,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -585,11 +603,13 @@ fn checked_inner(
                     outcome: temporal_error(err),
                     witnesses: Vec::new(),
                     unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
+                    distinct_by_depth: Vec::new(),
                 };
                 return (report, None);
             }
         };
-        let (mut report, reached_graph_checks, coverage) = run(&lowered, options, backend, cover);
+        let (mut report, reached_graph_checks, coverage) =
+            run(&lowered, options, backend, cover, arms);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() {
@@ -610,6 +630,7 @@ fn checked_inner(
             outcome: failed(&*panic),
             witnesses: Vec::new(),
             unchecked: Vec::new(),
+            distinct_by_depth: Vec::new(),
         };
         (report, None)
     })
@@ -923,6 +944,7 @@ pub(crate) fn seed_with<R: Send>(
                 outcome: failed(&*panic),
                 witnesses: Vec::new(),
                 unchecked: Vec::new(),
+                distinct_by_depth: Vec::new(),
             };
             match f {
                 Some(f) => f(RawSeedResult::Done(report)),
@@ -947,6 +969,7 @@ fn seed_here<R: Send>(
         outcome: temporal_error(err),
         witnesses: Vec::new(),
         unchecked: program.model.properties.iter().map(|p| p.name.clone()).collect(),
+        distinct_by_depth: Vec::new(),
     };
     match program.probability_model() {
         Ok(false) => {}
@@ -989,6 +1012,7 @@ fn seed_here<R: Send>(
         elapsed: started.elapsed(),
         witnesses: Vec::new(),
         unchecked: unchecked.clone(),
+        distinct_by_depth: Vec::new(),
     };
     let compiled = match compile(program, initial, &[], &mut heap, backend) {
         Ok(compiled) => compiled,
@@ -1040,6 +1064,7 @@ fn seed_here<R: Send>(
             steps: Vec::new(),
             distinct: 0,
             generated: 0,
+            distinct_by_depth: Vec::new(),
             started,
             last_progress: started,
             options,
@@ -1110,6 +1135,7 @@ fn run(
     options: &Options,
     backend: Backend,
     cover: bool,
+    arms: Option<&mut Vec<(Arm, bool)>>,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
@@ -1125,6 +1151,7 @@ fn run(
         elapsed: started.elapsed(),
         witnesses: Vec::new(),
         unchecked: Vec::new(),
+        distinct_by_depth: Vec::new(),
     };
     if past.plan.is_some()
         && let Err(err) = past::product::check_model(&program.model)
@@ -1137,13 +1164,14 @@ fn run(
     fns.extend(branch.predicates.iter().chain(&past.predicates).map(|&(f, _)| (f, 1, 0)));
     // POR preserves unbounded safety & deadlock reachability (TypedTLA/POR.lean),
     // not bounded exploration budgets because delaying an independent action can lengthen paths.
-    let mut compiled = match compile_with_por(
+    let mut compiled = match compile_with_options(
         program,
         initial,
         &fns,
         &mut heap,
         backend,
-        options.por && !cover && options.max_distinct.is_none(),
+        options.por && !cover && arms.is_none() && options.max_distinct.is_none(),
+        arms.is_some(),
     ) {
         Ok(compiled) => compiled,
         Err(err) => {
@@ -1237,6 +1265,7 @@ fn run(
             steps: Vec::new(),
             distinct: 0,
             generated: 0,
+            distinct_by_depth: Vec::new(),
             started,
             last_progress: started,
             options,
@@ -1276,12 +1305,16 @@ fn run(
         }));
         shared.done.store(true, Ordering::Release);
         shared.start.wait();
+        if let Some(out) = arms {
+            *out = shared.compiled.code.arm_hits();
+        }
         match levels {
             Ok((outcome, depth, live, unchecked)) => {
                 let coverage = coverage.filter(|_| outcome == Outcome::Ok || search.budget_spent);
                 let mut report = report(search.distinct, search.generated, depth, outcome);
                 report.unchecked = unchecked;
                 report.witnesses = witnesses;
+                report.distinct_by_depth = search.distinct_by_depth;
                 (report, live, coverage)
             }
             Err(panic) => {
@@ -1325,6 +1358,7 @@ struct Search<'a, 'm> {
     steps: Vec<(StateId, StateId)>,
     distinct: usize,
     generated: u64,
+    distinct_by_depth: Vec<u64>,
     started: Instant,
     last_progress: Instant,
     options: &'a Options,
@@ -1364,6 +1398,9 @@ impl Search<'_, '_> {
             self.budget_spent = true;
             let message = format!("stopped after {} distinct states (limit {max})", self.distinct);
             return Some((Outcome::Error { message, span: None, trace: Vec::new() }, 1));
+        }
+        if self.distinct > 0 {
+            self.distinct_by_depth.push(self.distinct as u64);
         }
         None
     }
@@ -1511,6 +1548,9 @@ impl Search<'_, '_> {
                 let message =
                     format!("stopped after {} distinct states (limit {max})", self.distinct);
                 return (Outcome::Error { message, span: None, trace: Vec::new() }, depth);
+            }
+            if !self.frontiers.last().is_some_and(|f| f.is_empty()) {
+                self.distinct_by_depth.push(self.distinct as u64);
             }
             self.progress(depth);
         }

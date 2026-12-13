@@ -37,7 +37,8 @@ pub(crate) mod vm;
 pub mod writes;
 
 pub use report::{
-    Coverage, Ending, Options, Outcome, Report, State, Status, Value, Witness, WitnessKind,
+    Arm, ArmKind, Coverage, Ending, Options, Outcome, Report, State, Status, Value, Witness,
+    WitnessKind,
 };
 pub use rt::MAX_ELEMENTS;
 pub use search::{RawScalar, RawSeed, RawSeedResult, Seed};
@@ -91,6 +92,12 @@ pub fn check_on(program: &spock_ir::Program, options: &Options, backend: Backend
 /// unreachability; under symmetry witnesses retain the concrete atoms actually explored.
 pub fn cover_actions(program: &spock_ir::Program, options: &Options) -> (Report, Option<Coverage>) {
     search::cover_actions(program, options, Backend::default())
+}
+
+/// [`check`], and each arm of the model's decisions (an `if` that isn't a `require`, a
+/// `match`) with whether some reachable state's step took it.
+pub fn check_arms(program: &spock_ir::Program, options: &Options) -> (Report, Vec<(Arm, bool)>) {
+    search::check_arms(program, options, Backend::default())
 }
 
 /// Evaluates `program`'s constants, assumptions, and initial states (checking `TypeOK`,

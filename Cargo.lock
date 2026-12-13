@@ -1809,6 +1809,7 @@ dependencies = [
  "spock_engine",
  "spock_gpu",
  "spock_ir",
+ "spock_lint",
  "spock_lsp",
  "spock_migrate",
  "spock_report",
@@ -1883,6 +1884,20 @@ name = "spock_ir"
 version = "0.17.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "spock_lint"
+version = "0.17.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "spock_check",
+ "spock_engine",
+ "spock_ir",
+ "spock_report",
+ "spock_syntax",
+ "spock_types",
 ]
 
 [[package]]

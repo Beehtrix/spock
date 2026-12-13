@@ -9,6 +9,7 @@ mod daemon_cmd;
 mod fmt_cmd;
 mod generate;
 mod init_cmd;
+mod lint_cmd;
 mod mcp_cmd;
 mod migrate_cmd;
 mod proof_progress;
@@ -90,6 +91,9 @@ enum Command {
     /// Infers static types (atoms, enums, Option<T>, tagged variants, ranges), normalizes relational
     /// actions into functional Spock actions, and applies semantics-preserving optimizations.
     Migrate(migrate_cmd::MigrateArgs),
+    /// List what in a model may make its answers wrong or its search needlessly large, each
+    /// with a fix, how to verify it, and what it costs elsewhere.
+    Lint(lint_cmd::LintArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
     /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
@@ -172,6 +176,7 @@ fn main() -> ExitCode {
         Some(Command::Generate(args)) => generate::run(args),
         Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Migrate(args)) => migrate_cmd::run(args),
+        Some(Command::Lint(args)) => lint_cmd::run(args),
         Some(Command::Skill) => {
             print!("{SKILL}");
             ExitCode::SUCCESS
