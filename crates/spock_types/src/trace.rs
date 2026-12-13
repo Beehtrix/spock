@@ -823,18 +823,9 @@ impl Reader<'_> {
                 whole(Value::BitVec(bits))
             }
             (J::Bool(b), Type::Bool) => whole(Value::Bool(*b)),
-            (J::Number(n), Type::Float(ft)) => match ft {
-                spock_ir::float::FloatType::F32 => match n.to_string().parse::<f32>() {
-                    Ok(f) => whole(Value::Float(spock_ir::float::FloatVal::from_bits(
-                        *ft,
-                        f.to_bits() as u64,
-                    ))),
-                    Err(_) => Err(format!("{path}: expected {ft}, found {n}")),
-                },
-                _ => match n.as_f64() {
-                    Some(f) => whole(Value::Float(spock_ir::float::FloatVal::from_f64(*ft, f))),
-                    None => Err(format!("{path}: expected {ft}, found {n}")),
-                },
+            (J::Number(n), Type::Float(ft)) => match spock_ir::float::parse_literal(&n.to_string(), *ft) {
+                Ok(v) => whole(Value::Float(v)),
+                Err(_) => Err(format!("{path}: expected {ft}, found {n}")),
             },
             (J::String(s), Type::Float(ft)) => match s.as_str() {
                 "NaN" => whole(Value::Float(spock_ir::float::FloatVal::nan(*ft))),

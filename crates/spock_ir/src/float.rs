@@ -408,15 +408,265 @@ pub fn parse_literal(raw: &str, default_ty: FloatType) -> Result<FloatVal, Strin
     };
     let cleaned: String = num_part.chars().filter(|c| *c != '_').collect();
     match ty {
+        FloatType::F64 => {
+            let v: f64 = cleaned.parse().map_err(|_| format!("invalid `{ty}` literal `{raw}`"))?;
+            Ok(FloatVal::from_bits(FloatType::F64, v.to_bits()))
+        }
         FloatType::F32 => {
             let v: f32 = cleaned.parse().map_err(|_| format!("invalid `{ty}` literal `{raw}`"))?;
             Ok(FloatVal::from_bits(FloatType::F32, v.to_bits() as u64))
         }
-        _ => {
-            let v: f64 = cleaned.parse().map_err(|_| format!("invalid `{ty}` literal `{raw}`"))?;
-            Ok(FloatVal::from_f64(ty, v))
+        FloatType::F16 | FloatType::F8 => {
+            parse_small_float(ty, &cleaned).ok_or_else(|| format!("invalid `{ty}` literal `{raw}`"))
         }
     }
+}
+
+/// Parses a decimal string directly into `f16` or `f8` with a single IEEE 754 round-to-nearest-
+/// ties-to-even (RNE) step, avoiding double rounding through `f64`.
+fn parse_small_float(ty: FloatType, s: &str) -> Option<FloatVal> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let neg = match bytes[0] {
+        b'+' => {
+            i = 1;
+            false
+        }
+        b'-' => {
+            i = 1;
+            true
+        }
+        _ => false,
+    };
+    let rest = &s[i..];
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.eq_ignore_ascii_case("nan") {
+        return Some(FloatVal::nan(ty));
+    }
+    if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") {
+        return Some(if neg { FloatVal::neg_inf(ty) } else { FloatVal::inf(ty) });
+    }
+
+    let sign_zero = || {
+        let sign_bit = if neg { 1u64 << (ty.bits() - 1) } else { 0 };
+        FloatVal::from_bits(ty, sign_bit)
+    };
+
+    // Parse significand digits (before and after optional `.`).
+    // Keep up to 32 significant digits starting from the first nonzero digit; for f16 (K=25) at
+    // most 30 digits (p <= 4 => p + K + 1 <= 30) contribute to `floor(|x| * 10^K)`, and any
+    // nonzero digit beyond that only sets the sticky flag.
+    let mut digits = [0u8; 32];
+    let mut digit_len = 0usize;
+    let mut sticky_extra = false;
+    let mut seen_any_digit = false;
+    let mut seen_nonzero = false;
+    let mut in_frac = false;
+    let mut p_sig: i64 = 0;
+    let mut leading_frac_zeros: i64 = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => {
+                let d = bytes[i] - b'0';
+                seen_any_digit = true;
+                if !seen_nonzero {
+                    if d == 0 {
+                        if in_frac {
+                            leading_frac_zeros = leading_frac_zeros.saturating_add(1);
+                        }
+                    } else {
+                        seen_nonzero = true;
+                        digits[0] = d;
+                        digit_len = 1;
+                        p_sig = if in_frac { -(leading_frac_zeros.saturating_add(1)) } else { 0 };
+                    }
+                } else {
+                    if !in_frac {
+                        p_sig = p_sig.saturating_add(1);
+                    }
+                    if digit_len < digits.len() {
+                        digits[digit_len] = d;
+                        digit_len += 1;
+                    } else if d != 0 {
+                        sticky_extra = true;
+                    }
+                }
+                i += 1;
+            }
+            b'.' if !in_frac => {
+                in_frac = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if !seen_any_digit {
+        return None;
+    }
+
+    // Parse optional exponent `e[+-]?[0-9]+`.
+    let mut exp_part: i64 = 0;
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        let exp_neg = if i < bytes.len() && bytes[i] == b'-' {
+            i += 1;
+            true
+        } else if i < bytes.len() && bytes[i] == b'+' {
+            i += 1;
+            false
+        } else {
+            false
+        };
+        let mut seen_exp_digit = false;
+        let mut exp_mag: i64 = 0;
+        const EXP_CLAMP: i64 = 1_000_000_000_000;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            seen_exp_digit = true;
+            let d = (bytes[i] - b'0') as i64;
+            exp_mag = exp_mag.saturating_mul(10).saturating_add(d).min(EXP_CLAMP);
+            i += 1;
+        }
+        if !seen_exp_digit {
+            return None;
+        }
+        exp_part = if exp_neg { -exp_mag } else { exp_mag };
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    if !seen_nonzero {
+        return Some(sign_zero());
+    }
+
+    // `p` is the base-10 place value of the leading nonzero digit: 10^p <= |x| < 10^(p+1).
+    let p = p_sig.saturating_add(exp_part);
+    let (k, max_p, min_p): (u32, i64, i64) = match ty {
+        // f16: min half-subnormal = 2^-25 (~2.98e-8 > 1e-8), overflow = 65520 (< 1e5).
+        FloatType::F16 => (25, 4, -8),
+        // f8 (E4M3FN): min half-subnormal = 2^-10 (~9.77e-4 > 1e-4), overflow > 464 (< 1e3).
+        FloatType::F8 => (10, 2, -4),
+        _ => unreachable!(),
+    };
+    if p > max_p {
+        return Some(if neg { FloatVal::neg_inf(ty) } else { FloatVal::inf(ty) });
+    }
+    if p < min_p {
+        return Some(sign_zero());
+    }
+
+    // Compute `(floor(|x| * 10^k), sticky)` in u128 (at most 30 digits < 10^30 < 2^128).
+    let total_digits = (p + i64::from(k) + 1) as usize;
+    let take = total_digits.min(digit_len);
+    let mut scaled: u128 = 0;
+    for &d in &digits[..take] {
+        scaled = scaled * 10 + u128::from(d);
+    }
+    for _ in take..total_digits {
+        scaled *= 10;
+    }
+    let mut sticky = sticky_extra;
+    for &d in &digits[take..digit_len] {
+        if d != 0 {
+            sticky = true;
+            break;
+        }
+    }
+
+    // Divide once by 5^k: `|x| * 2^k = (|x| * 10^k) / 5^k = q + (rem + frac) / 5^k`,
+    // so `q = floor(|x| * 2^k)` and `inexact` holds iff `|x| * 2^k` is not an exact integer.
+    let pow5 = 5u128.pow(k);
+    let q = (scaled / pow5) as u64;
+    let inexact = !scaled.is_multiple_of(pow5) || sticky;
+
+    let bits = match ty {
+        FloatType::F16 => round_scaled_to_f16(neg, q, inexact) as u64,
+        FloatType::F8 => round_scaled_to_f8e4m3fn(neg, q, inexact) as u64,
+        _ => unreachable!(),
+    };
+    Some(FloatVal::from_bits(ty, bits))
+}
+
+/// Rounds `(-1)^neg * (q + eps) * 2^-25` (with `eps = 0` if `!inexact`, `0 < eps < 1` if `inexact`)
+/// to IEEE 754 binary16 using exact RNE.
+fn round_scaled_to_f16(neg: bool, q: u64, inexact: bool) -> u16 {
+    let sign: u16 = if neg { 0x8000 } else { 0 };
+    if q == 0 {
+        // Even if inexact, 0 < |x| < 2^-25, strictly below half the smallest subnormal.
+        return sign;
+    }
+    let msb = 63 - q.leading_zeros();
+    if msb < 11 {
+        // Subnormal range: representable values are `(2 * mant) * 2^-25`.
+        let mut mant = q >> 1;
+        let half_bit = q & 1;
+        if half_bit == 1 && (inexact || (mant & 1) == 1) {
+            mant += 1;
+        }
+        // If `mant` carries to 1024 (0x0400), that bit pattern is the smallest normal (exp=1, frac=0).
+        return sign | (mant as u16);
+    }
+    // Normal range: `2^msb <= q < 2^(msb + 1)`, so unbiased exponent is `msb - 25`,
+    // biased exponent is `msb - 10 >= 1`.
+    let shift = msb - 10;
+    let mut exp = (msb - 10) as u16;
+    let mut sig = q >> shift; // 11-bit significand in [1024, 2048)
+    let rem = q & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && (inexact || (sig & 1) == 1)) {
+        sig += 1;
+        if sig == (1 << 11) {
+            sig = 1 << 10;
+            exp += 1;
+        }
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | (exp << 10) | ((sig & 0x03FF) as u16)
+}
+
+/// Rounds `(-1)^neg * (q + eps) * 2^-10` (with `eps = 0` if `!inexact`, `0 < eps < 1` if `inexact`)
+/// to OCP FP8 E4M3FN using exact RNE.
+fn round_scaled_to_f8e4m3fn(neg: bool, q: u64, inexact: bool) -> u8 {
+    let sign: u8 = if neg { 0x80 } else { 0 };
+    if q == 0 {
+        return sign;
+    }
+    let msb = 63 - q.leading_zeros();
+    if msb < 4 {
+        // Subnormal range: representable values are `(2 * mant) * 2^-10`.
+        let mut mant = q >> 1;
+        let half_bit = q & 1;
+        if half_bit == 1 && (inexact || (mant & 1) == 1) {
+            mant += 1;
+        }
+        // Carry to 8 (0x08) automatically yields the smallest normal (exp=1, frac=0).
+        return sign | (mant as u8);
+    }
+    // Normal range: unbiased exponent is `msb - 10`, biased exponent is `msb - 3 >= 1`.
+    let shift = msb - 3;
+    let mut exp = (msb - 3) as u8;
+    let mut sig = q >> shift; // 4-bit significand in [8, 16)
+    let rem = q & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && (inexact || (sig & 1) == 1)) {
+        sig += 1;
+        if sig == (1 << 4) {
+            sig = 1 << 3;
+            exp += 1;
+        }
+    }
+    // OCP FP8 E4M3FN has no infinity: exp >= 16 or (exp == 15 && frac == 7) overflows to NaN.
+    if exp >= 16 || (exp == 15 && (sig & 0x07) == 7) {
+        return 0x7F;
+    }
+    sign | (exp << 3) | ((sig & 0x07) as u8)
 }
 
 /// Operations on sized floating-point values [`crate::Type::Float`].
@@ -664,5 +914,136 @@ mod tests {
             assert_eq!(nan.eval_binary(FloatOp::Max, one), one);
             assert_eq!(one.eval_binary(FloatOp::Max, nan), one);
         }
+    }
+
+    #[test]
+    fn parse_literal_single_rounds_f16_and_f8() {
+        // Exact reproducers from #62: strictly above midpoint within 2^-53.
+        let a = parse_literal("1.0004882812500000001", FloatType::F16).unwrap();
+        let b = parse_literal("1.0625000000000000001", FloatType::F8).unwrap();
+        assert_eq!(a.bits, 0x3C01, "f16 literal double-rounded to 1.0 (0x3C00)");
+        assert_eq!(b.bits, 0x39, "f8 literal double-rounded to 1.0 (0x38)");
+
+        // Negative mirrors.
+        assert_eq!(parse_literal("-1.0004882812500000001f16", FloatType::F64).unwrap().bits, 0xBC01);
+        assert_eq!(parse_literal("-1.0625000000000000001f8", FloatType::F64).unwrap().bits, 0xB9);
+
+        // Exact midpoints still tie to even.
+        assert_eq!(parse_literal("1.00048828125", FloatType::F16).unwrap().bits, 0x3C00);
+        assert_eq!(parse_literal("1.0625", FloatType::F8).unwrap().bits, 0x38);
+
+        // Overflow boundaries.
+        assert_eq!(parse_literal("65519.9999999999999999999", FloatType::F16).unwrap().bits, 0x7BFF);
+        assert_eq!(parse_literal("65520", FloatType::F16).unwrap().bits, 0x7C00);
+        assert_eq!(parse_literal("-65520", FloatType::F16).unwrap().bits, 0xFC00);
+        assert_eq!(parse_literal("464", FloatType::F8).unwrap().bits, 0x7E);
+        assert!(parse_literal("464.0000000000000000001", FloatType::F8).unwrap().is_nan());
+        assert!(parse_literal("-464.0000000000000000001", FloatType::F8).unwrap().is_nan());
+
+        // Signed zeros, specials, underscores, huge/tiny exponents, and invalid syntax.
+        assert_eq!(parse_literal("-0.0f16", FloatType::F64).unwrap().bits, 0x8000);
+        assert_eq!(parse_literal("-0.0f8", FloatType::F64).unwrap().bits, 0x80);
+        assert_eq!(parse_literal("0.000000000000000000000000000001e30f16", FloatType::F64).unwrap().bits, 0x3C00);
+        assert_eq!(parse_literal("1_0.5e-1f8", FloatType::F64).unwrap().bits, FloatVal::from_f64(FloatType::F8, 1.05).bits);
+        assert_eq!(parse_literal("-1e-1000000000000000f16", FloatType::F64).unwrap().bits, 0x8000);
+        assert_eq!(parse_literal("1e1000000000000000f16", FloatType::F64).unwrap().bits, 0x7C00);
+        assert!(parse_literal("1e1000000000000000f8", FloatType::F64).unwrap().is_nan());
+        assert_eq!(parse_literal("-Inf", FloatType::F16).unwrap().bits, 0xFC00);
+        assert!(parse_literal("NaN", FloatType::F16).unwrap().is_nan());
+        assert!(parse_literal("Inf", FloatType::F8).unwrap().is_nan());
+        for bad in ["", "+", "-", ".", "+.", "1e", "1e+", "1.2.3", "abc", " 1.0", "1.0 ", "_"] {
+            assert!(parse_literal(bad, FloatType::F16).is_err(), "expected error for `{bad}`");
+            assert!(parse_literal(bad, FloatType::F8).is_err(), "expected error for `{bad}`");
+        }
+    }
+
+    /// Formats `n * 10^-k` as an exact decimal string with `k` fractional digits.
+    fn format_scaled_dec(n: u128, k: usize) -> String {
+        let s = n.to_string();
+        if s.len() <= k {
+            format!("0.{}{}", "0".repeat(k - s.len()), s)
+        } else {
+            let split = s.len() - k;
+            format!("{}.{}", &s[..split], &s[split..])
+        }
+    }
+
+    #[test]
+    fn parse_literal_exhaustive_f8_values_and_midpoints() {
+        let pow5 = 5u128.pow(10);
+        // All 254 finite f8 values round-trip from exact decimal.
+        for bits in 0u8..=0xFF {
+            let v = FloatVal::from_bits(FloatType::F8, bits as u64);
+            if v.is_nan() {
+                continue;
+            }
+            let s = format!("{}", v.to_f64());
+            let parsed = parse_literal(&s, FloatType::F8).unwrap();
+            assert_eq!(parsed.bits, bits as u64, "f8 round-trip failed for 0x{bits:02X} ({s})");
+        }
+        // All 126 positive finite f8 adjacent pairs (0x00..0x7E) and their exact midpoints.
+        let to_q = |bits: u8| -> u128 {
+            let exp = (bits >> 3) & 0x0F;
+            let frac = bits & 0x07;
+            if exp == 0 {
+                (frac as u128) << 1 // frac * 2^-9 = (2 * frac) * 2^-10
+            } else {
+                (8 + frac as u128) << (exp as u32) // (8 + frac) * 2^(exp - 10)
+            }
+        };
+        for lo in 0u8..0x7E {
+            let hi = lo + 1;
+            let q_mid = (to_q(lo) + to_q(hi)) / 2;
+            let mid_scaled = q_mid * pow5;
+            let mid_str = format_scaled_dec(mid_scaled, 10);
+            let above_str = format!("{mid_str}00000000000000000001");
+            let below_str = format!("{}99999999999999999999", format_scaled_dec(mid_scaled - 1, 10));
+
+            let tie_expected = if (lo & 1) == 0 { lo } else { hi };
+            assert_eq!(parse_literal(&mid_str, FloatType::F8).unwrap().bits, tie_expected as u64);
+            assert_eq!(parse_literal(&above_str, FloatType::F8).unwrap().bits, hi as u64);
+            assert_eq!(parse_literal(&below_str, FloatType::F8).unwrap().bits, lo as u64);
+        }
+    }
+
+    #[test]
+    fn parse_literal_exhaustive_f16_values_and_midpoints() {
+        let pow5 = 5u128.pow(25);
+        let to_q = |bits: u16| -> u128 {
+            let exp = (bits >> 10) & 0x1F;
+            let frac = bits & 0x03FF;
+            if exp == 0 {
+                (frac as u128) << 1 // frac * 2^-24 = (2 * frac) * 2^-25
+            } else {
+                (1024 + frac as u128) << (exp as u32) // (1024 + frac) * 2^(exp - 25)
+            }
+        };
+        // Exhaustive positive finite values (31,744 values: 0x0000..=0x7BFF) and all 31,743 midpoints.
+        for lo in 0u16..0x7BFF {
+            let hi = lo + 1;
+            let q_lo = to_q(lo);
+            let lo_str = format_scaled_dec(q_lo * pow5, 25);
+            assert_eq!(parse_literal(&lo_str, FloatType::F16).unwrap().bits, lo as u64);
+            if lo != 0 {
+                assert_eq!(
+                    parse_literal(&format!("-{lo_str}"), FloatType::F16).unwrap().bits,
+                    (lo | 0x8000) as u64
+                );
+            }
+
+            let q_mid = (q_lo + to_q(hi)) / 2;
+            let mid_scaled = q_mid * pow5;
+            let mid_str = format_scaled_dec(mid_scaled, 25);
+            let above_str = format!("{mid_str}00000000000000000001");
+            let below_str = format!("{}99999999999999999999", format_scaled_dec(mid_scaled - 1, 25));
+
+            let tie_expected = if (lo & 1) == 0 { lo } else { hi };
+            assert_eq!(parse_literal(&mid_str, FloatType::F16).unwrap().bits, tie_expected as u64);
+            assert_eq!(parse_literal(&above_str, FloatType::F16).unwrap().bits, hi as u64);
+            assert_eq!(parse_literal(&below_str, FloatType::F16).unwrap().bits, lo as u64);
+        }
+        // Largest finite f16 (0x7BFF = 65504) round-trip.
+        assert_eq!(parse_literal("65504", FloatType::F16).unwrap().bits, 0x7BFF);
+        assert_eq!(parse_literal("-65504", FloatType::F16).unwrap().bits, 0xFBFF);
     }
 }
