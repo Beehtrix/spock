@@ -15,9 +15,10 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
     io::{self, BufRead as _, Write as _},
-    path::PathBuf,
-    time::Instant,
+    path::{Path, PathBuf},
+    time::{Instant, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -41,7 +42,44 @@ const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
 
 // Fixed deterministic wall-clock epoch: 2025-01-01T00:00:00Z in nanoseconds.
 const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
-const DEFAULT_FUEL_LIMIT: u64 = 500_000_000;
+const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
+
+/// Load a pre-compiled `.cwasm` cache next to `<module>.wasm` (invalidated automatically when
+/// mtime or file size changes), or compile once with Cranelift and save `.cwasm`.
+fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, bool)> {
+    let meta = fs::metadata(wasm_path)
+        .with_context(|| format!("failed to stat {}", wasm_path.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+
+    let cache_dir = std::env::temp_dir().join("spock-dst-wasm-cache");
+    let stem = wasm_path.file_name().and_then(|n| n.to_str()).unwrap_or("mod");
+    let cache_file = cache_dir.join(format!("{stem}-{len}-{mtime_ns}.cwasm"));
+
+    if cache_file.exists() {
+        // SAFETY: cache file was serialized by this exact wasmtime version and keyed by size+mtime.
+        if let Ok(module) = unsafe { Module::deserialize_file(engine, &cache_file) } {
+            return Ok((module, true));
+        }
+    }
+
+    let module = Module::from_file(engine, wasm_path)
+        .with_context(|| format!("failed to compile {}", wasm_path.display()))?;
+    if fs::create_dir_all(&cache_dir).is_ok()
+        && let Ok(bytes) = module.serialize()
+    {
+        let tmp = cache_dir.join(format!("{stem}-{len}-{mtime_ns}.{}.tmp", std::process::id()));
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &cache_file);
+        }
+    }
+    Ok((module, false))
+}
 
 /// SplitMix64 deterministic PRNG — zero OS entropy.
 struct SplitMix64 {
@@ -571,6 +609,31 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          _buf: u32|
          -> i32 { EBADF },
     )?;
+    // Complete the remaining WASI Preview 1 surface hermetically (no host FS/sockets!).
+    linker.func_wrap(WASI, "fd_filestat_set_size", |_: Caller<'_, SandboxState>, _: i32, _: i64| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_filestat_set_times", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64, _: i32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_advise", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64, _: i32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_allocate", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_datasync", |_: Caller<'_, SandboxState>, _: i32| -> i32 { ESUCCESS })?;
+    linker.func_wrap(WASI, "fd_fdstat_set_rights", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_pread", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i64, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_pwrite", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i64, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_readdir", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i64, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_renumber", |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "fd_tell", |_: Caller<'_, SandboxState>, _: i32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_create_directory", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_filestat_set_times", |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32, _: u32, _: i64, _: i64, _: i32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_link", |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_readlink", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_remove_directory", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_rename", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_symlink", |_: Caller<'_, SandboxState>, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "path_unlink_file", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
+    linker.func_wrap(WASI, "proc_raise", |_: Caller<'_, SandboxState>, _: i32| -> i32 { ENOSYS })?;
+    linker.func_wrap(WASI, "sock_accept", |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32| -> i32 { ENOSYS })?;
+    linker.func_wrap(WASI, "sock_recv", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { ENOSYS })?;
+    linker.func_wrap(WASI, "sock_send", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32| -> i32 { ENOSYS })?;
+    linker.func_wrap(WASI, "sock_shutdown", |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { ENOSYS })?;
 
     // 15. proc_exit(code) -> !
     linker.func_wrap(
@@ -672,8 +735,7 @@ fn main() -> Result<()> {
         let seeds: u64 = argv[2].parse().context("parse SEEDS")?;
         let steps: u64 = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(50);
         let t_compile = Instant::now();
-        let module = Module::from_file(&engine, &wasm_path)
-            .with_context(|| format!("failed to compile {}", wasm_path.display()))?;
+        let (module, cache_hit) = load_or_compile_module(&engine, &wasm_path)?;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
 
         let faults = BTreeMap::new();
@@ -702,6 +764,7 @@ fn main() -> Result<()> {
             "{}",
             json!({
                 "module": wasm_path.display().to_string(),
+                "cache_hit": cache_hit,
                 "compile_ms": (compile_ms * 10.0).round() / 10.0,
                 "seeds": seeds,
                 "steps": steps,
@@ -744,8 +807,8 @@ fn main() -> Result<()> {
         let wasm_path = req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
         let module = match &cached {
             Some((p, m)) if *p == wasm_path => m,
-            _ => match Module::from_file(&engine, &wasm_path) {
-                Ok(m) => {
+            _ => match load_or_compile_module(&engine, &wasm_path) {
+                Ok((m, _)) => {
                     cached = Some((wasm_path, m));
                     &cached.as_ref().expect("cached").1
                 }
