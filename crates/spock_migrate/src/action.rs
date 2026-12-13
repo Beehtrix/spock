@@ -896,22 +896,24 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
 /// Collect primed state variable names referenced in an expression (`x'`).
 pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
-        ExprKind::Postfix(PostfixOp::Prime, inner) => {
-            match &inner.kind {
-                ExprKind::Ident(n) => {
+        ExprKind::Postfix(PostfixOp::Prime, inner) => match &inner.kind {
+            ExprKind::Ident(n) => {
+                out.insert(n.clone());
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(n) = &callee.kind {
                     out.insert(n.clone());
                 }
-                ExprKind::Apply { callee, args } => {
-                    if let ExprKind::Ident(n) = &callee.kind {
-                        out.insert(n.clone());
-                    }
-                    for a in args {
-                        primed_refs(a, out);
-                    }
+                for a in args {
+                    primed_refs(a, out);
                 }
-                _ => primed_refs(inner, out),
             }
-        }
+            _ => {
+                // Compound primed expr like `weight[p]'` or `r.f'`: collect all free idents
+                // inside `inner` so any referenced state variable is bound as `let v_next = ...`!
+                free_idents(inner, out);
+            }
+        },
         ExprKind::Prefix(_, e) | ExprKind::FieldAccess(e, _) => primed_refs(e, out),
         ExprKind::Infix(_, a, b) => {
             primed_refs(a, out);

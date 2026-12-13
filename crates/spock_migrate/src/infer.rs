@@ -289,11 +289,44 @@ impl TypeEnv {
 
     /// Look up a struct matching exact field names.
     pub fn match_struct(&self, fields: &[(String, Expr)]) -> Option<&StructDef> {
+        self.match_struct_typed(fields, None)
+    }
+
+    pub fn match_struct_typed(
+        &self,
+        fields: &[(String, Expr)],
+        expected: Option<&Ty>,
+    ) -> Option<&StructDef> {
         let keys: BTreeSet<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
-        self.structs.values().find(|sd| {
+        if let Some(Ty::Struct(sn)) = expected
+            && let Some(sd) = self.structs.get(sn)
+        {
             let sk: BTreeSet<&str> = sd.fields.iter().map(|(k, _)| k.as_str()).collect();
-            sk == keys
-        })
+            if sk == keys {
+                return Some(sd);
+            }
+        }
+        let mut best: Option<(&StructDef, usize)> = None;
+        for sd in self.structs.values() {
+            let sk: BTreeSet<&str> = sd.fields.iter().map(|(k, _)| k.as_str()).collect();
+            if sk != keys {
+                continue;
+            }
+            let mut score = 0usize;
+            for (fk, fval) in fields {
+                if let ExprKind::Str(s) = &fval.kind
+                    && let Some((_, Ty::Enum(en))) = sd.fields.iter().find(|(k, _)| k == fk)
+                    && let Some(ed) = self.enums.get(en)
+                    && ed.variants.iter().any(|(raw, _)| raw == s)
+                {
+                    score += 10;
+                }
+            }
+            if best.is_none() || score > best.unwrap().1 {
+                best = Some((sd, score));
+            }
+        }
+        best.map(|(sd, _)| sd)
     }
 }
 
@@ -620,7 +653,21 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     for pass in 0..4 {
         solver.pass = pass;
         for def in &module.defs {
-            if is_type_invariant_name(&def.name) || env.set_def_types.contains_key(&def.name) {
+            if env.set_def_types.contains_key(&def.name) {
+                continue;
+            }
+            if is_type_invariant_name(&def.name) {
+                // On pass >= 1 (after Init/Next establish Seq vs Map types), still infer
+                // non-membership conjuncts inside TypeOK (e.g. `LET M == Sum(msgs, Procs) IN ...`
+                // in Huang!) so helper operator parameters get typed from TypeOK call sites.
+                if pass >= 1 {
+                    let mut locals: HashMap<String, Ty> = HashMap::new();
+                    for c in split_conjuncts(&def.body) {
+                        if !matches!(&c.kind, ExprKind::Infix(InfixOp::In, lhs, _) if matches!(&lhs.kind, ExprKind::Ident(v) if var_set.contains(v))) {
+                            infer_expr(c, &mut locals, &defs_by_name, &op_raw_sigs, &var_set, &mut env, &mut solver);
+                        }
+                    }
+                }
                 continue;
             }
             let (params, ret) = op_raw_sigs[&def.name].clone();
@@ -715,6 +762,11 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             env.sentinels.insert(sn, si);
         }
     }
+
+    // 10b. Ensure every string literal assigned to or compared with a struct's `Ty::Enum` field
+    // (e.g. `EXCEPT !.op = "Free"` in MCInnerSequential, `[type |-> "genesis", ...]` in NanoBlockchain)
+    // is registered as a variant of that enum!
+    expand_enum_variants_from_struct_uses(module, &mut env);
 
     // 11. Detect total maps (initialized over full key type & only updated via EXCEPT).
     detect_total_maps(module, &defs_by_name, &mut env);
@@ -869,7 +921,7 @@ fn classify_constants(
     // Process direct cfg assignments first.
     let mut handled: HashSet<String> = HashSet::new();
     for a in &cfg.constants {
-        if a.module.is_some() {
+        if a.module.is_some() && a.name != "Nat" {
             continue;
         }
         if env.sentinels.contains_key(&a.name) {
@@ -1635,6 +1687,9 @@ fn type_from_set_expr(
         ExprKind::IntSet => Ty::Int,
         ExprKind::StrSet => Ty::Str,
         ExprKind::Ident(name) => {
+            if name == "DyadicRationals" {
+                return Ty::Tuple(vec![Ty::Int, Ty::Int]);
+            }
             if let Some(t) = env.set_def_types.get(name) {
                 return t.clone();
             }
@@ -2064,6 +2119,13 @@ fn infer_expr(
             if let Some((_, ret)) = op_sigs.get(name) {
                 return ret.clone();
             }
+            // DyadicRationals zero-arg constants `Zero` / `One` / `DyadicRationals`
+            if matches!(name.as_str(), "Zero" | "One") {
+                return Ty::Tuple(vec![Ty::Int, Ty::Int]);
+            }
+            if name == "DyadicRationals" {
+                return Ty::Set(Box::new(Ty::Tuple(vec![Ty::Int, Ty::Int])));
+            }
             solver.fresh()
         }
         ExprKind::Postfix(PostfixOp::Prime, inner) => {
@@ -2178,7 +2240,24 @@ fn infer_expr(
                     solver.unify(&rt, &Ty::Set(Box::new(lt)));
                     Ty::Bool
                 }
-                InfixOp::SubsetEq | InfixOp::Cup | InfixOp::Cap | InfixOp::SetMinus => {
+                InfixOp::SetMinus => {
+                    let elem = solver.fresh();
+                    let s = Ty::Set(Box::new(elem));
+                    let lu = solver.unify(&lt, &s);
+                    let lr = solver.resolve(&lu);
+                    let rr = solver.resolve(&rt);
+                    // Subtracting `Set<Option<T>>` from `Set<T>` (e.g. `NODE \ exclude` in FlashProtocol)
+                    // preserves `Set<T>` rather than widening the result to `Set<Option<T>>`!
+                    if let (Ty::Set(le), Ty::Set(re)) = (&lr, &rr)
+                        && let Ty::Option(re_in) = re.as_ref()
+                        && !matches!(le.as_ref(), Ty::Option(_) | Ty::Var(_))
+                    {
+                        solver.unify(le, re_in);
+                        return solver.resolve(&lu);
+                    }
+                    solver.unify(&rt, &lu)
+                }
+                InfixOp::SubsetEq | InfixOp::Cup | InfixOp::Cap => {
                     let elem = solver.fresh();
                     let s = Ty::Set(Box::new(elem));
                     let u = solver.unify(&lt, &s);
@@ -2392,7 +2471,28 @@ fn infer_expr(
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
                     }
-                    "IsFiniteSet" => return Ty::Bool,
+                    "IsFiniteSet" | "PrintT" | "IsDyadicRational" => return Ty::Bool,
+                    "Print" if arg_tys.len() == 2 => return arg_tys[1].clone(),
+                    "Half" if arg_tys.len() == 1 => {
+                        let dr = Ty::Tuple(vec![Ty::Int, Ty::Int]);
+                        solver.unify(&arg_tys[0], &dr);
+                        return dr;
+                    }
+                    "Add" if arg_tys.len() == 2 => {
+                        let dr = Ty::Tuple(vec![Ty::Int, Ty::Int]);
+                        solver.unify(&arg_tys[0], &dr);
+                        solver.unify(&arg_tys[1], &dr);
+                        return dr;
+                    }
+                    "RemoveAt" if arg_tys.len() == 2 => {
+                        let e = solver.fresh();
+                        let st = solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
+                        solver.unify(&arg_tys[1], &Ty::Int);
+                        return st;
+                    }
+                    "FoldFunction" if arg_tys.len() == 3 => {
+                        return arg_tys[1].clone();
+                    }
                     _ => {
                         let eff_name = env.cfg_overrides.get(fname).unwrap_or(fname);
                         if let Some((params, ret)) = op_sigs.get(eff_name) {
@@ -2919,7 +3019,8 @@ fn classify_operators(module: &TlaModule, var_set: &HashSet<String>) -> HashMap<
             c.is_step_prop = true;
             c.uses_state = true;
         } else {
-            scan_expr_class(&def.body, var_set, &mut c);
+            let mut bound: HashSet<String> = def.params.iter().map(|p| p.name.clone()).collect();
+            scan_expr_class(&def.body, var_set, &mut bound, &mut c);
         }
         map.insert(def.name.clone(), c);
     }
@@ -2952,135 +3053,178 @@ fn classify_operators(module: &TlaModule, var_set: &HashSet<String>) -> HashMap<
     map
 }
 
-fn scan_expr_class(expr: &Expr, vars: &HashSet<String>, c: &mut OpClass) {
+fn scan_expr_class(
+    expr: &Expr,
+    vars: &HashSet<String>,
+    bound: &mut HashSet<String>,
+    c: &mut OpClass,
+) {
+    fn collect_pat_names(pat: &BoundPat, out: &mut Vec<String>) {
+        match pat {
+            BoundPat::Ident(n) => out.push(n.clone()),
+            BoundPat::Tuple(ns) => out.extend(ns.iter().cloned()),
+        }
+    }
     match &expr.kind {
         ExprKind::Ident(n) => {
-            if vars.contains(n) {
+            if vars.contains(n) && !bound.contains(n) {
                 c.uses_state = true;
             }
         }
         ExprKind::Postfix(PostfixOp::Prime, inner) => {
             c.is_action = true;
             c.uses_state = true;
-            scan_expr_class(inner, vars, c);
+            scan_expr_class(inner, vars, bound, c);
         }
         ExprKind::Prefix(PrefixOp::Unchanged, inner) => {
             c.is_action = true;
             c.uses_state = true;
-            scan_expr_class(inner, vars, c);
+            scan_expr_class(inner, vars, bound, c);
         }
         ExprKind::Prefix(PrefixOp::Always, inner) => {
             c.is_temporal = true;
-            scan_expr_class(inner, vars, c);
+            scan_expr_class(inner, vars, bound, c);
         }
         ExprKind::Prefix(PrefixOp::Eventually, inner) => {
             c.is_temporal = true;
-            scan_expr_class(inner, vars, c);
+            scan_expr_class(inner, vars, bound, c);
         }
-        ExprKind::Prefix(_, inner) => scan_expr_class(inner, vars, c),
+        ExprKind::Prefix(_, inner) => scan_expr_class(inner, vars, bound, c),
         ExprKind::Fairness { vars: v, action, .. } => {
             c.is_temporal = true;
-            scan_expr_class(v, vars, c);
-            scan_expr_class(action, vars, c);
+            scan_expr_class(v, vars, bound, c);
+            scan_expr_class(action, vars, bound, c);
         }
         ExprKind::Stutter { action, vars: v, .. } => {
             c.is_temporal = true;
-            scan_expr_class(action, vars, c);
-            scan_expr_class(v, vars, c);
+            scan_expr_class(action, vars, bound, c);
+            scan_expr_class(v, vars, bound, c);
         }
         ExprKind::Infix(InfixOp::LeadsTo, a, b) => {
             c.is_temporal = true;
-            scan_expr_class(a, vars, c);
-            scan_expr_class(b, vars, c);
+            scan_expr_class(a, vars, bound, c);
+            scan_expr_class(b, vars, bound, c);
         }
         ExprKind::Infix(_, a, b) => {
-            scan_expr_class(a, vars, c);
-            scan_expr_class(b, vars, c);
+            scan_expr_class(a, vars, bound, c);
+            scan_expr_class(b, vars, bound, c);
         }
         ExprKind::ConjList(xs)
         | ExprKind::DisjList(xs)
         | ExprKind::SetLit(xs)
         | ExprKind::TupleLit(xs) => {
             for x in xs {
-                scan_expr_class(x, vars, c);
+                scan_expr_class(x, vars, bound, c);
             }
         }
         ExprKind::Apply { callee, args } => {
-            scan_expr_class(callee, vars, c);
+            scan_expr_class(callee, vars, bound, c);
             for a in args {
-                scan_expr_class(a, vars, c);
+                scan_expr_class(a, vars, bound, c);
             }
         }
         ExprKind::Quant { bounds, body, .. } => {
+            let mut inner = bound.clone();
             for b in bounds {
-                scan_expr_class(&b.domain, vars, c);
+                scan_expr_class(&b.domain, vars, &mut inner, c);
+                let mut names = Vec::new();
+                for p in &b.pats {
+                    collect_pat_names(p, &mut names);
+                }
+                inner.extend(names);
             }
-            scan_expr_class(body, vars, c);
+            scan_expr_class(body, vars, &mut inner, c);
         }
-        ExprKind::UnboundedQuant { body, .. } => scan_expr_class(body, vars, c),
-        ExprKind::Choose { domain, body, .. } => {
+        ExprKind::UnboundedQuant { vars: qvars, body, .. } => {
+            let mut inner = bound.clone();
+            inner.extend(qvars.iter().cloned());
+            scan_expr_class(body, vars, &mut inner, c);
+        }
+        ExprKind::Choose { pat, domain, body } => {
             if let Some(d) = domain {
-                scan_expr_class(d, vars, c);
+                scan_expr_class(d, vars, bound, c);
             }
-            scan_expr_class(body, vars, c);
+            let mut inner = bound.clone();
+            let mut names = Vec::new();
+            collect_pat_names(pat, &mut names);
+            inner.extend(names);
+            scan_expr_class(body, vars, &mut inner, c);
         }
         ExprKind::If { cond, then_br, else_br } => {
-            scan_expr_class(cond, vars, c);
-            scan_expr_class(then_br, vars, c);
-            scan_expr_class(else_br, vars, c);
+            scan_expr_class(cond, vars, bound, c);
+            scan_expr_class(then_br, vars, bound, c);
+            scan_expr_class(else_br, vars, bound, c);
         }
         ExprKind::Case { arms, other } => {
             for (g, v) in arms {
-                scan_expr_class(g, vars, c);
-                scan_expr_class(v, vars, c);
+                scan_expr_class(g, vars, bound, c);
+                scan_expr_class(v, vars, bound, c);
             }
             if let Some(o) = other {
-                scan_expr_class(o, vars, c);
+                scan_expr_class(o, vars, bound, c);
             }
         }
         ExprKind::Let { defs, body } => {
+            let mut inner = bound.clone();
             for d in defs {
-                scan_expr_class(&d.body, vars, c);
+                let mut dbound = inner.clone();
+                for p in &d.params {
+                    dbound.insert(p.name.clone());
+                }
+                scan_expr_class(&d.body, vars, &mut dbound, c);
+                inner.insert(d.name.clone());
             }
-            scan_expr_class(body, vars, c);
+            scan_expr_class(body, vars, &mut inner, c);
         }
-        ExprKind::SetFilter { bound, filter } => {
-            scan_expr_class(&bound.domain, vars, c);
-            scan_expr_class(filter, vars, c);
+        ExprKind::SetFilter { bound: qbound, filter } => {
+            scan_expr_class(&qbound.domain, vars, bound, c);
+            let mut inner = bound.clone();
+            let mut names = Vec::new();
+            for p in &qbound.pats {
+                collect_pat_names(p, &mut names);
+            }
+            inner.extend(names);
+            scan_expr_class(filter, vars, &mut inner, c);
         }
         ExprKind::SetMap { expr, bounds } | ExprKind::FuncLit { bounds, body: expr } => {
+            let mut inner = bound.clone();
             for b in bounds {
-                scan_expr_class(&b.domain, vars, c);
+                scan_expr_class(&b.domain, vars, &mut inner, c);
+                let mut names = Vec::new();
+                for p in &b.pats {
+                    collect_pat_names(p, &mut names);
+                }
+                inner.extend(names);
             }
-            scan_expr_class(expr, vars, c);
+            scan_expr_class(expr, vars, &mut inner, c);
         }
         ExprKind::FuncSet { domain, codomain } => {
-            scan_expr_class(domain, vars, c);
-            scan_expr_class(codomain, vars, c);
+            scan_expr_class(domain, vars, bound, c);
+            scan_expr_class(codomain, vars, bound, c);
         }
         ExprKind::FuncApply { base, args } => {
-            scan_expr_class(base, vars, c);
+            scan_expr_class(base, vars, bound, c);
             for a in args {
-                scan_expr_class(a, vars, c);
+                scan_expr_class(a, vars, bound, c);
             }
         }
         ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
             for (_, v) in fs {
-                scan_expr_class(v, vars, c);
+                scan_expr_class(v, vars, bound, c);
             }
         }
-        ExprKind::FieldAccess(b, _) => scan_expr_class(b, vars, c),
+        ExprKind::FieldAccess(b, _) => scan_expr_class(b, vars, bound, c),
         ExprKind::Except { base, updates } => {
-            scan_expr_class(base, vars, c);
+            scan_expr_class(base, vars, bound, c);
             for u in updates {
                 for s in &u.path {
                     if let ExceptStep::Index(args) = s {
                         for a in args {
-                            scan_expr_class(a, vars, c);
+                            scan_expr_class(a, vars, bound, c);
                         }
                     }
                 }
-                scan_expr_class(&u.value, vars, c);
+                scan_expr_class(&u.value, vars, bound, c);
             }
         }
         _ => {}
@@ -3239,12 +3383,28 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
     //    always declare a spec-visible `const LEADER: Procs = leader_atom;` (since Spock specs cannot
     //    name model atoms directly!) and rename the atom if it clashes with the const name.
     let mut handled_mvs: HashSet<String> = HashSet::new();
+    let mut renamed_atoms: HashMap<String, (String, String)> = HashMap::new();
     for a in &cfg.constants {
         if a.module.is_some() || env.sentinels.contains_key(&a.name) {
             continue;
         }
         if let AssignKind::Value(CfgVal::ModelValue(mv)) = &a.kind {
             let t = mv.trim();
+            if let Some((atom_ty, atom_ident)) = renamed_atoms.get(t).cloned() {
+                handled_mvs.insert(a.name.clone());
+                let spock_const = to_const_name(&a.name);
+                env.consts.insert(
+                    a.name.clone(),
+                    ConstInfo {
+                        tla_name: a.name.clone(),
+                        spock_name: spock_const,
+                        ty: Ty::Atom(atom_ty),
+                        derived_expr: None,
+                        model_value: Some(atom_ident),
+                    },
+                );
+                continue;
+            }
             if let Some(atom_ty) = env.atom_members.get(t).cloned() {
                 handled_mvs.insert(a.name.clone());
                 let spock_const = to_const_name(&a.name);
@@ -3267,6 +3427,7 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
                             *cmv = replace_ident_token(cmv, t, &fresh);
                         }
                     }
+                    renamed_atoms.insert(t.to_string(), (atom_ty.clone(), fresh.clone()));
                     fresh
                 } else {
                     t.to_string()
@@ -4250,4 +4411,172 @@ fn replace_ident_token(haystack: &str, old: &str, new: &str) -> String {
         i += 1;
     }
     out
+}
+
+fn expand_enum_variants_from_struct_uses(module: &TlaModule, env: &mut TypeEnv) {
+    // Map field name -> unique enum name if every struct containing that field gives it that enum.
+    let mut field_enum: HashMap<String, Option<String>> = HashMap::new();
+    for sd in env.structs.values() {
+        for (fk, ft) in &sd.fields {
+            if let Ty::Enum(en) = ft {
+                field_enum
+                    .entry(fk.clone())
+                    .and_modify(|cur| {
+                        if cur.as_deref() != Some(en.as_str()) {
+                            *cur = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(en.clone()));
+            } else {
+                field_enum.insert(fk.clone(), None);
+            }
+        }
+    }
+    let unique_field_enum: HashMap<String, String> =
+        field_enum.into_iter().filter_map(|(k, v)| v.map(|en| (k, en))).collect();
+    if unique_field_enum.is_empty() {
+        return;
+    }
+
+    let mut additions: Vec<(String, String)> = Vec::new();
+    fn record_str_or_set(en: &str, expr: &Expr, out: &mut Vec<(String, String)>) {
+        match &expr.kind {
+            ExprKind::Str(s) => out.push((en.to_string(), s.clone())),
+            ExprKind::SetLit(xs) => {
+                for x in xs {
+                    if let ExprKind::Str(s) = &x.kind {
+                        out.push((en.to_string(), s.clone()));
+                    }
+                }
+            }
+            ExprKind::If { then_br, else_br, .. } => {
+                record_str_or_set(en, then_br, out);
+                record_str_or_set(en, else_br, out);
+            }
+            _ => {}
+        }
+    }
+    fn walk(expr: &Expr, ufe: &HashMap<String, String>, out: &mut Vec<(String, String)>) {
+        match &expr.kind {
+            ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+                for (fk, fv) in fs {
+                    if let Some(en) = ufe.get(fk) {
+                        record_str_or_set(en, fv, out);
+                    }
+                    walk(fv, ufe, out);
+                }
+            }
+            ExprKind::Except { base, updates } => {
+                walk(base, ufe, out);
+                for u in updates {
+                    if let Some(ExceptStep::Field(f)) = u.path.last()
+                        && let Some(en) = ufe.get(f)
+                    {
+                        record_str_or_set(en, &u.value, out);
+                    }
+                    for s in &u.path {
+                        if let ExceptStep::Index(args) = s {
+                            for a in args {
+                                walk(a, ufe, out);
+                            }
+                        }
+                    }
+                    walk(&u.value, ufe, out);
+                }
+            }
+            ExprKind::Infix(InfixOp::Eq | InfixOp::Neq | InfixOp::In | InfixOp::NotIn, a, b) => {
+                if let ExprKind::FieldAccess(_, f) = &a.kind
+                    && let Some(en) = ufe.get(f)
+                {
+                    record_str_or_set(en, b, out);
+                }
+                if let ExprKind::FieldAccess(_, f) = &b.kind
+                    && let Some(en) = ufe.get(f)
+                {
+                    record_str_or_set(en, a, out);
+                }
+                walk(a, ufe, out);
+                walk(b, ufe, out);
+            }
+            ExprKind::Infix(_, a, b) => {
+                walk(a, ufe, out);
+                walk(b, ufe, out);
+            }
+            ExprKind::Prefix(_, e) | ExprKind::Postfix(_, e) | ExprKind::FieldAccess(e, _) => {
+                walk(e, ufe, out);
+            }
+            ExprKind::ConjList(xs)
+            | ExprKind::DisjList(xs)
+            | ExprKind::SetLit(xs)
+            | ExprKind::TupleLit(xs) => {
+                for x in xs {
+                    walk(x, ufe, out);
+                }
+            }
+            ExprKind::Apply { callee, args } | ExprKind::FuncApply { base: callee, args } => {
+                walk(callee, ufe, out);
+                for a in args {
+                    walk(a, ufe, out);
+                }
+            }
+            ExprKind::Quant { bounds, body, .. }
+            | ExprKind::SetMap { bounds, expr: body }
+            | ExprKind::FuncLit { bounds, body } => {
+                for b in bounds {
+                    walk(&b.domain, ufe, out);
+                }
+                walk(body, ufe, out);
+            }
+            ExprKind::UnboundedQuant { body, .. } => walk(body, ufe, out),
+            ExprKind::SetFilter { bound, filter } => {
+                walk(&bound.domain, ufe, out);
+                walk(filter, ufe, out);
+            }
+            ExprKind::Choose { domain, body, .. } => {
+                if let Some(d) = domain {
+                    walk(d, ufe, out);
+                }
+                walk(body, ufe, out);
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                walk(cond, ufe, out);
+                walk(then_br, ufe, out);
+                walk(else_br, ufe, out);
+            }
+            ExprKind::Case { arms, other } => {
+                for (g, v) in arms {
+                    walk(g, ufe, out);
+                    walk(v, ufe, out);
+                }
+                if let Some(o) = other {
+                    walk(o, ufe, out);
+                }
+            }
+            ExprKind::Let { defs, body } => {
+                for d in defs {
+                    walk(&d.body, ufe, out);
+                }
+                walk(body, ufe, out);
+            }
+            ExprKind::FuncSet { domain, codomain } => {
+                walk(domain, ufe, out);
+                walk(codomain, ufe, out);
+            }
+            _ => {}
+        }
+    }
+    for d in &module.defs {
+        walk(&d.body, &unique_field_enum, &mut additions);
+    }
+    for a in &module.assumes {
+        walk(&a.expr, &unique_field_enum, &mut additions);
+    }
+    for (en, raw) in additions {
+        if let Some(ed) = env.enums.get_mut(&en)
+            && !ed.variants.iter().any(|(r, _)| r == &raw)
+        {
+            let vname = to_variant_name(&raw);
+            ed.variants.push((raw, vname));
+        }
+    }
 }

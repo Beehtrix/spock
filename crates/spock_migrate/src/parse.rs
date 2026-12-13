@@ -173,10 +173,11 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
     let mut added_defs: Vec<OpDef> = Vec::new();
 
     for inst in &instances {
-        let Some(alias) = &inst.alias else {
-            continue;
-        };
         if !inst.params.is_empty() || is_stdlib_module(&inst.module) {
+            continue;
+        }
+        // Unaliased `INSTANCE Mod` with NO substitutions is already merged by `load_module_graph`.
+        if inst.alias.is_none() && inst.substitutions.is_empty() {
             continue;
         }
         let Some(sub_path) = find_module_file(&inst.module, dir) else {
@@ -192,18 +193,14 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
             sub_map.insert(lhs.clone(), rhs.clone());
         }
 
-        // Map internal operator definitions of the instanced module to `{alias}_{name}`,
-        // unless explicitly substituted or overridden by a same-named constant/var/type in parent
-        // (e.g. `Ballot` in `Paxos` overriding `Voting.Ballot`).
-        // Keep `Spec` / `vars` as `{alias}_Spec` / `{alias}_vars` so `PROPERTY Alias!Spec`
-        // refinement properties can be lowered into real Spock temporal refinement checks!
+        // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
+        // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
+        // or overridden by a same-named constant/var/type in parent.
         let mut to_emit = Vec::new();
         for d in &sub.defs {
             if sub_map.contains_key(&d.name) {
                 continue;
             }
-            // If parent defines a same-named type set (like `Ballot`) and the instanced module
-            // defines it as `Nat`, let parent's definition win!
             if d.params.is_empty()
                 && matches!(d.body.kind, ExprKind::NatSet | ExprKind::IntSet)
                 && (parent_defs.contains(&d.name) || parent_consts.contains(&d.name))
@@ -213,10 +210,14 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
             if parent_vars.contains(&d.name) {
                 continue;
             }
-            let prefixed = format!("{alias}_{}", d.name);
-            sub_map.insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
-            alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
-            to_emit.push((prefixed, d.clone()));
+            if let Some(alias) = &inst.alias {
+                let prefixed = format!("{alias}_{}", d.name);
+                sub_map.insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
+                alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
+                to_emit.push((prefixed, d.clone()));
+            } else if !parent_defs.contains(&d.name) {
+                to_emit.push((d.name.clone(), d.clone()));
+            }
         }
 
         for (prefixed, mut d) in to_emit {
@@ -238,6 +239,8 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
         for a in &mut merged.assumes {
             a.expr = rewrite_alias_refs(&a.expr, &alias_renames);
         }
+    }
+    if !added_defs.is_empty() {
         // Prepend instanced defs so type inference sees them before dependent defs.
         let mut existing = std::mem::take(&mut merged.defs);
         added_defs.append(&mut existing);
@@ -1227,11 +1230,21 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
             "assumption" => {
                 let aname = child.child_by_field_name("name").map(|n| text_of(n, src).to_string());
                 if let Some(expr_node) = find_last_expr_child(child) {
-                    assumes.push(AssumeDecl {
-                        name: aname,
-                        expr: lower_expr(expr_node, src),
-                        span: span_of(child),
-                    });
+                    let expr = lower_expr(expr_node, src);
+                    let span = span_of(child);
+                    if let Some(ref name) = aname
+                        && !defs.iter().any(|d: &OpDef| d.name == *name)
+                    {
+                        defs.push(OpDef {
+                            name: name.clone(),
+                            params: Vec::new(),
+                            body: expr.clone(),
+                            is_local: false,
+                            is_recursive: false,
+                            span,
+                        });
+                    }
+                    assumes.push(AssumeDecl { name: aname, expr, span });
                 }
             }
             "recursive_declaration" => {
