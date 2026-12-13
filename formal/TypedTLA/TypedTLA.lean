@@ -23,6 +23,7 @@ import TypedTLA.POR
 import TypedTLA.Float
 import TypedTLA.Rational
 import TypedTLA.Ghost
+import TypedTLA.TraitsSROA
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -214,3 +215,16 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.ghost_erasure_ltl_iff
 #print axioms TypedTLA.ghost_erasure_fair_liveness_iff
 #print axioms TypedTLA.ghost_only_stutter_liveness_counterexample
+-- v0.16-v0.17: Traits, Linearity, Inter-Procedural Commit Rule & SROA Flattening
+#print axioms TypedTLA.linearity_no_double_consume
+#print axioms TypedTLA.canStop_sound
+#print axioms TypedTLA.performsEffect_sound
+#print axioms TypedTLA.commit_rule_sound
+#print axioms TypedTLA.commit_rule_necessary_counterexample
+#print axioms TypedTLA.sroa_unflatten_flatten_eq
+#print axioms TypedTLA.sroa_flatten_unflatten_eq
+#print axioms TypedTLA.sroa_k_step_reach_iff
+#print axioms TypedTLA.sroa_safety_deadlock_iff
+#print axioms TypedTLA.sroa_temporal_iff
+#print axioms TypedTLA.sroa_fairness_iff
+#print axioms TypedTLA.sroa_trace_unflatten_iff
