@@ -60,20 +60,24 @@ Tested with Lean `v4.36.0` (builds and verifies all proofs + `#print axioms` aud
 | Traits, Linearity, Inter-Procedural Commit Rule & SROA Subfield Flattening | `TypedTLA/TraitsSROA.lean` | `linearity_no_double_consume`, `canStop_sound`, `performsEffect_sound`, `commit_rule_sound`, `commit_rule_necessary_counterexample`, `sroa_unflatten_flatten_eq`, `sroa_flatten_unflatten_eq`, `sroa_k_step_reach_iff`, `sroa_safety_deadlock_iff`, `sroa_temporal_iff`, `sroa_fairness_iff`, `sroa_trace_unflatten_iff` |
 | RFD0007 State Views (`view = ..`): Concrete-Trace Soundness, Congruent Quotient Safety & Depth, Combined `view ∘ symmetry`, Non-Congruent Safety & Liveness Counterexamples | `TypedTLA/Views.lean` | `view_explorer_concrete_trace_sound`, `view_congruence_reach_iff`, `view_congruence_safety_sound_and_complete`, `view_congruence_shortest_depth_exact`, `view_symmetry_equivariant_congruence`, `view_symmetry_commuting_rep_congruence`, `view_noncongruent_drops_violation_counterexample`, `view_noncongruent_breaks_liveness_counterexample` |
 | Defunctionalized HOFs / Closures & `Result<T, E>` / `?` Hoisting: Step-by-Step Closure Equivalence, Capture Preservation, HOF Beta-Reduction, Hygienic `?` Lowering & Short-Circuiting | `TypedTLA/ClosuresTry.lean` | `defunc_eval_equiv`, `hof_beta_reduce_equiv`, `defunc_capture_preservation`, `try_hoist_equiv_gen`, `try_hoist_equiv`, `try_short_circuit_skips_rhs`, `try_hygiene_no_capture` |
+| RFD0016 Guard & Write Coverage Transforms (`requires.rs`, `writes.rs`): Stuttering-Probe Invariance, Conjunction Splitting, Unique-Cause MC/DC & Short-Circuit Refusal, Tail-Call Wrappers, Weak-Mutation Dual Evaluation & Blame-Drop Non-Interference | `TypedTLA/CoverageTransforms.lean` | `probe_augment_reach_iff`, `probe_augment_minDist_iff`, `probe_augment_safety_iff`, `probe_first_witness_is_shortest`, `probe_step_property_counterexample`, `splitRequire_eval_eq`, `splitRequire_atomic`, `uniqueCause_goal_iff`, `uniqueCause_any_goal_iff`, `shortCircuit_goal_iff`, `uniqueCause_implies_shortCircuit`, `shortCircuit_avoids_undef_witness`, `tailCall_wrapper_sound_and_complete`, `writeGoal_sound_and_complete`, `writeGoal_vs_guardGoal_separation_witness`, `writeGoal_blame_drop_preserves_remaining` |
 
 ## Coverage
 
-All 20 modules plus the root audit module `TypedTLA.lean` (`12,087` lines of pure Lean 4,
-101 `#print axioms` checks, zero `sorry`, zero Mathlib, zero custom axioms) mechanize the
-complete formal development of `paper/typed-tla.tex` end-to-end, including Prop. 8.5 (EPR
-decidability), the NNF LTL-to-Büchi tableau reduction, and named struct/variant lowering.
+All 29 modules plus the root audit module `TypedTLA.lean` (`19,414` lines of pure Lean 4,
+213 `#print axioms` checks, zero `sorry`, zero Mathlib, zero custom axioms) mechanize the
+complete formal development of `paper/typed-tla.tex` end-to-end (including Prop. 8.5 EPR
+decidability, the NNF LTL-to-Büchi tableau reduction, named struct/variant lowering, COI,
+and POR) alongside the v0.16–v0.17 language and algorithmic extensions (sized floats, exact
+rationals / `SmallRat`, `#field` ghost non-interference, traits / linearity / commit rule /
+SROA flattening, RFD0007 state views, defunctionalized closures / HOF beta-reduction /
+hygienic `?` hoisting, and RFD0016 guard & write coverage transforms).
 
 ## Scope
 
-This is mathematical meta-theory of the calculus in `paper/typed-tla.tex`, which describes
-the v0.13.0 language. It does not verify the Rust checker, its compiled engine, its SMT
-encoding or an application implementation. Features added on main after v0.13.0 add no
-theorem here: `Nat` (RFD0018) is not modelled, and the Rust implementation's support for
-it is tested, not proved, as are `exists` and multi-arm `any` (RFD0019), rooted modules
-(RFD0020) and the suite commands (RFD0021). The Lean `Nat` in these files is Lean's own
-natural-number type, used in the proofs, not Spock's `Nat`.
+This is mathematical meta-theory of Spock's calculus and core lowering / model-checking
+transforms. It does not verify the Rust checker, its compiled engine, its SMT encoding, or
+an application implementation. Features outside these modules—such as `Nat` (RFD0018),
+`exists` and multi-arm `any` (RFD0019), rooted modules (RFD0020), and the suite commands
+(RFD0021)—are tested in Rust rather than proved here. The Lean `Nat` in these files is
+Lean's own natural-number type, used in the proofs, not Spock's `Nat`.

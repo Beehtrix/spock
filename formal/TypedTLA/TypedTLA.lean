@@ -26,6 +26,7 @@ import TypedTLA.Ghost
 import TypedTLA.TraitsSROA
 import TypedTLA.Views
 import TypedTLA.ClosuresTry
+import TypedTLA.CoverageTransforms
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -247,3 +248,20 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.try_hoist_equiv
 #print axioms TypedTLA.try_short_circuit_skips_rhs
 #print axioms TypedTLA.try_hygiene_no_capture
+-- v0.16-v0.17: RFD0016 Guard & Write Coverage Transforms
+#print axioms TypedTLA.probe_augment_reach_iff
+#print axioms TypedTLA.probe_augment_minDist_iff
+#print axioms TypedTLA.probe_augment_safety_iff
+#print axioms TypedTLA.probe_first_witness_is_shortest
+#print axioms TypedTLA.probe_step_property_counterexample
+#print axioms TypedTLA.splitRequire_eval_eq
+#print axioms TypedTLA.splitRequire_atomic
+#print axioms TypedTLA.uniqueCause_goal_iff
+#print axioms TypedTLA.uniqueCause_any_goal_iff
+#print axioms TypedTLA.shortCircuit_goal_iff
+#print axioms TypedTLA.uniqueCause_implies_shortCircuit
+#print axioms TypedTLA.shortCircuit_avoids_undef_witness
+#print axioms TypedTLA.tailCall_wrapper_sound_and_complete
+#print axioms TypedTLA.writeGoal_sound_and_complete
+#print axioms TypedTLA.writeGoal_vs_guardGoal_separation_witness
+#print axioms TypedTLA.writeGoal_blame_drop_preserves_remaining
