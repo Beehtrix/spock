@@ -22,11 +22,12 @@ pub fn migrate_str(
     cfg_src: Option<&str>,
     opts: &MigrateOptions,
 ) -> Result<MigrateResult, String> {
-    let module = parse::parse_tla(tla_src)?;
+    let mut module = parse::parse_tla(tla_src)?;
     let cfg = match cfg_src {
         Some(s) => cfg::parse_cfg(s)?,
         None => TlcConfig::default(),
     };
+    parse::inline_primed_arg_calls(&mut module, &cfg);
     let env = infer::infer_module(&module, &cfg);
     Ok(emit::emit_spock(&module, &cfg, &env, opts))
 }
@@ -57,6 +58,8 @@ pub fn migrate_file(
     } else {
         TlcConfig::default()
     };
+
+    parse::inline_primed_arg_calls(&mut merged, &cfg);
 
     let mut effective_opts = opts.clone();
     if effective_opts.source_name.is_none() {

@@ -432,7 +432,7 @@ fn tlaplus_examples_corpus_exact_parity() {
             "GermanProtocol/MCGermanControl.tla",
             "GermanProtocol/MCGermanControl.cfg",
             true,
-            735,
+            1461,
             19,
         ),
         (

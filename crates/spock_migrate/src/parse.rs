@@ -252,6 +252,55 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
     inline_let_op_defs(merged);
 }
 
+/// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
+/// `Send(p, req, memInt, memInt')` where `.cfg` overrides `Send <- MCSend` and
+/// `MCSend(p, d, oldMemInt, newMemInt) == newMemInt = <<p, d>>`).
+pub fn inline_primed_arg_calls(module: &mut TlaModule, cfg: &crate::cfg::TlcConfig) {
+    let mut overrides: HashMap<String, String> = HashMap::new();
+    for assign in &cfg.constants {
+        if assign.module.is_none()
+            && let crate::cfg::AssignKind::Override(target) = &assign.kind
+        {
+            overrides.insert(assign.name.clone(), target.clone());
+        }
+    }
+    let op_defs: HashMap<String, OpDef> =
+        module.defs.iter().map(|d| (d.name.clone(), d.clone())).collect();
+    for d in &mut module.defs {
+        d.body = expand_primed_arg_calls(&d.body, &op_defs, &overrides, 0);
+    }
+}
+
+fn expand_primed_arg_calls(
+    expr: &Expr,
+    op_defs: &HashMap<String, OpDef>,
+    overrides: &HashMap<String, String>,
+    depth: usize,
+) -> Expr {
+    if depth > 8 {
+        return expr.clone();
+    }
+    if let ExprKind::Apply { callee, args } = &expr.kind
+        && let ExprKind::Ident(fname) = &callee.kind
+        && args.iter().any(crate::action::expr_has_prime)
+    {
+        let resolved = overrides.get(fname).unwrap_or(fname);
+        if let Some(def) = op_defs.get(resolved)
+            && def.params.len() == args.len()
+            && def.params.iter().all(|p| p.arity == 0)
+        {
+            let mut val_map: HashMap<String, Expr> = HashMap::new();
+            let fn_map: HashMap<String, Expr> = HashMap::new();
+            for (p, a) in def.params.iter().zip(args.iter()) {
+                val_map.insert(p.name.clone(), expand_primed_arg_calls(a, op_defs, overrides, depth + 1));
+            }
+            let subst = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
+            return expand_primed_arg_calls(&subst, op_defs, overrides, depth + 1);
+        }
+    }
+    map_expr_children(expr, &|c| expand_primed_arg_calls(c, op_defs, overrides, depth))
+}
+
 /// Inline non-recursive parameterized `LET F(x, y) == body IN tail` operator definitions
 /// (e.g. `PaxosCommit`'s `LET Decided(rm, v) == ...`, `CarTalkPuzzle`'s `LET SolutionFor(w, B) == ...`).
 pub fn inline_let_op_defs(module: &mut TlaModule) {
@@ -1247,8 +1296,27 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                     }
                 }
             }
-            // Theorems, lemmas, proofs, nested modules — skip for model migration.
-            "theorem" | "use_or_hide" | "module" => {}
+            // Named theorems (`THEOREM T1 == \A x \in Nat: ...`) can be referenced in `ASSUME T1`.
+            "theorem" => {
+                if let Some(stmt_n) = node.child_by_field_name("statement") {
+                    if stmt_n.kind() == "operator_definition" {
+                        defs.push(lower_op_def(stmt_n, src, false));
+                    } else if let Some(name_n) = node.child_by_field_name("name") {
+                        let tname = text_of(name_n, src).trim().to_string();
+                        let body = lower_expr(stmt_n, src);
+                        defs.push(OpDef {
+                            name: tname,
+                            params: Vec::new(),
+                            body,
+                            is_local: false,
+                            is_recursive: false,
+                            span: span_of(node),
+                        });
+                    }
+                }
+            }
+            // Proof directives & nested modules — skip for model migration.
+            "use_or_hide" | "module" => {}
             _ => {}
         }
     }

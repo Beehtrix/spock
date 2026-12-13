@@ -738,6 +738,48 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
                 free_idents(v, out);
             }
         }
+        ExprKind::Choose { pat, domain, body } => {
+            if let Some(d) = domain {
+                free_idents(d, out);
+            }
+            let mut inner = HashSet::new();
+            free_idents(body, &mut inner);
+            for n in pat.names() {
+                inner.remove(n);
+            }
+            out.extend(inner);
+        }
+        ExprKind::UnboundedQuant { vars, body, .. } => {
+            let mut inner = HashSet::new();
+            free_idents(body, &mut inner);
+            for v in vars {
+                inner.remove(v);
+            }
+            out.extend(inner);
+        }
+        ExprKind::FuncSet { domain, codomain } => {
+            free_idents(domain, out);
+            free_idents(codomain, out);
+        }
+        ExprKind::RecordSet(fs) => {
+            for (_, d) in fs {
+                free_idents(d, out);
+            }
+        }
+        ExprKind::ModuleRef { prefix, op } => {
+            if let ExprKind::Ident(op_name) = &op.kind {
+                out.insert(format!("{}_{}", prefix.join("_"), op_name));
+            }
+            free_idents(op, out);
+        }
+        ExprKind::Stutter { action, vars, .. } => {
+            free_idents(action, out);
+            free_idents(vars, out);
+        }
+        ExprKind::Fairness { vars, action, .. } => {
+            free_idents(vars, out);
+            free_idents(action, out);
+        }
         ExprKind::Except { base, updates } => {
             free_idents(base, out);
             for u in updates {
@@ -786,6 +828,53 @@ pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
             primed_refs(cond, out);
             primed_refs(then_br, out);
             primed_refs(else_br, out);
+        }
+        ExprKind::Case { arms, other } => {
+            for (g, v) in arms {
+                primed_refs(g, out);
+                primed_refs(v, out);
+            }
+            if let Some(o) = other {
+                primed_refs(o, out);
+            }
+        }
+        ExprKind::Let { defs, body } => {
+            for d in defs {
+                primed_refs(&d.body, out);
+            }
+            primed_refs(body, out);
+        }
+        ExprKind::Quant { bounds, body, .. } => {
+            for b in bounds {
+                primed_refs(&b.domain, out);
+            }
+            primed_refs(body, out);
+        }
+        ExprKind::UnboundedQuant { body, .. } => primed_refs(body, out),
+        ExprKind::Choose { domain, body, .. } => {
+            if let Some(d) = domain {
+                primed_refs(d, out);
+            }
+            primed_refs(body, out);
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            primed_refs(&bound.domain, out);
+            primed_refs(filter, out);
+        }
+        ExprKind::SetMap { expr: e, bounds } | ExprKind::FuncLit { bounds, body: e } => {
+            for b in bounds {
+                primed_refs(&b.domain, out);
+            }
+            primed_refs(e, out);
+        }
+        ExprKind::FuncSet { domain, codomain } => {
+            primed_refs(domain, out);
+            primed_refs(codomain, out);
+        }
+        ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+            for (_, v) in fs {
+                primed_refs(v, out);
+            }
         }
         ExprKind::FuncApply { base, args } => {
             primed_refs(base, out);
