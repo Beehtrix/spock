@@ -1297,21 +1297,40 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                 }
             }
             // Named theorems (`THEOREM T1 == \A x \in Nat: ...`) can be referenced in `ASSUME T1`.
+            // Only lower a theorem whose name doesn't shadow an existing operator definition!
             "theorem" => {
                 if let Some(stmt_n) = node.child_by_field_name("statement") {
                     if stmt_n.kind() == "operator_definition" {
-                        defs.push(lower_op_def(stmt_n, src, false));
+                        let d = lower_op_def(stmt_n, src, false);
+                        if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
+                            defs.push(d);
+                        }
                     } else if let Some(name_n) = node.child_by_field_name("name") {
                         let tname = text_of(name_n, src).trim().to_string();
-                        let body = lower_expr(stmt_n, src);
-                        defs.push(OpDef {
-                            name: tname,
-                            params: Vec::new(),
-                            body,
-                            is_local: false,
-                            is_recursive: false,
-                            span: span_of(node),
-                        });
+                        if !tname.is_empty() && !defs.iter().any(|ex| ex.name == tname) {
+                            let body = lower_expr(stmt_n, src);
+                            defs.push(OpDef {
+                                name: tname,
+                                params: Vec::new(),
+                                body,
+                                is_local: false,
+                                is_recursive: false,
+                                span: span_of(node),
+                            });
+                        }
+                    }
+                } else {
+                    // Fallback: `THEOREM Name == body` where tree-sitter attaches `operator_definition`
+                    // as the first named child before any proof.
+                    let mut cursor = node.walk();
+                    for child in node.named_children(&mut cursor) {
+                        if child.kind() == "operator_definition" {
+                            let d = lower_op_def(child, src, false);
+                            if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
+                                defs.push(d);
+                            }
+                            break;
+                        }
                     }
                 }
             }

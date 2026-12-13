@@ -897,8 +897,19 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
 pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Postfix(PostfixOp::Prime, inner) => {
-            if let ExprKind::Ident(n) = &inner.kind {
-                out.insert(n.clone());
+            match &inner.kind {
+                ExprKind::Ident(n) => {
+                    out.insert(n.clone());
+                }
+                ExprKind::Apply { callee, args } => {
+                    if let ExprKind::Ident(n) = &callee.kind {
+                        out.insert(n.clone());
+                    }
+                    for a in args {
+                        primed_refs(a, out);
+                    }
+                }
+                _ => primed_refs(inner, out),
             }
         }
         ExprKind::Prefix(_, e) | ExprKind::FieldAccess(e, _) => primed_refs(e, out),
@@ -1013,6 +1024,10 @@ pub fn is_action_expr(expr: &Expr, env: &TypeEnv) -> bool {
         ExprKind::Let { body, .. } => is_action_expr(body, env),
         ExprKind::If { then_br, else_br, .. } => {
             is_action_expr(then_br, env) || is_action_expr(else_br, env)
+        }
+        ExprKind::Case { arms, other } => {
+            arms.iter().any(|(_, v)| is_action_expr(v, env))
+                || other.as_ref().is_some_and(|o| is_action_expr(o, env))
         }
         _ => false,
     }
