@@ -133,10 +133,13 @@ struct WatchToolArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct LintToolArgs {
-    /// Path to the `.spock` specification file.
-    spec: String,
-    /// Optional model name (required only if the file declares multiple models).
+    /// Path to a `.spock` file or directory to search recursively. If omitted, discovers
+    /// `./spec` inside the workspace root (or `root` if provided).
+    spec: Option<String>,
+    /// Optional exact model name to lint across selected files.
     model: Option<String>,
+    /// Optional substring filter matching `FILE MODEL`.
+    filter: Option<String>,
     /// Optional source root directory for `use` imports.
     root: Option<String>,
     /// Optional distinct-state budget for measuring suggested symmetries with vs. without.
@@ -394,22 +397,56 @@ impl SpockMcpServer {
 
     #[tool(
         name = "spock_lint",
-        description = "Lint a `.spock` model for symmetry issues, dead actions, redundant guards, and unreachable decision arms, with structured fixes and optional measured reductions."
+        description = "Lint one or more `.spock` models (a file, a directory, or default `./spec`) for symmetry issues, dead actions, redundant guards, and unreachable decision arms, with structured fixes and optional measured reductions."
     )]
     fn spock_lint(&self, Parameters(args): Parameters<LintToolArgs>) -> Result<String, String> {
-        let spec_path = self.resolve_path(&args.spec, "spec")?;
-        let spec = spec_path.display().to_string();
         let root_path = self.resolve_opt_path(args.root.as_deref(), "root")?.map(PathBuf::from);
-        let (source, program) =
-            crate::load_with_root(&spec, args.model.as_deref(), root_path.as_deref(), false)
-                .map_err(|not| not.text)?;
+        let paths = match args.spec.as_deref() {
+            Some(raw) => vec![self.resolve_path(raw, "spec")?],
+            None => {
+                if let Some(root) = &root_path {
+                    vec![root.clone()]
+                } else if let Some(ws) = &self.workspace_root {
+                    vec![self.resolve_path(&ws.join("spec").display().to_string(), "spec")?]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        let selection = crate::suite::select::Selection {
+            paths,
+            root: root_path.clone(),
+            model: args.model,
+            filter: args.filter,
+        };
+        let cases = crate::suite::select::select(&selection, false).map_err(|e| e.to_string())?;
         let options = spock_lint::LintOptions {
             measure: args.measure.map(|n| n.clamp(1, 1_000_000)),
             max_distinct: args.max_distinct.unwrap_or(100_000).clamp(1, 1_000_000),
             no_search: args.no_search,
         };
-        let report = spock_lint::lint(&spec, &source, &program, &options);
-        serde_json::to_string_pretty(&spock_lint::to_json(&report)).map_err(|e| e.to_string())
+        let mut reports = Vec::with_capacity(cases.len());
+        for case in &cases {
+            match &case.subject {
+                crate::suite::select::Subject::File(problem) => {
+                    return Err(problem.detail.clone());
+                }
+                crate::suite::select::Subject::Model(model_name) => {
+                    let (source, program) = crate::load_with_root(
+                        &case.spec,
+                        Some(model_name),
+                        root_path.as_deref(),
+                        false,
+                    )
+                    .map_err(|not| not.text)?;
+                    let report = spock_lint::lint(&case.spec, &source, &program, &options);
+                    reports.push(spock_lint::to_json(&report));
+                }
+            }
+        }
+        let payload =
+            if reports.len() == 1 { reports.pop().unwrap() } else { json!({ "reports": reports }) };
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
     }
 
     #[tool(
