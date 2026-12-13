@@ -256,6 +256,8 @@ pub(crate) struct Vm<'c, 's> {
     cur_overflow: Overflow,
     /// When running `init` on several workers: which of its units are this worker's.
     pub split: Option<Splitter<'c>>,
+    /// Optional loop/call budget for bounded compile-time constant folding (`usize::MAX` = unlimited).
+    step_budget: usize,
 }
 
 impl<'c, 's> Vm<'c, 's> {
@@ -279,7 +281,28 @@ impl<'c, 's> Vm<'c, 's> {
             next_overflow: Overflow::new(code.layout.fields.len()),
             cur_overflow: Overflow::new(code.layout.fields.len()),
             split: None,
+            step_budget: usize::MAX,
         }
+    }
+
+    /// Runs `entry` on the VM loop with a step budget (for bounded compile-time folding).
+    pub fn run_bounded(
+        &mut self,
+        heap: &mut Heap<'s>,
+        entry: &Entry,
+        budget: usize,
+    ) -> Result<bool> {
+        let prev = self.step_budget;
+        self.step_budget = budget;
+        let base = self.stack.len();
+        let pc = self.code.pos(entry.at);
+        let r = self.exec(heap, pc, &[], &mut |_, _, _| Ok(true), base);
+        self.stack.truncate(base);
+        for frame in self.frames.drain(..) {
+            self.running[frame.func as usize] -= 1;
+        }
+        self.step_budget = prev;
+        r
     }
 
     /// Runs the code at `entry` in the current state `cur`. Returns `false` if `emit` stopped
@@ -294,7 +317,7 @@ impl<'c, 's> Vm<'c, 's> {
         let base = self.stack.len();
         let code = self.code;
         let pc = code.pos(entry.at);
-        let r = match &code.native {
+        let r = match code.native.get() {
             Some(native) => native.run(self, heap, pc, cur, emit, base),
             None => self.exec(heap, pc, cur, emit, base),
         };
@@ -811,10 +834,18 @@ impl<'c, 's> Vm<'c, 's> {
                     let src = self.regs[src as usize];
                     tri!(self.iter_subsets(heap, it, src));
                 }
-                Inst::IterNext { it, dst, done } => match self.iters[it as usize].next() {
-                    Some(w) => self.regs[dst as usize] = w,
-                    None => pc = done.0 as usize,
-                },
+                Inst::IterNext { it, dst, done } => {
+                    if self.step_budget != usize::MAX {
+                        if self.step_budget == 0 {
+                            return Err(Error::new("compile-time fold budget exceeded"));
+                        }
+                        self.step_budget -= 1;
+                    }
+                    match self.iters[it as usize].next() {
+                        Some(w) => self.regs[dst as usize] = w,
+                        None => pc = done.0 as usize,
+                    }
+                }
                 Inst::Cached { epoch, it, to } => {
                     // A loop has started at least once inside it, and registers start as
                     // false, raw 0: nothing is cached at first.
@@ -879,6 +910,12 @@ impl<'c, 's> Vm<'c, 's> {
                     self.regs[dst as usize] = heap.payload(self.regs[src as usize], index);
                 }
                 Inst::CallFn { func, args, dst } => {
+                    if self.step_budget != usize::MAX {
+                        if self.step_budget == 0 {
+                            return Err(Error::new("compile-time fold budget exceeded"));
+                        }
+                        self.step_budget -= 1;
+                    }
                     pc = tri!(self.call_fn(func, args, dst, pc));
                 }
                 Inst::RetFn { src } => pc = self.leave(src),

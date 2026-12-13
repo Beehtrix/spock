@@ -77,7 +77,7 @@ impl Backend {
 /// Checks `program` on `options.workers` cores. Everything the engine can't do, from a
 /// construct it doesn't compile yet to an error while checking, is an [`Outcome::Error`].
 pub fn check(program: &spock_ir::Program, options: &Options) -> Report {
-    check_on(program, options, Backend::default())
+    search::check_tiered(program, options, Backend::default())
 }
 
 /// [`check`], with the code run by `backend`.

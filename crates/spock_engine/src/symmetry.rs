@@ -19,6 +19,7 @@ use crate::{
     layout::Layout,
     order,
     rt::{Error, Heap},
+    store::Kind,
     word::{Tag, Word},
 };
 
@@ -48,6 +49,14 @@ pub(crate) struct Symmetry {
     /// For each renaming, the slot each slot's value comes from: itself, except in a map
     /// field with a slot per key whose keys are renamed.
     sources: Vec<Vec<u32>>,
+    /// Slots that never change under any renaming (`!renamed[s]` and `sources[k][s] == s`).
+    invariant_slots: Vec<u32>,
+    /// Remaining slots ordered cheapest-first (scalar map slots -> atoms -> non-renamed -> compound).
+    varying_slots: Vec<u32>,
+    /// `varying_renamed[i] == renamed[varying_slots[i]]`.
+    varying_renamed: Vec<bool>,
+    /// For each renaming `k`, `varying_sources[k][i] == sources[k][varying_slots[i]]`.
+    varying_sources: Vec<Vec<u32>>,
 }
 
 impl Symmetry {
@@ -109,14 +118,37 @@ impl Symmetry {
         let mut renamed = vec![false; layout.slots];
         let mut sources: Vec<Vec<u32>> =
             perms.iter().map(|_| (0..layout.slots as u32).collect()).collect();
+        let mut slot_cost = vec![3u8; layout.slots];
         for (i, field) in fields.iter().enumerate() {
             let f = layout.fields[i];
             let slots = f.slot as usize..f.slot as usize + layout.width(i);
-            let (keys, values) = match (program.ty(field.ty), f.keys) {
-                (Type::Map(k, v), Some(_)) => (mentions.ty(program, *k), mentions.ty(program, *v)),
-                _ => (false, mentions.ty(program, field.ty)),
+            let (keys, values, val_ty) = match (program.ty(field.ty), f.keys) {
+                (Type::Map(k, v), Some(_)) => (mentions.ty(program, *k), mentions.ty(program, *v), *v),
+                _ => (false, mentions.ty(program, field.ty), field.ty),
             };
             renamed[slots.clone()].fill(values);
+            let cost = match (values, program.ty(val_ty)) {
+                (
+                    false,
+                    Type::Bool
+                    | Type::Int
+                    | Type::Nat
+                    | Type::Range { .. }
+                    | Type::BitVec(_)
+                    | Type::Float(_)
+                    | Type::Rational
+                    | Type::Char
+                    | Type::String,
+                ) => 0,
+                (true, Type::Def(id))
+                    if matches!(program.def(*id).kind, TypeDefKind::Atoms(_)) =>
+                {
+                    1
+                }
+                (false, _) => 2,
+                (true, _) => 3,
+            };
+            slot_cost[slots.clone()].fill(cost);
             let Some(domain) = f.keys.filter(|_| keys) else { continue };
             let domain = &layout.domains[domain as usize];
             for (perm, sources) in perms.iter().zip(&mut sources) {
@@ -127,7 +159,32 @@ impl Symmetry {
                 }
             }
         }
-        Ok(Some(Symmetry { perms, renamed, sources }))
+        let mut invariant_slots = Vec::new();
+        let mut varying_slots = Vec::new();
+        for s in 0..layout.slots {
+            let invariant = !renamed[s] && sources.iter().all(|src| src[s] == s as u32);
+            if invariant {
+                invariant_slots.push(s as u32);
+            } else {
+                varying_slots.push(s as u32);
+            }
+        }
+        varying_slots.sort_by_key(|&s| (slot_cost[s as usize], s));
+        let varying_renamed: Vec<bool> =
+            varying_slots.iter().map(|&s| renamed[s as usize]).collect();
+        let varying_sources: Vec<Vec<u32>> = sources
+            .iter()
+            .map(|src| varying_slots.iter().map(|&s| src[s as usize]).collect())
+            .collect();
+        Ok(Some(Symmetry {
+            perms,
+            renamed,
+            sources,
+            invariant_slots,
+            varying_slots,
+            varying_renamed,
+            varying_sources,
+        }))
     }
 }
 
@@ -241,10 +298,14 @@ fn generators(sizes: &[Option<usize>]) -> Vec<Perm> {
 /// A worker's renaming of states: its cache of renamed values, and room for two states.
 #[derive(Default)]
 pub(crate) struct Renamer {
-    /// Renamed compound values, by value and renaming.
-    cache: FxHashMap<(Word, u32), Word>,
+    /// Renamed compound values, indexed by permutation index `k`.
+    cache: Vec<FxHashMap<Word, Word>>,
+    cache_entries: usize,
     best: Vec<Word>,
     candidate: Vec<Word>,
+    /// Reusable stack scratch buffers for zero-allocation recursive renaming.
+    scratch: Vec<Word>,
+    pairs: Vec<(Word, Word)>,
 }
 
 /// Cached renamings a worker keeps before it starts over.
@@ -252,10 +313,60 @@ const CACHE_MAX: usize = 1 << 20;
 
 impl Renamer {
     /// The least renaming of `state` in spock's order: the state's key.
-    pub(crate) fn key(&mut self, sym: &Symmetry, heap: &mut Heap, state: &[Word]) -> &[Word] {
-        if self.cache.len() > CACHE_MAX {
-            self.cache.clear();
+    ///
+    /// When `keep_slot_order` is `false` (no `view`), slots are ordered cheapest-first and
+    /// permutation-invariant slots are skipped in the comparison loop; the returned tuple is
+    /// still a canonical orbit key of `state.len()` words.
+    pub(crate) fn key(
+        &mut self,
+        sym: &Symmetry,
+        heap: &mut Heap,
+        state: &[Word],
+        keep_slot_order: bool,
+    ) -> &[Word] {
+        if self.cache_entries > CACHE_MAX {
+            for m in &mut self.cache {
+                m.clear();
+            }
+            self.cache_entries = 0;
         }
+        if self.cache.len() < sym.perms.len() {
+            self.cache.resize_with(sym.perms.len(), FxHashMap::default);
+        }
+        if keep_slot_order {
+            return self.key_slot_order(sym, heap, state);
+        }
+        self.best.clear();
+        for &s in &sym.invariant_slots {
+            self.best.push(state[s as usize]);
+        }
+        let inv_len = self.best.len();
+        for &s in &sym.varying_slots {
+            self.best.push(state[s as usize]);
+        }
+        for (k, perm) in sym.perms.iter().enumerate() {
+            let sources = &sym.varying_sources[k];
+            let mut order = Ordering::Equal;
+            self.candidate.clear();
+            for (j, (&src, &renamed)) in sources.iter().zip(&sym.varying_renamed).enumerate() {
+                let w = state[src as usize];
+                let w = if renamed { self.value(heap, perm, Some(k), w) } else { w };
+                if order == Ordering::Equal && w != self.best[inv_len + j] {
+                    order = order::cmp(heap.store, w, self.best[inv_len + j]);
+                    if order == Ordering::Greater {
+                        break;
+                    }
+                }
+                self.candidate.push(w);
+            }
+            if order == Ordering::Less {
+                self.best[inv_len..].copy_from_slice(&self.candidate);
+            }
+        }
+        &self.best
+    }
+
+    fn key_slot_order(&mut self, sym: &Symmetry, heap: &mut Heap, state: &[Word]) -> &[Word] {
         self.best.clear();
         self.best.extend_from_slice(state);
         for (k, perm) in sym.perms.iter().enumerate() {
@@ -264,7 +375,7 @@ impl Renamer {
             self.candidate.clear();
             for (j, renamed) in sym.renamed.iter().enumerate() {
                 let w = state[sources[j] as usize];
-                let w = if *renamed { self.value(heap, perm, Some(k as u32), w) } else { w };
+                let w = if *renamed { self.value(heap, perm, Some(k), w) } else { w };
                 if order == Ordering::Equal && w != self.best[j] {
                     order = order::cmp(heap.store, w, self.best[j]);
                     if order == Ordering::Greater {
@@ -282,7 +393,7 @@ impl Renamer {
 
     /// `w` with its atoms renamed by `perm`, cached under `k` if it has one. A value's atoms
     /// carry their type, so the value says what to rename.
-    fn value(&mut self, heap: &mut Heap, perm: &Perm, k: Option<u32>, w: Word) -> Word {
+    fn value(&mut self, heap: &mut Heap, perm: &Perm, k: Option<usize>, w: Word) -> Word {
         match w.tag() {
             Tag::Bool
             | Tag::Int
@@ -298,39 +409,79 @@ impl Renamer {
             _ => {}
         }
         if let Some(k) = k
-            && let Some(renamed) = self.cache.get(&(w, k))
+            && let Some(&renamed) = self.cache[k].get(&w)
         {
-            return *renamed;
+            return renamed;
         }
-        let words = heap.store.words(w).to_vec();
+        let base = self.scratch.len();
+        let orig_words = heap.store.words(w);
+        let len = orig_words.len();
+        self.scratch.extend_from_slice(orig_words);
         // A constructor's first word is its `Ctor` word, which renaming leaves alone.
         let start = usize::from(w.tag() == Tag::Data);
-        let mut parts: Vec<Word> =
-            words[start..].iter().map(|x| self.value(heap, perm, k, *x)).collect();
-        let renamed = match w.tag() {
-            Tag::Data => heap.data(words[0], &parts),
-            Tag::Tuple => heap.tuple(&parts),
-            Tag::Seq => heap.seq(&parts),
-            Tag::Set => heap.set(&mut parts),
-            Tag::Map => {
-                let mut pairs: Vec<(Word, Word)> =
-                    parts.as_chunks::<2>().0.iter().map(|[k, v]| (*k, *v)).collect();
-                heap.map(&mut pairs).expect("a renaming keeps a map's keys apart")
+        let mut changed = false;
+        let mut keys_changed = false;
+        for i in start..len {
+            let orig = self.scratch[base + i];
+            let ren = self.value(heap, perm, k, orig);
+            if ren != orig {
+                self.scratch[base + i] = ren;
+                changed = true;
+                if (i - start) & 1 == 0 {
+                    keys_changed = true;
+                }
             }
-            Tag::Bool
-            | Tag::Int
-            | Tag::Big
-            | Tag::Ctor
-            | Tag::Atom
-            | Tag::BitVec
-            | Tag::Float
-            | Tag::Rational
-            | Tag::SmallRat
-            | Tag::Char
-            | Tag::String => unreachable!(),
+        }
+        let renamed = if !changed {
+            w
+        } else {
+            match w.tag() {
+                Tag::Data => heap.intern_raw(Kind::Data, &self.scratch[base..base + len]),
+                Tag::Tuple => heap.intern_raw(Kind::Tuple, &self.scratch[base..base + len]),
+                Tag::Seq => heap.intern_raw(Kind::Seq, &self.scratch[base..base + len]),
+                Tag::Set => {
+                    let store = heap.store;
+                    self.scratch[base..base + len]
+                        .sort_unstable_by(|a, b| order::cmp(store, *a, *b));
+                    heap.intern_raw(Kind::Set, &self.scratch[base..base + len])
+                }
+                Tag::Map => {
+                    if !keys_changed {
+                        heap.intern_raw(Kind::Map, &self.scratch[base..base + len])
+                    } else {
+                        let pbase = self.pairs.len();
+                        for &[mk, mv] in self.scratch[base..base + len].as_chunks::<2>().0 {
+                            self.pairs.push((mk, mv));
+                        }
+                        let store = heap.store;
+                        self.pairs[pbase..].sort_unstable_by(|a, b| order::cmp(store, a.0, b.0));
+                        let mut idx = base;
+                        for &(mk, mv) in &self.pairs[pbase..] {
+                            self.scratch[idx] = mk;
+                            self.scratch[idx + 1] = mv;
+                            idx += 2;
+                        }
+                        self.pairs.truncate(pbase);
+                        heap.intern_raw(Kind::Map, &self.scratch[base..base + len])
+                    }
+                }
+                Tag::Bool
+                | Tag::Int
+                | Tag::Big
+                | Tag::Ctor
+                | Tag::Atom
+                | Tag::BitVec
+                | Tag::Float
+                | Tag::Rational
+                | Tag::SmallRat
+                | Tag::Char
+                | Tag::String => unreachable!(),
+            }
         };
+        self.scratch.truncate(base);
         if let Some(k) = k {
-            self.cache.insert((w, k), renamed);
+            self.cache[k].insert(w, renamed);
+            self.cache_entries += 1;
         }
         renamed
     }

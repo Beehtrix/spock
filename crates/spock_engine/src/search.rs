@@ -133,7 +133,7 @@ impl Keys {
         }
         // RFD0007: key is view(least_renaming(state)), view(state), or least_renaming(state).
         let target = match &compiled.symmetry {
-            Some(symmetry) => self.renamer.key(symmetry, heap, state),
+            Some(symmetry) => self.renamer.key(symmetry, heap, state, compiled.view.is_some()),
             None => state,
         };
         if let Some(view) = &compiled.view {
@@ -400,7 +400,12 @@ fn overflowing(
 /// Compiles `program` and checks it on `options.workers` cores, with the safety parts of its
 /// temporal properties.
 pub(crate) fn check(program: &Program, options: &Options, backend: Backend) -> Report {
-    checked(program, options, backend, false, None).0
+    checked(program, options, backend, false, None, false).0
+}
+
+/// Like [`check`], using tiered execution (Tier 0 VM -> Tier 1 Cranelift JIT once hot).
+pub(crate) fn check_tiered(program: &Program, options: &Options, backend: Backend) -> Report {
+    checked(program, options, backend, false, None, true).0
 }
 
 /// [`check`], then the coverage of `next`'s actions when nothing was violated
@@ -410,7 +415,7 @@ pub(crate) fn cover_actions(
     options: &Options,
     backend: Backend,
 ) -> (Report, Option<Coverage>) {
-    checked(program, options, backend, true, None)
+    checked(program, options, backend, true, None, true)
 }
 
 /// [`check`], recording which arms of the model's decisions some reachable state's successors
@@ -421,7 +426,7 @@ pub(crate) fn check_arms(
     backend: Backend,
 ) -> (Report, Vec<(Arm, bool)>) {
     let mut arms = Vec::new();
-    let report = checked(program, options, backend, false, Some(&mut arms)).0;
+    let report = checked(program, options, backend, false, Some(&mut arms), true).0;
     (report, arms)
 }
 
@@ -431,6 +436,7 @@ fn checked(
     backend: Backend,
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
+    tiered: bool,
 ) -> (Report, Option<Coverage>) {
     let flat = spock_ir::sroa::flatten_opaque_fields(program);
     let active = flat.as_ref().map_or(program, |f| &f.program);
@@ -440,7 +446,8 @@ fn checked(
         None
     };
     let search_prog = coi.as_ref().map_or(active, |c| &c.program);
-    let (mut report, mut coverage) = checked_inner(search_prog, options, backend, cover, arms);
+    let (mut report, mut coverage) =
+        checked_inner(search_prog, options, backend, cover, arms, tiered);
     if let Some(c) = &coi {
         replay_coi_trace(active, &c.live_fields, &mut report, backend);
     }
@@ -598,6 +605,7 @@ fn checked_inner(
     backend: Backend,
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
+    tiered: bool,
 ) -> (Report, Option<Coverage>) {
     let started = Instant::now();
     // Lowering the properties recurses over the spec too, so it runs on the big stack.
@@ -623,7 +631,7 @@ fn checked_inner(
             }
         };
         let (mut report, reached_graph_checks, coverage) =
-            run(&lowered, options, backend, cover, arms);
+            run(&lowered, options, backend, cover, arms, tiered);
         if !reached_graph_checks {
             report.unchecked = lowered.unchecked;
         } else if lowered.past.plan.is_some() {
@@ -1017,6 +1025,7 @@ fn seed_here<R: Send>(
     let unchecked = &lowered.unchecked;
     let workers = threads::workers(options.workers);
     let store = Store::new(FIRST_LOG2, workers + 1);
+    store.set_single_threaded(threads::inline(workers));
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
         distinct: distinct as u64,
@@ -1052,6 +1061,7 @@ fn seed_here<R: Send>(
     } else {
         (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0)
     };
+    seen.set_single_threaded(threads::inline(workers));
     let shared = Shared {
         workers,
         program,
@@ -1154,12 +1164,14 @@ fn run(
     backend: Backend,
     cover: bool,
     arms: Option<&mut Vec<(Arm, bool)>>,
+    tiered: bool,
 ) -> (Report, bool, Option<Coverage>) {
     let (program, initial, live, branch, past) =
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
     let started = Instant::now();
     let workers = threads::workers(options.workers);
     let store = Store::new(FIRST_LOG2, workers + 1);
+    store.set_single_threaded(threads::inline(workers));
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
         distinct: distinct as u64,
@@ -1190,6 +1202,7 @@ fn run(
         backend,
         options.por && !cover && arms.is_none() && options.max_distinct.is_none(),
         arms.is_some(),
+        tiered,
     ) {
         Ok(compiled) => compiled,
         Err(err) => {
@@ -1256,6 +1269,7 @@ fn run(
     } else {
         (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0)
     };
+    seen.set_single_threaded(threads::inline(workers));
     let shared = Shared {
         workers,
         program,
@@ -1516,6 +1530,18 @@ impl Search<'_, '_> {
             if frontier.is_empty() {
                 return (Outcome::Ok, depth);
             }
+            // Tier 0 (VM) -> Tier 1 (Cranelift JIT) promotion once the search has real work.
+            // Runs between levels while all workers wait at the barrier.
+            if shared.compiled.code.wants_native
+                && shared.compiled.code.native.get().is_none()
+                && (frontier.len() >= 64 || self.generated >= 1_024)
+                && let Err(err) = shared.compiled.code.promote_native(shared.store)
+            {
+                return (
+                    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() },
+                    depth,
+                );
+            }
             let arenas = shared.workers + 1;
             let level = Arc::new(Level {
                 watermarks: (0..arenas).map(|w| shared.seen.arena_len(w)).collect(),
@@ -1660,6 +1686,13 @@ impl Search<'_, '_> {
             }
         };
         let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
+        if ids.len() >= 256
+            && self.shared.compiled.code.wants_native
+            && self.shared.compiled.code.native.get().is_none()
+            && let Err(err) = self.shared.compiled.code.promote_native(self.shared.store)
+        {
+            return (temporal_error(err), Vec::new());
+        }
         if !live.properties.is_empty() {
             let outcome = self.liveness(live, &ids, graph.clone(), &initial);
             if outcome != Outcome::Ok {
@@ -2651,16 +2684,23 @@ fn expand_level<'s>(
     // Under a symmetry or view, an entry is the state and then its key (RFD0007).
     let batch = &mut Batch::new(compiled.entry_words());
     let mut por_succs: Vec<Vec<Word>> = Vec::new();
+    let claim = (n / (shared.workers * 8)).clamp(1, CLAIM);
     loop {
-        let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
+        if shared.needs_growth() {
+            shared.grow.requested.store(true, Ordering::Release);
+        }
+        if shared.grow.requested.load(Ordering::Acquire) {
+            shared.park();
+        }
+        let start = level.claim.fetch_add(claim, Ordering::Relaxed);
         if start >= n || start > level.cut.load(Ordering::Relaxed) {
             return;
         }
-        for p in start..(start + CLAIM).min(n) {
+        for p in start..(start + claim).min(n) {
             if p > level.cut.load(Ordering::Relaxed) {
                 return;
             }
-            if shared.grow.requested.load(Ordering::Acquire) {
+            if shared.grow.requested.load(Ordering::Relaxed) {
                 shared.park();
             }
             // SAFETY: frontier ids came from this set.
@@ -2742,7 +2782,7 @@ fn expand_level<'s>(
                     batch.push(at, entry, hash);
                     if batch.is_full() {
                         stop = look.flush(heap, batch);
-                        if stop.is_none() {
+                        if stop.is_none() && (k & 0xfff) == 0 {
                             // P1-T: a single state can emit > 2^20 successors; check & park between
                             // flushed batches (all inserted entries are published and arenas never
                             // move across table growth).
@@ -2791,9 +2831,6 @@ fn expand_level<'s>(
                     found.event = Some((pos, problem));
                 }
                 level.cut.fetch_min(p, Ordering::Relaxed);
-            }
-            if shared.needs_growth() {
-                shared.grow.requested.store(true, Ordering::Relaxed);
             }
         }
     }

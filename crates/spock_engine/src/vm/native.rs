@@ -192,7 +192,10 @@ impl Native {
         store: &Store,
     ) -> std::result::Result<Native, String> {
         let mut flags = settings::builder();
-        flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+        // Cranelift's ion register allocator is superlinear on huge monolithic CFGs;
+        // use fastalloc ("none") above 2,500 bytecode instructions so compile stays <30ms.
+        let opt = if code.insts.len() > 2_500 { "none" } else { "speed" };
+        flags.set("opt_level", opt).map_err(|e| e.to_string())?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
             .finish(settings::Flags::new(flags))

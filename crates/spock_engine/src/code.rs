@@ -530,11 +530,37 @@ pub(crate) struct Code {
     /// worker, only from false to true.
     pub arms: Vec<crate::report::Arm>,
     pub hits: Vec<std::sync::atomic::AtomicBool>,
-    /// The machine code of the finished program (RFD0004, slice 5), which every run runs.
-    pub native: Option<crate::vm::Native>,
+    /// The machine code of the finished program (RFD0004, slice 5), initialized either eagerly
+    /// or lazily when a tiered search crosses its promotion threshold.
+    pub native: std::sync::OnceLock<crate::vm::Native>,
+    /// Instruction positions that machine code may start at, for lazy tier-up.
+    pub native_entries: Vec<usize>,
+    /// Whether this code should be promoted to Cranelift machine code once hot.
+    pub wants_native: bool,
 }
 
 impl Code {
+    /// Compiles machine code for this `Code` if `wants_native` is set and not yet compiled.
+    pub(crate) fn promote_native(&self, store: &crate::store::Store) -> crate::rt::Result<()> {
+        if !self.wants_native || self.native.get().is_some() {
+            return Ok(());
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let built = crate::vm::Native::compile(self, &self.native_entries, store)
+                .map_err(|e| crate::rt::Error::new(format!("the engine couldn't make machine code: {e}")))?;
+            let _ = self.native.set(built);
+            Ok(())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = store;
+            Err(crate::rt::Error::new(
+                "wasm can't run machine code made at run time: check with the VM's loop",
+            ))
+        }
+    }
+
     /// Each arm, and whether a run of this code took it (read after the run).
     pub(crate) fn arm_hits(&self) -> Vec<(crate::report::Arm, bool)> {
         let hits = self.hits.iter().map(|h| h.load(std::sync::atomic::Ordering::Relaxed));

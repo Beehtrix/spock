@@ -22,7 +22,6 @@ use crate::{
     order::int_of,
     rt::{Error, Heap, MAX_ELEMENTS},
     types::TypeChecks,
-    vm::Native,
     vm::Vm,
     word::Word,
 };
@@ -244,6 +243,31 @@ fn match_rel_join_setof<'a>(
     eq_ok.then_some((r1, r2))
 }
 
+fn collect_pattern_locals(pat: &Pattern, out: &mut Vec<LocalId>) {
+    match pat {
+        Pattern::Bind(l) => out.push(*l),
+        Pattern::Ctor(_, _, subs) | Pattern::Struct(_, subs) | Pattern::Tuple(subs) => {
+            for s in subs {
+                collect_pattern_locals(s, out);
+            }
+        }
+        Pattern::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_locals(first, out);
+            }
+        }
+        Pattern::Wild
+        | Pattern::Bool(_)
+        | Pattern::Int(_)
+        | Pattern::BitVec(_)
+        | Pattern::Float(_)
+        | Pattern::Rational(_)
+        | Pattern::Char(_)
+        | Pattern::Str(_)
+        | Pattern::Atom(..) => {}
+    }
+}
+
 /// Whether `e` loops or calls, so that computing it once is worth a cache.
 fn costly(e: &Expr) -> bool {
     let mut costly = false;
@@ -285,31 +309,6 @@ enum Yield {
     Flag { reg: Reg, mark: Reg, done: Label },
 }
 
-/// Machine code for `code`, run from the instructions `entries` (RFD0004, slice 5), or none
-/// when `backend` is the VM's loop, which runs it then (RFD0011).
-fn machine_code(
-    backend: Backend,
-    code: &Code,
-    entries: &[usize],
-    store: &crate::store::Store,
-) -> R<Option<Native>> {
-    match backend {
-        Backend::Vm => Ok(None),
-        Backend::MachineCode => native(code, entries, store).map(Some),
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn native(code: &Code, entries: &[usize], store: &crate::store::Store) -> R<Native> {
-    Native::compile(code, entries, store)
-        .map_err(|e| Error::new(format!("the engine couldn't make machine code: {e}")))
-}
-
-#[cfg(target_family = "wasm")]
-fn native(_: &Code, _: &[usize], _: &crate::store::Store) -> R<Native> {
-    Err(Error::new("wasm can't run machine code made at run time: check with the VM's loop"))
-}
-
 /// Compiles `program` for the search, with `initial` checked on every initial state, and
 /// `live`, each with how many states it takes and how many arguments after them, for the
 /// liveness check. Its constants are run, and interned in `heap`.
@@ -320,20 +319,10 @@ pub(crate) fn compile(
     heap: &mut Heap,
     backend: Backend,
 ) -> R<Compiled> {
-    compile_with_por(program, initial, live, heap, backend, false)
+    compile_with_options(program, initial, live, heap, backend, false, false, false)
 }
 
-pub(crate) fn compile_with_por(
-    program: &Program,
-    initial: &[FnId],
-    live: &[(FnId, usize, usize)],
-    heap: &mut Heap,
-    backend: Backend,
-    por: bool,
-) -> R<Compiled> {
-    compile_with_options(program, initial, live, heap, backend, por, false)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_with_options(
     program: &Program,
     initial: &[FnId],
@@ -342,6 +331,7 @@ pub(crate) fn compile_with_options(
     backend: Backend,
     por: bool,
     arms: bool,
+    tiered: bool,
 ) -> R<Compiled> {
     let model = &program.model;
     for def in &program.types {
@@ -449,7 +439,11 @@ pub(crate) fn compile_with_options(
         .chain(params.values().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
-    c.code.native = machine_code(c.backend, &c.code, &entries, c.heap.store)?;
+    c.code.wants_native = c.backend == Backend::MachineCode;
+    c.code.native_entries = entries;
+    if c.code.wants_native && !tiered {
+        c.code.promote_native(c.heap.store)?;
+    }
     let vars = c.code.layout.slots;
     Ok(Compiled {
         code: c.code,
@@ -506,6 +500,10 @@ struct Compiler<'p, 'h, 's> {
     /// When compiling for `check_arms`: each arm's index in `Code::arms`. One arm per source
     /// location so an inlined function's decision is counted once.
     arms: Option<HashMap<crate::report::Arm, u32>>,
+    /// True while evaluating a `const` declaration or compile-time constant fold.
+    in_const: bool,
+    /// Cached compile-time evaluations of 0-arg pure functions (`None` = cannot fold / exceeded budget).
+    const_fns: HashMap<FnId, Option<Word>>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -548,6 +546,8 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             inlined: 0,
             splits: false,
             arms: None,
+            in_const: false,
+            const_fns: HashMap::new(),
         }
     }
 
@@ -651,31 +651,263 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     /// Runs each constant, in order, and keeps its value.
     fn constants(&mut self) -> R<()> {
         let p = self.p;
+        self.in_const = true;
         for k in &p.consts {
             let main = std::mem::take(&mut self.code);
             let fns = std::mem::take(&mut self.fns);
+            let pending = std::mem::take(&mut self.pending);
             let pool = std::mem::take(&mut self.pool);
             self.span = k.span;
             let at = self.label();
             self.place(at);
             let mut scope = Scope::new(k.locals.len());
             let Some(value) = &k.value else {
+                self.in_const = false;
                 return Err(Error::new(format!("constant {} is unbound", k.name)).at(k.span));
             };
             let result = self.expr(value, &mut scope)?;
             self.emit(Inst::Ret);
             self.functions()?;
             self.code.resolve();
-            let mut code = std::mem::replace(&mut self.code, main);
+            let code = std::mem::replace(&mut self.code, main);
             self.fns = fns;
+            self.pending = pending;
             self.pool = pool;
-            code.native = machine_code(self.backend, &code, &[code.pos(at)], self.heap.store)?;
+            // Constants run once: always evaluate on Tier 0 VM to avoid per-const JIT compile cost.
             let mut vm = Vm::new(&code, 0);
             vm.run(self.heap, &Entry { at, result }, &[], &mut |_, _, _| Ok(true))
                 .map_err(|e| e.context(&format!("the constant {}", k.name)))?;
             self.consts.push(vm.regs[result as usize]);
         }
+        self.in_const = false;
         Ok(())
+    }
+
+    /// Evaluates a closed, side-effect-free expression once at compile time on a bounded VM.
+    /// Returns `None` if evaluation fails or exceeds the step budget (preserving runtime error semantics).
+    fn eval_const_expr(&mut self, e: &Expr, locals_len: usize) -> Option<Word> {
+        if self.in_const || self.arms.is_some() {
+            return None;
+        }
+        let main = std::mem::take(&mut self.code);
+        let fns = std::mem::take(&mut self.fns);
+        let pending = std::mem::take(&mut self.pending);
+        let pool = std::mem::take(&mut self.pool);
+        let loops = std::mem::take(&mut self.loops);
+        let reads = self.reads.take();
+        let splits = std::mem::replace(&mut self.splits, false);
+        let inlined = std::mem::replace(&mut self.inlined, 0);
+        let saved_span = self.span;
+        self.in_const = true;
+
+        self.span = e.span;
+        let at = self.label();
+        self.place(at);
+        let mut scope = Scope::new(locals_len);
+        let compiled = self.expr(e, &mut scope).and_then(|result| {
+            self.emit(Inst::Ret);
+            self.functions()?;
+            self.code.resolve();
+            Ok(result)
+        });
+        let code = std::mem::replace(&mut self.code, main);
+        self.fns = fns;
+        self.pending = pending;
+        self.pool = pool;
+        self.loops = loops;
+        self.reads = reads;
+        self.splits = splits;
+        self.inlined = inlined;
+        self.span = saved_span;
+        self.in_const = false;
+
+        let result = compiled.ok()?;
+        let mut vm = Vm::new(&code, 0);
+        vm.run_bounded(self.heap, &Entry { at, result }, 200_000).ok()?;
+        Some(vm.regs[result as usize])
+    }
+
+    fn is_closed_const_root(&self, e: &Expr) -> bool {
+        let mut bound = std::collections::HashSet::new();
+        let mut seen_fns = std::collections::HashSet::new();
+        self.is_closed_const(e, &mut bound, &mut seen_fns, 0)
+    }
+
+    fn is_closed_const(
+        &self,
+        e: &Expr,
+        bound: &mut std::collections::HashSet<LocalId>,
+        seen_fns: &mut std::collections::HashSet<FnId>,
+        depth: usize,
+    ) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::BitVec(_)
+            | ExprKind::Float(_)
+            | ExprKind::Rational(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
+            | ExprKind::Atom(..) => true,
+            ExprKind::Const(id) => id.index() < self.consts.len(),
+            ExprKind::Local(l) => bound.contains(l),
+            ExprKind::Enabled(..) => false,
+            ExprKind::Field(a, _) | ExprKind::Component(a, _) | ExprKind::Unary(_, a) => {
+                self.is_closed_const(a, bound, seen_fns, depth + 1)
+            }
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                self.is_closed_const(a, bound, seen_fns, depth + 1)
+                    && self.is_closed_const(b, bound, seen_fns, depth + 1)
+            }
+            ExprKind::Struct(_, items)
+            | ExprKind::Tuple(items)
+            | ExprKind::Ctor(_, _, items)
+            | ExprKind::Set(items)
+            | ExprKind::Seq(items) => {
+                items.iter().all(|x| self.is_closed_const(x, bound, seen_fns, depth + 1))
+            }
+            ExprKind::Map(pairs) => pairs.iter().all(|(k, v)| {
+                self.is_closed_const(k, bound, seen_fns, depth + 1)
+                    && self.is_closed_const(v, bound, seen_fns, depth + 1)
+            }),
+            ExprKind::Builtin(b, args) => {
+                // Never eagerly materialize potentially huge subsets/maps or ranges > FOLD_MAX.
+                if matches!(b, Builtin::Subsets | Builtin::Maps) {
+                    return false;
+                }
+                if matches!(b, Builtin::RangeSet | Builtin::RangeSetExcl) {
+                    match (self.known_int(&args[0]), self.known_int(&args[1])) {
+                        (Some(lo), Some(hi)) if hi < lo || hi.abs_diff(lo) <= FOLD_MAX as u64 => {}
+                        _ => return false,
+                    }
+                }
+                args.iter().all(|x| self.is_closed_const(x, bound, seen_fns, depth + 1))
+            }
+            ExprKind::Update { base, updates } => {
+                self.is_closed_const(base, bound, seen_fns, depth + 1)
+                    && updates.iter().all(|(path, val)| {
+                        path.iter().all(|step| match step {
+                            PathStep::Field(_) | PathStep::Component(_) => true,
+                            PathStep::Index(k) => self.is_closed_const(k, bound, seen_fns, depth + 1),
+                        }) && self.is_closed_const(val, bound, seen_fns, depth + 1)
+                    })
+            }
+            ExprKind::If { cond, then, otherwise } => {
+                self.is_closed_const(cond, bound, seen_fns, depth + 1)
+                    && self.is_closed_const(then, bound, seen_fns, depth + 1)
+                    && self.is_closed_const(otherwise, bound, seen_fns, depth + 1)
+            }
+            ExprKind::Let { local, value, body } => {
+                if !self.is_closed_const(value, bound, seen_fns, depth + 1) {
+                    return false;
+                }
+                let added = bound.insert(*local);
+                let ok = self.is_closed_const(body, bound, seen_fns, depth + 1);
+                if added {
+                    bound.remove(local);
+                }
+                ok
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                if !self.is_closed_const(scrutinee, bound, seen_fns, depth + 1) {
+                    return false;
+                }
+                for (pat, body) in arms {
+                    let mut added = Vec::new();
+                    collect_pattern_locals(pat, &mut added);
+                    let mut newly = Vec::new();
+                    for l in added {
+                        if bound.insert(l) {
+                            newly.push(l);
+                        }
+                    }
+                    let ok = self.is_closed_const(body, bound, seen_fns, depth + 1);
+                    for l in newly {
+                        bound.remove(&l);
+                    }
+                    if !ok {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::Quant { binders, body, .. } => {
+                let mut newly = Vec::new();
+                for (l, dom) in binders {
+                    if let Domain::Set(s) = dom
+                        && !self.is_closed_const(s, bound, seen_fns, depth + 1)
+                    {
+                        for x in newly {
+                            bound.remove(&x);
+                        }
+                        return false;
+                    }
+                    if bound.insert(*l) {
+                        newly.push(*l);
+                    }
+                }
+                let ok = self.is_closed_const(body, bound, seen_fns, depth + 1);
+                for x in newly {
+                    bound.remove(&x);
+                }
+                ok
+            }
+            ExprKind::Choose { local, domain, body } | ExprKind::MapOf { local, domain, value: body } => {
+                if let Domain::Set(s) = domain.as_ref()
+                    && !self.is_closed_const(s, bound, seen_fns, depth + 1)
+                {
+                    return false;
+                }
+                let added = bound.insert(*local);
+                let ok = self.is_closed_const(body, bound, seen_fns, depth + 1);
+                if added {
+                    bound.remove(local);
+                }
+                ok
+            }
+            ExprKind::SetOf { binders, filter, value } => {
+                let mut newly = Vec::new();
+                for (l, dom) in binders {
+                    if let Domain::Set(s) = dom
+                        && !self.is_closed_const(s, bound, seen_fns, depth + 1)
+                    {
+                        for x in newly {
+                            bound.remove(&x);
+                        }
+                        return false;
+                    }
+                    if bound.insert(*l) {
+                        newly.push(*l);
+                    }
+                }
+                let ok = filter
+                    .as_ref()
+                    .is_none_or(|f| self.is_closed_const(f, bound, seen_fns, depth + 1))
+                    && self.is_closed_const(value, bound, seen_fns, depth + 1);
+                for x in newly {
+                    bound.remove(&x);
+                }
+                ok
+            }
+            ExprKind::Call(f, args) => {
+                if !args.iter().all(|a| self.is_closed_const(a, bound, seen_fns, depth + 1)) {
+                    return false;
+                }
+                if !seen_fns.insert(*f) {
+                    // Recursive call: body only uses its params & constants if already being verified.
+                    return true;
+                }
+                let func = &self.p.fns[f.index()];
+                let mut fn_bound: std::collections::HashSet<LocalId> =
+                    (0..args.len() as u32).map(LocalId).collect();
+                let ok = self.is_closed_const(&func.body, &mut fn_bound, seen_fns, depth + 1);
+                seen_fns.remove(f);
+                ok
+            }
+        }
     }
 
     fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Entry> {
@@ -1648,6 +1880,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::SetOf { binders, filter, value } => {
+                if !self.in_const
+                    && self.arms.is_none()
+                    && self.is_closed_const_root(e)
+                    && let Some(w) = self.eval_const_expr(e, scope.locals.len())
+                {
+                    return Ok(self.konst(w));
+                }
                 if let Some((r1, r2)) = match_rel_join_setof(binders, filter.as_deref(), value) {
                     let r1_reg = self.expr(r1, scope)?;
                     let dst = self.reg();
@@ -1685,6 +1924,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::MapOf { local, domain, value } => {
+                if !self.in_const
+                    && self.arms.is_none()
+                    && self.is_closed_const_root(e)
+                    && let Some(w) = self.eval_const_expr(e, scope.locals.len())
+                {
+                    return Ok(self.konst(w));
+                }
                 let b = self.collector(Build::SortedMap, std::iter::once(&**domain));
                 self.emit(Inst::BuildStart { b });
                 self.each(domain, scope, |c, scope, elem| {
@@ -2188,6 +2434,39 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
+        if args.is_empty() && !self.in_const && self.arms.is_none() {
+            if let Some(cached) = self.const_fns.get(&f).copied() {
+                if let Some(w) = cached {
+                    return Ok(self.konst(w));
+                }
+            } else {
+                let folded = if self.is_closed_const_root(&func.body) {
+                    self.eval_const_expr(&func.body, func.locals.len())
+                } else {
+                    None
+                };
+                self.const_fns.insert(f, folded);
+                if let Some(w) = folded {
+                    return Ok(self.konst(w));
+                }
+            }
+        }
+        if !args.is_empty()
+            && !self.in_const
+            && self.arms.is_none()
+            && args.iter().all(|a| self.is_closed_const_root(a))
+        {
+            let synthetic = Expr {
+                kind: ExprKind::Call(f, args.to_vec()),
+                ty: func.ret,
+                span: self.span,
+            };
+            if self.is_closed_const_root(&synthetic)
+                && let Some(w) = self.eval_const_expr(&synthetic, scope.locals.len())
+            {
+                return Ok(self.konst(w));
+            }
+        }
         if func.name.starts_with("__rel_closure_") && args.len() == 1 {
             let rel = self.expr(&args[0], scope)?;
             return Ok(self.op1(Op1::RelClosure, rel));

@@ -97,6 +97,32 @@ const ID_BITS: u32 = 48;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
 /// An entry's header holds its length in these bits, under its kind.
 pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
+/// Tiny per-writer direct-mapped L1 cache strictly for small (len <= 2) compound values
+/// (`Some(x)`, `(a, b)`, `{x}`, `[x]`, `Big(n)`): 256 * 32B = 8 KiB (~4% of L1d), never
+/// reads `store.entry` and never thrashes L1d on large sets/maps.
+const SMALL_L1_SIZE: usize = 256;
+const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
+const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SmallL1 {
+    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..62: `len` (0..=2).
+    /// Zero means empty (valid entries are always non-zero).
+    meta: u64,
+    word: Word,
+    w0: Word,
+    w1: Word,
+}
+
+impl SmallL1 {
+    const EMPTY: SmallL1 = SmallL1 { meta: 0, word: Word::ABSENT, w0: Word::ABSENT, w1: Word::ABSENT };
+}
+
+#[inline(always)]
+fn small_l1_meta(kind: Kind, len: usize, hash: u64) -> u64 {
+    ((len as u64) << 60) | ((kind as u64) << 56) | (hash & SMALL_L1_HASH_MASK)
+}
 
 #[repr(align(128))]
 struct Arena {
@@ -125,6 +151,8 @@ pub struct Store {
     tables: Box<[*const AtomicPtr<u64>]>,
     /// Set while `grow_live` is quiescing writers and rehashing `slots`.
     growing: AtomicBool,
+    /// `true` when at most one thread ever accesses this store (skips atomic barriers in `intern`).
+    single_thread: AtomicBool,
     grow_mu: Mutex<()>,
     grow_cv: Condvar,
 }
@@ -213,9 +241,15 @@ impl Store {
             arenas,
             tables,
             growing: AtomicBool::new(false),
+            single_thread: AtomicBool::new(writers == 1),
             grow_mu: Mutex::new(()),
             grow_cv: Condvar::new(),
         })
+    }
+
+    /// Marks whether this store is accessed exclusively from one thread (e.g. `-w 1` inline search).
+    pub(crate) fn set_single_threaded(&self, single: bool) {
+        self.single_thread.store(single, Ordering::Release);
     }
 
     /// Each writer's table of chunks: an entry with id `id` has its header at word
@@ -241,7 +275,16 @@ impl Store {
         let claimed = arena.claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "store arena {writer} has a writer already");
         let (chunk, offset, next_chunk) = *arena.left.lock().expect("the arena's position");
-        StoreWriter { store: self, writer, chunk, offset, next_chunk }
+        let single_thread = self.single_thread.load(Ordering::Acquire);
+        StoreWriter {
+            store: self,
+            writer,
+            chunk,
+            offset,
+            next_chunk,
+            single_thread,
+            small_l1: Box::new([SmallL1::EMPTY; SMALL_L1_SIZE]),
+        }
     }
 
     /// How many entries the store holds.
@@ -278,7 +321,9 @@ impl Store {
         let writer = (id >> WRITER_SHIFT) as usize;
         let chunk = ((id >> OFFSET_BITS) as usize) & (CHUNKS - 1);
         let offset = (id as usize) & (CHUNK - 1);
-        let base = self.arenas[writer].chunks[chunk].load(Ordering::Acquire);
+        // SAFETY: any reader holding `id` obtained it after the slot/state publish that
+        // synchronized-with the `Release` store of `chunks[chunk]`.
+        let base = self.arenas[writer].chunks[chunk].load(Ordering::Relaxed);
         debug_assert!(!base.is_null());
         // SAFETY: `id` came from a published slot (or this writer's own staged entry), so
         // the header and words were written before it was published, and chunks never move.
@@ -420,6 +465,10 @@ pub struct StoreWriter<'s> {
     chunk: Option<usize>,
     offset: usize,
     next_chunk: usize,
+    /// Cached copy of `store.single_thread` at writer creation.
+    single_thread: bool,
+    /// Tiny 8 KiB per-writer cache for `words.len() <= 2` values (zero atomics on hits).
+    small_l1: Box<[SmallL1; SMALL_L1_SIZE]>,
 }
 
 impl Drop for StoreWriter<'_> {
@@ -445,8 +494,94 @@ impl<'s> StoreWriter<'s> {
     }
 
     /// The word of the value `kind` and `words` make, stored once.
+    #[inline]
     pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
         let hash = entry_hash(kind, words);
+        if words.len() <= 2 {
+            let idx = (hash as usize) & SMALL_L1_MASK;
+            let meta = small_l1_meta(kind, words.len(), hash);
+            let cached = self.small_l1[idx];
+            if cached.meta == meta {
+                let matched = match words.len() {
+                    0 => true,
+                    1 => cached.w0 == words[0],
+                    _ => cached.w0 == words[0] && cached.w1 == words[1],
+                };
+                if matched {
+                    return cached.word;
+                }
+            }
+            let word = if self.single_thread {
+                self.intern_single(kind, words, hash)
+            } else {
+                self.intern_shared(kind, words, hash)
+            };
+            let w0 = words.first().copied().unwrap_or(Word::ABSENT);
+            let w1 = words.get(1).copied().unwrap_or(Word::ABSENT);
+            self.small_l1[idx] = SmallL1 { meta, word, w0, w1 };
+            return word;
+        }
+        if self.single_thread {
+            self.intern_single(kind, words, hash)
+        } else {
+            self.intern_shared(kind, words, hash)
+        }
+    }
+
+    /// Single-threaded path: zero `SeqCst` barriers and zero atomic CAS contention.
+    fn intern_single(&mut self, kind: Kind, words: &[Word], hash: u64) -> Word {
+        let tag = (hash >> ID_BITS) | 1;
+        let store = self.store;
+        let arena = &store.arenas[self.writer];
+        loop {
+            let slots = store.slots();
+            let mask = slots.len() - 1;
+            let mut i = hash as usize & mask;
+            let mut probes = 0usize;
+            let mut need_grow = false;
+
+            let result = loop {
+                let slot = slots[i].load(Ordering::Relaxed);
+                if slot == 0 {
+                    let id = self.stage(kind, words);
+                    slots[i].store((tag << ID_BITS) | id, Ordering::Relaxed);
+                    self.commit(words.len());
+                    let prev = arena.count.load(Ordering::Relaxed);
+                    arena.count.store(prev + 1, Ordering::Relaxed);
+                    if (prev & 0xfff) == 0xfff && store.len() * 2 > slots.len() {
+                        need_grow = true;
+                    }
+                    break Some(Word::compound(kind.tag(), id));
+                }
+                if slot >> ID_BITS == tag {
+                    let id = slot & ID_MASK;
+                    let (k, w) = store.entry(id);
+                    if k == kind && w == words {
+                        break Some(Word::compound(kind.tag(), id));
+                    }
+                }
+                i = (i + 1) & mask;
+                probes += 1;
+                if probes >= (mask >> 1).max(1) || (probes >= 256 && store.len() * 2 > slots.len())
+                {
+                    need_grow = true;
+                    break None;
+                }
+            };
+
+            if need_grow {
+                let target_log2 = slots.len().trailing_zeros() + 1;
+                // SAFETY: single-threaded store has no concurrent accessors.
+                unsafe { store.grow(target_log2, 1) };
+            }
+            if let Some(word) = result {
+                return word;
+            }
+        }
+    }
+
+    /// Multi-worker path: lock-free probe with `grow_live` quiescence.
+    fn intern_shared(&mut self, kind: Kind, words: &[Word], hash: u64) -> Word {
         let tag = (hash >> ID_BITS) | 1;
         let store = self.store;
         let arena = &store.arenas[self.writer];

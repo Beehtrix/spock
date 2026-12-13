@@ -73,6 +73,7 @@ pub struct Writer<'s> {
     set: &'s SeenSet,
     worker: usize,
     len: usize,
+    single_thread: bool,
 }
 
 impl Writer<'_> {
@@ -103,6 +104,28 @@ impl Writer<'_> {
         let mut i = hash as usize & mask;
         let mut copied = false;
         let mut probes = 0;
+        if self.single_thread {
+            loop {
+                let slot = slots[i].load(Ordering::Relaxed);
+                if slot == 0 {
+                    self.append(state, mark);
+                    let id = StateId::new(self.worker, self.len);
+                    slots[i].store((tag << TAG_SHIFT) | id.0, Ordering::Relaxed);
+                    self.len += 1;
+                    set.arenas[self.worker].published.store(self.len, Ordering::Relaxed);
+                    return Inserted::New(id);
+                }
+                if slot >> TAG_SHIFT == tag {
+                    let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
+                    if set.published(id)[set.key_at..] == state[set.key_at..] {
+                        return Inserted::Seen(id);
+                    }
+                }
+                i = (i + 1) & mask;
+                probes += 1;
+                assert!(probes <= mask, "the seen set is full");
+            }
+        }
         loop {
             let mut slot = slots[i].load(Ordering::Acquire);
             if slot == 0 {
@@ -119,7 +142,7 @@ impl Writer<'_> {
                 ) {
                     Ok(_) => {
                         self.len += 1;
-                        set.arenas[self.worker].published.store(self.len, Ordering::Release);
+                        set.arenas[self.worker].published.store(self.len, Ordering::Relaxed);
                         return Inserted::New(id);
                     }
                     Err(winner) => slot = winner,
@@ -161,6 +184,7 @@ impl Writer<'_> {
     }
 }
 
+#[repr(align(128))]
 struct Arena {
     chunks: Box<[AtomicPtr<u32>]>,
     claimed: AtomicBool,
@@ -180,6 +204,7 @@ pub struct SeenSet {
     slots: UnsafeCell<Box<[AtomicU64]>>,
     mask: UnsafeCell<usize>,
     arenas: Box<[Arena]>,
+    single_thread: AtomicBool,
 }
 
 // SAFETY: workers share the table only through its atomic slots; `grow`, the one place that
@@ -217,7 +242,12 @@ impl SeenSet {
             slots: UnsafeCell::new(zeroed_slots(capacity_log2)),
             mask: UnsafeCell::new((1 << capacity_log2) - 1),
             arenas,
+            single_thread: AtomicBool::new(workers == 1),
         }
+    }
+
+    pub(crate) fn set_single_threaded(&self, single: bool) {
+        self.single_thread.store(single, Ordering::Release);
     }
 
     /// The writer of `worker`'s arena.
@@ -228,7 +258,12 @@ impl SeenSet {
     pub fn writer(&self, worker: usize) -> Writer<'_> {
         let claimed = self.arenas[worker].claimed.swap(true, Ordering::AcqRel);
         assert!(!claimed, "worker {worker}'s arena has a writer already");
-        Writer { set: self, worker, len: 0 }
+        Writer {
+            set: self,
+            worker,
+            len: 0,
+            single_thread: self.single_thread.load(Ordering::Acquire),
+        }
     }
 
     pub fn width(&self) -> usize {
@@ -247,7 +282,7 @@ impl SeenSet {
 
     /// States stored.
     pub fn len(&self) -> usize {
-        self.arenas.iter().map(|a| a.published.load(Ordering::Acquire)).sum()
+        self.arenas.iter().map(|a| a.published.load(Ordering::Relaxed)).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -309,7 +344,9 @@ impl SeenSet {
     #[inline]
     fn entry(&self, id: StateId) -> *mut u32 {
         let (chunk, offset) = (id.index() / CHUNK, id.index() % CHUNK);
-        let base = self.arenas[id.worker()].chunks[chunk].load(Ordering::Acquire);
+        // SAFETY: `id` came from a published slot loaded with Acquire (or from this writer),
+        // which happens-after the chunk's `Release` store.
+        let base = self.arenas[id.worker()].chunks[chunk].load(Ordering::Relaxed);
         debug_assert!(!base.is_null());
         // SAFETY: a published id names an entry in an allocated chunk.
         unsafe { base.add(offset * self.stride) }
