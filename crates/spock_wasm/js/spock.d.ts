@@ -48,8 +48,76 @@ export function check(source: string, options?: CheckOptions): Report;
  */
 export function trace(source: string, trace: string, options?: TraceOptions): Report;
 
+export interface ValidateOptions {
+  /** The spec's path in diagnostics: `spec.spock` unless given. */
+  path?: string;
+  /** Optional model name to type-check. */
+  model?: string;
+  /** Include formatted diagnostic text in `text`. */
+  text?: boolean;
+}
+
+export interface ValidationDiagnostic {
+  message: string;
+  path: string;
+  line: number;
+  column: number;
+  endLine?: number;
+  endColumn?: number;
+  span: [number, number];
+}
+
+export interface ValidateReport {
+  ok: boolean;
+  models: string[];
+  model?: string | null;
+  diagnostics: ValidationDiagnostic[];
+  text?: string;
+}
+
+export interface LintOptions {
+  /** The spec's path in findings: `spec.spock` unless given. */
+  path?: string;
+  /** The model to lint. */
+  model?: string;
+  /** Skip state-space search and return static IR lints only. */
+  noSearch?: boolean;
+  /** Maximum distinct states for coverage/arm search (default 50,000 in wasm). */
+  maxDistinct?: number;
+  /** Measure undeclared symmetry candidates up to this many states. */
+  measure?: number;
+}
+
+export interface LintFinding {
+  code: string;
+  severity: "warning" | "note" | string;
+  class: string;
+  message: string;
+  location?: { file?: string; line?: number; column?: number };
+  fix: string;
+  verify: string;
+  breaks: string[];
+  measured?: unknown;
+}
+
+export interface LintReport {
+  ok: boolean;
+  version?: number;
+  spec?: string;
+  model?: string;
+  lints: LintFinding[];
+  diagnostics?: ValidationDiagnostic[];
+  text?: string;
+}
+
 /**
  * Format a complete file as `spock fmt` does, without loading imports or checking a model.
  * Throws a SpockError for invalid syntax or a non-string argument; keeps the instance.
  */
 export function format(source: string): string;
+
+/** Parse and type-check `source` without exploring states; returns models and diagnostics. */
+export function validate(source: string, options?: ValidateOptions): ValidateReport;
+
+/** Run `spock lint` on a model of `source` (static or bounded state-space lints). */
+export function lint(source: string, options?: LintOptions): LintReport;

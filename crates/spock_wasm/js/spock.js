@@ -14,7 +14,9 @@ import init, {
   check as checkText,
   format as formatText,
   initSync,
+  lint as lintText,
   trace as traceText,
+  validate as validateText,
 } from "./spock_wasm.js";
 
 export { init as default, initSync };
@@ -41,6 +43,16 @@ export function trace(source, trace, options = {}) {
 /** Format a complete file as `spock fmt` does; invalid syntax throws a SpockError. */
 export function format(source) {
   return guarded(() => formatText(source));
+}
+
+/** Parse and type-check `source` without exploring states; returns diagnostics and model names. */
+export function validate(source, options = {}) {
+  return JSON.parse(guarded(() => validateText(source, JSON.stringify(options))));
+}
+
+/** Run `spock lint` on a model of `source` (static or bounded state-space lints). */
+export function lint(source, options = {}) {
+  return JSON.parse(guarded(() => lintText(source, JSON.stringify(options))));
 }
 
 /** Whether the instance is one a call didn't return from: making a new one failed. */

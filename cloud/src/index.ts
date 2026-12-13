@@ -8,7 +8,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
-import { KeystoneReadCache, WorkersCacheStore } from "keystonedb/client";
+import { KeystoneReadCache } from "keystonedb/client";
 import {
   Keystone,
   KeystoneOutboxDrainerDO,
@@ -94,19 +94,9 @@ function decodeBase64(b64: string): Uint8Array {
 
 function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): SpockStorage {
   const rawArtifacts = new KeystoneTable(env, TableName.parse("artifacts"));
-  const cacheApi =
-    typeof caches !== "undefined"
-      ? (caches as unknown as { default?: Cache }).default
-      : undefined;
+  // Use in-isolate L1 LRU read-through cache for immutable content-addressed artifacts.
+  // (Avoids Workers Cache API L2 synthetic-origin errors on `caches.default.delete()`.)
   const cachedArtifacts = new KeystoneReadCache(rawArtifacts, {
-    ...(cacheApi
-      ? {
-          l2: new WorkersCacheStore({
-            cache: cacheApi,
-            origin: "https://spock-artifacts.internal",
-          }),
-        }
-      : {}),
     ttlMs: 5 * 60_000,
     l1MaxEntries: 256,
     ...(waitUntil ? { waitUntil } : {}),
@@ -394,8 +384,15 @@ export class SpockRunner extends DurableObject<Env> {
         headers: { "content-type": "application/json" },
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const cause =
+        err instanceof Error && err.cause
+          ? err.cause instanceof Error
+            ? err.cause.message
+            : String(err.cause)
+          : undefined;
       return new Response(
-        JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+        JSON.stringify({ error: cause ? `${msg}: ${cause}` : msg }),
         { status: 500, headers: { "content-type": "application/json" } },
       );
     }
@@ -461,11 +458,27 @@ async function runCommandInContainer(
   );
 
   const stub = env.SPOCK_RUNNER.getByName(runnerName);
-  const res = await stub.fetch(`http://runner/internal/${kind}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await stub.fetch(`http://runner/internal/${kind}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    const wallMs = Date.now() - started;
+    const msg = `runner ${kind} RPC failed: ${err instanceof Error ? err.message : String(err)}`;
+    await appendAndBroadcastLog(storage, publish, jobId, "error", runnerName, msg);
+    const finished = await storage.finishJob(jobId, {
+      status: "error",
+      shardsCompleted: 0,
+      wallMs,
+      runnerIds: [runnerName],
+      summary: msg,
+    });
+    if (finished) publish({ type: "job:finished", job: finished });
+    return { status: 502, jobId, body: { error: msg, job_id: jobId } };
+  }
   const wallMs = Date.now() - started;
 
   if (!res.ok) {
@@ -550,6 +563,25 @@ function buildHealthPayload(
 // ---------------------------------------------------------------------------
 
 const app = new Hono<AppEnv>();
+
+// Ensure every unexpected error returns structured JSON instead of plain-text 500.
+app.onError((err, c) => {
+  console.error("[spock-cloud] unhandled error:", err);
+  const message = err instanceof Error ? err.message : String(err);
+  const cause =
+    err instanceof Error && err.cause
+      ? err.cause instanceof Error
+        ? err.cause.message
+        : String(err.cause)
+      : undefined;
+  return c.json(
+    {
+      error: cause ? `${message}: ${cause}` : message,
+      name: err instanceof Error ? err.name : "Error",
+    },
+    500,
+  );
+});
 
 // Public health probe (validates credentials when present).
 app.get("/health", async (c) => {

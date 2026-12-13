@@ -19,8 +19,9 @@ mod clock;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use spock_engine::{Options, Outcome, trace as engine_trace};
+use spock_lint::{LintOptions as EngineLintOptions, lint as run_lint, to_json as lint_to_json};
 use spock_report::{Sources, TraceFile, json, json::TraceCoverage};
 use spock_syntax::{Diagnostic, Span};
 use wasm_bindgen::prelude::*;
@@ -78,6 +79,34 @@ pub fn check(
     Ok(check_report(&source, &options))
 }
 
+/// How to validate a spec without state-space exploration.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ValidateOptions {
+    /// The spec's path, as diagnostics name it: `spec.spock` unless given.
+    pub path: Option<String>,
+    /// Optional model name to type-check (if omitted, checks the first/only model when present).
+    pub model: Option<String>,
+    /// Whether to include formatted diagnostic text.
+    pub text: bool,
+}
+
+/// How to lint a spec in wasm.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct LintWasmOptions {
+    /// The spec's path, as findings name it: `spec.spock` unless given.
+    pub path: Option<String>,
+    /// The model to lint (defaults to the first/only model when omitted).
+    pub model: Option<String>,
+    /// Skip state-space exploration and report only static IR lints.
+    pub no_search: bool,
+    /// Stop coverage/arm searches at this many distinct states (default 50,000 in wasm).
+    pub max_distinct: Option<u64>,
+    /// Measure undeclared symmetry candidates up to this many states.
+    pub measure: Option<u64>,
+}
+
 /// Format a complete source file with the same comment-preserving formatter as `spock fmt`.
 /// No model, imports or state-space exploration is needed. Invalid syntax is a SpockError;
 /// the caller keeps its original text.
@@ -88,6 +117,32 @@ pub fn format_source(
     let _call = Call::enter().ok_or_else(refused)?;
     let source = string(&source, "the source")?;
     spock_syntax::format(&source).map_err(|error| spock_error(&error.message))
+}
+
+/// Parse and type-check `source` without exploring its state space. Returns JSON with
+/// `{ ok, models, model, diagnostics, text? }`. Fast enough for live editor validation.
+#[wasm_bindgen]
+pub fn validate(
+    #[wasm_bindgen(unchecked_param_type = "string")] source: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] options: JsValue,
+) -> Result<String, JsValue> {
+    let _call = Call::enter().ok_or_else(refused)?;
+    let source = string(&source, "the source")?;
+    let options = options_of(&string(&options, "the options")?).map_err(|m| spock_error(&m))?;
+    Ok(validate_report(&source, &options))
+}
+
+/// Run `spock lint` on a model of `source`, returning JSON with `{ ok, version, spec, model, lints }`
+/// or `{ ok: false, diagnostics, text }` if the spec does not parse or type-check.
+#[wasm_bindgen]
+pub fn lint(
+    #[wasm_bindgen(unchecked_param_type = "string")] source: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] options: JsValue,
+) -> Result<String, JsValue> {
+    let _call = Call::enter().ok_or_else(refused)?;
+    let source = string(&source, "the source")?;
+    let options = options_of(&string(&options, "the options")?).map_err(|m| spock_error(&m))?;
+    Ok(lint_report(&source, &options))
 }
 
 /// Checks `trace`, a trace of a system's run as `spock trace` reads one (JSON lines, or a
@@ -299,6 +354,114 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     with_text(json, options.text.then(|| spock_report::trace(&sources, &file, &report)))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticJson {
+    message: String,
+    path: String,
+    line: usize,
+    column: usize,
+    span: [u32; 2],
+}
+
+fn diagnostics_to_json(path: &str, source: &str, diagnostics: &[Diagnostic]) -> Vec<DiagnosticJson> {
+    diagnostics
+        .iter()
+        .map(|d| {
+            let file = d.file.as_deref().unwrap_or(path);
+            let loc = location(file, source, d.span);
+            DiagnosticJson {
+                message: d.message.clone(),
+                path: loc.file,
+                line: loc.line,
+                column: loc.column,
+                span: [d.span.lo, d.span.hi],
+            }
+        })
+        .collect()
+}
+
+/// What [`validate`] returns: parses and type-checks without state-space search.
+pub fn validate_report(source: &str, options: &ValidateOptions) -> String {
+    let path = options.path.as_deref().unwrap_or(SPEC);
+    let parsed = match spock_syntax::parse(source) {
+        Ok(file) => file,
+        Err(err) => {
+            let diags = [err];
+            let text = options.text.then(|| diagnostics_text(&diags, path, source));
+            return serde_json::to_string(&serde_json::json!({
+                "ok": false,
+                "models": Vec::<String>::new(),
+                "model": options.model,
+                "diagnostics": diagnostics_to_json(path, source, &diags),
+                "text": text,
+            }))
+            .expect("validate json");
+        }
+    };
+    let models = spock_types::models(&parsed);
+    let target_model: Option<&str> = options
+        .model
+        .as_deref()
+        .or_else(|| models.first().map(String::as_str));
+    match spock_types::load_all(path, source, target_model) {
+        Ok(program) => serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "models": models,
+            "model": program.model.name,
+            "diagnostics": Vec::<DiagnosticJson>::new(),
+        }))
+        .expect("validate json"),
+        Err(diags) => {
+            let text = options.text.then(|| diagnostics_text(&diags, path, source));
+            serde_json::to_string(&serde_json::json!({
+                "ok": false,
+                "models": models,
+                "model": target_model,
+                "diagnostics": diagnostics_to_json(path, source, &diags),
+                "text": text,
+            }))
+            .expect("validate json")
+        }
+    }
+}
+
+/// What [`lint`] returns: runs `spock_lint` on a model of `source`.
+pub fn lint_report(source: &str, options: &LintWasmOptions) -> String {
+    let path = options.path.as_deref().unwrap_or(SPEC);
+    let target_model_owned = if options.model.is_some() {
+        options.model.clone()
+    } else {
+        spock_syntax::parse(source)
+            .ok()
+            .and_then(|f| spock_types::models(&f).into_iter().next())
+    };
+    let program = match spock_types::load_all(path, source, target_model_owned.as_deref()) {
+        Ok(program) => program,
+        Err(diags) => {
+            let text = diagnostics_text(&diags, path, source);
+            return serde_json::to_string(&serde_json::json!({
+                "ok": false,
+                "lints": Vec::<serde_json::Value>::new(),
+                "diagnostics": diagnostics_to_json(path, source, &diags),
+                "text": text,
+            }))
+            .expect("lint error json");
+        }
+    };
+    let lint_opts = EngineLintOptions {
+        measure: options.measure,
+        max_distinct: options.max_distinct.unwrap_or(50_000),
+        no_search: options.no_search,
+    };
+    let report = run_lint(path, source, &program, &lint_opts);
+    let mut val = lint_to_json(&report);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".to_owned(), serde_json::Value::Bool(true));
+    }
+    serde_json::to_string(&val).expect("lint json")
+}
+
 /// What `spock` prints for `diagnostics`, the errors of the file at `path`, without color.
 fn diagnostics_text(diagnostics: &[Diagnostic], path: &str, source: &str) -> String {
     spock_report::diagnostics(diagnostics, path, source, false)
@@ -343,6 +506,62 @@ fn location(path: &str, source: &str, span: Span) -> json::Location {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_and_lint_valid_and_invalid_specs() {
+        let valid = r#"
+type RM;
+type RMState = | Working | Prepared | Committed | Aborted
+
+struct State {
+    rm_state: Map<RM, RMState>,
+}
+
+impl State {
+    action init() -> State {
+        State { rm_state: { rm -> Working for rm: RM } }
+    }
+
+    action prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
+    }
+
+    action next(self) -> State {
+        any rm: RM { self.prepare(rm) }
+    }
+}
+
+model two_rms {
+    type RM = {r1, r2};
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&validate_report(valid, &ValidateOptions::default())).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["model"], "two_rms");
+        assert_eq!(v["models"], serde_json::json!(["two_rms"]));
+
+        let l: serde_json::Value = serde_json::from_str(&lint_report(
+            valid,
+            &LintWasmOptions { no_search: false, ..Default::default() },
+        ))
+        .unwrap();
+        assert_eq!(l["ok"], true);
+        assert!(l["lints"].as_array().unwrap().iter().any(|x| x["code"] == "symmetry-undeclared"));
+
+        let bad = "struct State { n: 0..4, }";
+        let err: serde_json::Value = serde_json::from_str(&validate_report(
+            bad,
+            &ValidateOptions { text: true, ..Default::default() },
+        ))
+        .unwrap();
+        assert_eq!(err["ok"], false);
+        assert!(!err["diagnostics"].as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn a_call_that_never_returned_turns_away_every_call_after_it() {

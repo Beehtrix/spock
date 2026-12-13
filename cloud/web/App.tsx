@@ -17,13 +17,17 @@ import {
   BroadcastIcon,
   CheckCircleIcon,
   CloudIcon,
+  CodeIcon,
   CpuIcon,
   CubeIcon,
   DatabaseIcon,
   FloppyDiskIcon,
   HardDrivesIcon,
+  LightningIcon,
+  MagicWandIcon,
   MoonIcon,
   PlayIcon,
+  ShieldCheckIcon,
   SlidersHorizontalIcon,
   SunIcon,
   TerminalWindowIcon,
@@ -40,38 +44,183 @@ import type {
   SnapshotRecord,
 } from "./types.ts";
 import { useCloudSocket } from "./useCloudSocket.ts";
+import {
+  useSpockWasm,
+  type WasmCheckReport,
+  type WasmLintReport,
+  type WasmValidateReport,
+} from "./useSpockWasm.ts";
 
-const DEFAULT_PLAYGROUND_SPEC = `struct Counter {
-  n: 0..4,
+interface SpecPreset {
+  id: string;
+  label: string;
+  filename: string;
+  source: string;
 }
 
-impl Counter {
-  init {
-    yield Counter { n: 0 };
-  }
+const SPEC_PRESETS: SpecPreset[] = [
+  {
+    id: "counter",
+    label: "Bounded Counter (passes)",
+    filename: "spec/counter.spock",
+    source: `struct State {
+    n: 0..=4,
+}
 
-  action inc {
-    require self.n < 4;
-    yield Counter { n: self.n + 1 };
-  }
+impl State {
+    action init() -> State {
+        State { n: 0 }
+    }
 
-  action reset {
-    require self.n == 4;
-    yield Counter { n: 0 };
-  }
+    action inc(self) -> State {
+        require self.n < 4;
+        State { n: self.n + 1 }
+    }
 
-  invariant bounded {
-    self.n >= 0 && self.n <= 4
-  }
+    action reset(self) -> State {
+        require self.n == 4;
+        State { n: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc(),
+            self.reset(),
+        }
+    }
+
+    fn bounded(self) -> Bool {
+        self.n >= 0 && self.n <= 4
+    }
 }
 
 model bounded_counter {
-  state: Counter,
-  init: Counter::init,
-  next: Counter::inc | Counter::reset,
-  invariants: [Counter::bounded],
+    init = State::init;
+    next = State::next;
+    invariants = [State::bounded];
 }
-`;
+`,
+  },
+  {
+    id: "tcommit",
+    label: "Two-Phase Commit (buggy abort)",
+    filename: "spec/tcommit.spock",
+    source: `// Two-phase commit: one abort guard is missing \`&& self.not_committed()\`.
+type RM;
+
+type RMState = | Working | Prepared | Committed | Aborted
+
+struct State {
+    rm_state: Map<RM, RMState>,
+}
+
+impl State {
+    action init() -> State {
+        State { rm_state: { rm -> Working for rm: RM } }
+    }
+
+    fn can_commit(self) -> Bool {
+        all rm: RM { self.rm_state[rm] == Prepared || self.rm_state[rm] == Committed }
+    }
+
+    fn not_committed(self) -> Bool {
+        all rm: RM { self.rm_state[rm] != Committed }
+    }
+
+    action prepare(self, rm: RM) -> State {
+        require self.rm_state[rm] == Working;
+        Self { ..self, rm_state: self.rm_state.update(rm, Prepared) }
+    }
+
+    action decide(self, rm: RM) -> State {
+        any {
+            {
+                require self.rm_state[rm] == Prepared && self.can_commit();
+                Self { ..self, rm_state: self.rm_state.update(rm, Committed) }
+            },
+            {
+                require self.rm_state[rm] in {Working, Prepared};
+                Self { ..self, rm_state: self.rm_state.update(rm, Aborted) }
+            },
+        }
+    }
+
+    action next(self) -> State {
+        any rm: RM { any { self.prepare(rm), self.decide(rm) } }
+    }
+
+    fn consistent(self) -> Bool {
+        all rm1: RM, rm2: RM { !(self.rm_state[rm1] == Aborted && self.rm_state[rm2] == Committed) }
+    }
+}
+
+model three_rms {
+    type RM = {r1, r2, r3};
+    init = State::init;
+    next = State::next;
+    invariants = [State::consistent];
+    deadlock = false;
+}
+`,
+  },
+  {
+    id: "die-hard",
+    label: "Die Hard Water Jugs",
+    filename: "spec/die_hard.spock",
+    source: `// Measure 4 gallons with a 3-gallon and a 5-gallon jug.
+struct State {
+    big: 0..=5,
+    small: 0..=3,
+}
+
+fn min(m: Int, n: Int) -> Int {
+    if m < n { m } else { n }
+}
+
+impl State {
+    action init() -> State {
+        State { big: 0, small: 0 }
+    }
+
+    action next(self) -> State {
+        any {
+            Self { ..self, small: 3 },
+            Self { ..self, big: 5 },
+            Self { ..self, small: 0 },
+            Self { ..self, big: 0 },
+            {
+                let big = min(self.big + self.small, 5);
+                State { big, small: self.small - (big - self.big) }
+            },
+            {
+                let small = min(self.big + self.small, 3);
+                State { big: self.big - (small - self.small), small }
+            },
+        }
+    }
+
+    fn not_solved(self) -> Bool {
+        self.big != 4
+    }
+}
+
+model die_hard {
+    init = State::init;
+    next = State::next;
+    invariants = [State::not_solved];
+}
+`,
+  },
+];
+
+async function readJsonSafe<T>(res: Response): Promise<{ ok: boolean; status: number; data: T | null; rawText: string }> {
+  const rawText = await res.text();
+  try {
+    return { ok: res.ok, status: res.status, data: JSON.parse(rawText) as T, rawText };
+  } catch {
+    return { ok: res.ok, status: res.status, data: null, rawText };
+  }
+}
 
 const INSTANCE_TYPES: RunnerConfig["defaultInstanceType"][] = [
   "lite",
@@ -140,11 +289,21 @@ export function App() {
   const [logsByJob, setLogsByJob] = useState<Record<string, JobLogEntry[]>>({});
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Playground state
-  const [playSource, setPlaySource] = useState(DEFAULT_PLAYGROUND_SPEC);
-  const [playFilename, setPlayFilename] = useState("spec/counter.spock");
+  // Playground + spock.wasm browser state
+  const [playSource, setPlaySource] = useState(SPEC_PRESETS[0].source);
+  const [playFilename, setPlayFilename] = useState(SPEC_PRESETS[0].filename);
+  const [playModel, setPlayModel] = useState("");
   const [playRunning, setPlayRunning] = useState(false);
   const [playError, setPlayError] = useState<string | null>(null);
+  const [playNotice, setPlayNotice] = useState<string | null>(null);
+  const wasm = useSpockWasm();
+  const [validation, setValidation] = useState<WasmValidateReport | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [lintReport, setLintReport] = useState<WasmLintReport | null>(null);
+  const [linting, setLinting] = useState(false);
+  const [localCheck, setLocalCheck] = useState<{ report: WasmCheckReport; ms: number } | null>(null);
+  const [localChecking, setLocalChecking] = useState(false);
+  const [formatting, setFormatting] = useState(false);
 
   // Config form state
   const [cfgUnlimited, setCfgUnlimited] = useState(true);
@@ -277,10 +436,121 @@ export function App() {
     [jobs, selectedJobId],
   );
 
+  // Live debounced validation in browser via spock.wasm
+  useEffect(() => {
+    if (wasm.status !== "ready") return;
+    if (!playSource.trim()) {
+      setValidation(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setValidating(true);
+      void wasm
+        .validate(playSource, {
+          path: playFilename || "spec.spock",
+          ...(playModel ? { model: playModel } : {}),
+        })
+        .then(({ result }) => {
+          if (cancelled) return;
+          setValidation(result);
+          if (result.models.length > 0 && playModel && !result.models.includes(playModel)) {
+            setPlayModel(result.models[0]);
+          }
+        })
+        .catch(() => {
+          // ignore cancelled calls
+        })
+        .finally(() => {
+          if (!cancelled) setValidating(false);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [wasm.status, wasm.validate, playSource, playFilename, playModel]);
+
+  async function formatInBrowser() {
+    setFormatting(true);
+    setPlayError(null);
+    setPlayNotice(null);
+    try {
+      const { result, ms } = await wasm.format(playSource);
+      setPlaySource(result);
+      setPlayNotice(`Formatted in browser with spock.wasm (${ms.toFixed(1)}ms).`);
+    } catch (err) {
+      setPlayError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFormatting(false);
+    }
+  }
+
+  async function lintInBrowser() {
+    setLinting(true);
+    setPlayError(null);
+    setPlayNotice(null);
+    try {
+      const { result, ms } = await wasm.lint(playSource, {
+        path: playFilename || "spec.spock",
+        ...(playModel ? { model: playModel } : {}),
+        noSearch: false,
+        maxDistinct: 50_000,
+      });
+      setLintReport(result);
+      setPlayNotice(
+        result.ok
+          ? `Linted in browser (${result.lints.length} finding${result.lints.length === 1 ? "" : "s"} in ${ms.toFixed(0)}ms).`
+          : "Spec has errors — fix diagnostics before linting.",
+      );
+    } catch (err) {
+      setPlayError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLinting(false);
+    }
+  }
+
+  async function checkInBrowser() {
+    setLocalChecking(true);
+    setPlayError(null);
+    setPlayNotice(null);
+    try {
+      const { result, ms } = await wasm.check(playSource, {
+        path: playFilename || "spec.spock",
+        ...(playModel ? { model: playModel } : {}),
+        maxDistinct: 250_000,
+      });
+      setLocalCheck({ report: result, ms });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "cancelled") setPlayError(msg);
+    } finally {
+      setLocalChecking(false);
+    }
+  }
+
   async function runPlayground(kind: "check" | "prove", symbolic = false) {
     setPlayRunning(true);
     setPlayError(null);
+    setPlayNotice(null);
     try {
+      // Pre-flight validation in browser with spock.wasm before dispatching to a container.
+      if (wasm.status === "ready") {
+        const { result: checkVal } = await wasm.validate(playSource, {
+          path: playFilename || "spec.spock",
+          ...(playModel ? { model: playModel } : {}),
+        });
+        setValidation(checkVal);
+        if (!checkVal.ok) {
+          const first = checkVal.diagnostics[0];
+          throw new Error(
+            first
+              ? `Fix spec error before running in container (${first.path}:${first.line}:${first.column}): ${first.message}`
+              : "Spec failed browser validation — fix diagnostics before dispatching.",
+          );
+        }
+      }
+
       const res = await fetch("/api/run", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -288,13 +558,21 @@ export function App() {
           kind,
           source: playSource,
           filename: playFilename,
+          ...(playModel ? { model: playModel } : {}),
           symbolic,
         }),
       });
-      const data = (await res.json()) as { job_id?: string; error?: string };
-      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      if (data.job_id) {
-        setSelectedJobId(data.job_id);
+      const parsed = await readJsonSafe<{ job_id?: string; error?: string }>(res);
+      if (!parsed.ok) {
+        throw new Error(
+          parsed.data?.error ??
+            (parsed.rawText.trim()
+              ? `HTTP ${parsed.status}: ${parsed.rawText.slice(0, 300)}`
+              : `HTTP ${parsed.status}`),
+        );
+      }
+      if (parsed.data?.job_id) {
+        setSelectedJobId(parsed.data.job_id);
         setTab("jobs");
       }
     } catch (err) {
@@ -320,9 +598,16 @@ export function App() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { config?: RunnerConfig; error?: string };
-      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-      if (data.config) syncConfigForm(data.config);
+      const parsed = await readJsonSafe<{ config?: RunnerConfig; error?: string }>(res);
+      if (!parsed.ok) {
+        throw new Error(
+          parsed.data?.error ??
+            (parsed.rawText.trim()
+              ? `HTTP ${parsed.status}: ${parsed.rawText.slice(0, 300)}`
+              : `HTTP ${parsed.status}`),
+        );
+      }
+      if (parsed.data?.config) syncConfigForm(parsed.data.config);
       setCfgNotice("Saved live to KeystoneDB and synced across runners.");
     } catch (err) {
       setCfgNotice(err instanceof Error ? err.message : String(err));
@@ -626,70 +911,296 @@ export function App() {
           </section>
         )}
 
-        {/* TAB 2: INTERACTIVE PLAYGROUND */}
+        {/* TAB 2: INTERACTIVE PLAYGROUND (spock.wasm browser pre-flight + Cloudflare Container) */}
         {tab === "run" && (
-          <Surface className="rounded-xl border border-kumo-hairline bg-kumo-base p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <Text as="h2" variant="heading3">Run Spock in a Live Container</Text>
-                <p className="text-xs text-kumo-subtle mt-0.5">
-                  Uploads to KeystoneDB, dispatches to an isolated Cloudflare Container, and streams output over WebSockets.
-                </p>
+          <div className="space-y-4">
+            <Surface className="rounded-xl border border-kumo-hairline bg-kumo-base p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Text as="h2" variant="heading3">Run Spock Spec</Text>
+                    <Badge
+                      variant={
+                        wasm.status === "ready"
+                          ? "success"
+                          : wasm.status === "error"
+                            ? "error"
+                            : "outline"
+                      }
+                    >
+                      {wasm.status === "ready"
+                        ? "spock.wasm ready"
+                        : wasm.status === "error"
+                          ? "wasm unavailable"
+                          : "loading spock.wasm…"}
+                    </Badge>
+                    {validation && (
+                      <Badge variant={validation.ok ? "success" : "error"}>
+                        {validating
+                          ? "validating…"
+                          : validation.ok
+                            ? `valid${validation.model ? ` · ${validation.model}` : ""}`
+                            : `${validation.diagnostics.length} error${validation.diagnostics.length === 1 ? "" : "s"}`}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-kumo-subtle mt-1">
+                    Validates, formats, lints, and checks locally in your browser with <code>spock.wasm</code> before dispatching to an isolated Cloudflare Container.
+                  </p>
+                </div>
+
+                {/* Browser WASM + Container Action Bar */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={wasm.status !== "ready" || formatting}
+                    icon={<CodeIcon size={14} />}
+                    onClick={() => void formatInBrowser()}
+                  >
+                    {formatting ? "Formatting…" : "Format"}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={wasm.status !== "ready" || linting}
+                    icon={<MagicWandIcon size={14} />}
+                    onClick={() => void lintInBrowser()}
+                  >
+                    {linting ? "Linting…" : "Lint"}
+                  </Button>
+                  {localChecking ? (
+                    <Button variant="secondary" size="sm" onClick={() => wasm.cancel()}>
+                      Cancel WASM
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={wasm.status !== "ready" || (validation !== null && !validation.ok)}
+                      icon={<LightningIcon size={14} weight="fill" />}
+                      onClick={() => void checkInBrowser()}
+                    >
+                      Check (WASM)
+                    </Button>
+                  )}
+                  <span className="hidden sm:inline-block h-5 w-px bg-kumo-hairline mx-0.5" />
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={playRunning || (validation !== null && !validation.ok)}
+                    icon={<PlayIcon size={14} weight="fill" />}
+                    onClick={() => void runPlayground("check", false)}
+                  >
+                    {playRunning ? "Running…" : "Cloud Check"}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={playRunning || (validation !== null && !validation.ok)}
+                    onClick={() => void runPlayground("check", true)}
+                  >
+                    --symbolic
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={playRunning || (validation !== null && !validation.ok)}
+                    icon={<ShieldCheckIcon size={14} />}
+                    onClick={() => void runPlayground("prove", false)}
+                  >
+                    Cloud Prove
+                  </Button>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={playRunning}
-                  icon={<PlayIcon size={14} weight="fill" />}
-                  onClick={() => void runPlayground("check", false)}
-                >
-                  {playRunning ? "Running…" : "spock check"}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={playRunning}
-                  onClick={() => void runPlayground("check", true)}
-                >
-                  check --symbolic
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={playRunning}
-                  onClick={() => void runPlayground("prove", false)}
-                >
-                  spock prove
-                </Button>
+
+              {playError && (
+                <Banner
+                  icon={<WarningCircleIcon size={16} />}
+                  title="Error"
+                  description={playError}
+                />
+              )}
+              {playNotice && !playError && (
+                <Banner
+                  icon={<CheckCircleIcon size={16} />}
+                  title={playNotice}
+                />
+              )}
+
+              {/* Presets, Spec path, Model selector */}
+              <div className="flex flex-wrap items-end gap-3">
+                <div className="w-56">
+                  <Input
+                    label="Spec path"
+                    size="sm"
+                    value={playFilename}
+                    onChange={(e) => setPlayFilename(e.target.value)}
+                  />
+                </div>
+
+                {validation && validation.models.length > 0 && (
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-kumo-default">Model</label>
+                    <select
+                      value={playModel || validation.model || validation.models[0] || ""}
+                      onChange={(e) => setPlayModel(e.target.value)}
+                      className="h-8 rounded-md border border-kumo-hairline bg-kumo-base px-2.5 text-xs font-mono text-kumo-default"
+                    >
+                      {validation.models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-kumo-default">Examples</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SPEC_PRESETS.map((preset) => (
+                      <Button
+                        key={preset.id}
+                        size="xs"
+                        variant={playFilename === preset.filename ? "primary" : "secondary"}
+                        onClick={() => {
+                          setPlayFilename(preset.filename);
+                          setPlaySource(preset.source);
+                          setPlayModel("");
+                          setLintReport(null);
+                          setLocalCheck(null);
+                          setPlayError(null);
+                          setPlayNotice(null);
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
               </div>
-            </div>
 
-            {playError && (
-              <Banner
-                icon={<WarningCircleIcon size={16} />}
-                title="Run failed"
-                description={playError}
+              <textarea
+                value={playSource}
+                onChange={(e) => setPlaySource(e.target.value)}
+                spellCheck={false}
+                rows={18}
+                className="w-full rounded-lg border border-kumo-hairline bg-kumo-recessed p-4 font-mono text-xs leading-relaxed text-kumo-default focus:outline-none focus:ring-2 focus:ring-kumo-brand"
               />
-            )}
 
-            <div className="max-w-xs">
-              <Input
-                label="Spec path"
-                size="sm"
-                value={playFilename}
-                onChange={(e) => setPlayFilename(e.target.value)}
-              />
-            </div>
+              {/* Live spock.wasm diagnostics */}
+              {validation && !validation.ok && (
+                <div className="rounded-lg border border-kumo-danger/40 bg-kumo-danger/5 p-3.5 space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-kumo-danger">
+                    <XCircleIcon size={15} weight="fill" />
+                    <span>Browser Validation Failed ({validation.diagnostics.length})</span>
+                  </div>
+                  <ul className="space-y-1 font-mono text-xs">
+                    {validation.diagnostics.map((d, idx) => (
+                      <li key={idx} className="text-kumo-default">
+                        <span className="text-kumo-subtle">
+                          {d.path}:{d.line}:{d.column}
+                        </span>{" "}
+                        — {d.message}
+                      </li>
+                    ))}
+                  </ul>
+                  {validation.text && (
+                    <pre className="mt-2 p-3 rounded-md bg-kumo-recessed border border-kumo-hairline font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
+                      {validation.text}
+                    </pre>
+                  )}
+                </div>
+              )}
 
-            <textarea
-              value={playSource}
-              onChange={(e) => setPlaySource(e.target.value)}
-              spellCheck={false}
-              rows={18}
-              className="w-full rounded-lg border border-kumo-hairline bg-kumo-recessed p-4 font-mono text-xs leading-relaxed text-kumo-default focus:outline-none focus:ring-2 focus:ring-kumo-brand"
-            />
-          </Surface>
+              {/* In-browser spock.wasm check result */}
+              {localCheck && (
+                <div className="rounded-lg border border-kumo-hairline bg-kumo-elevated/40 p-4 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <LightningIcon size={15} weight="fill" className="text-kumo-brand" />
+                      <span className="text-xs font-semibold">
+                        Browser Check Result (spock.wasm)
+                      </span>
+                      <Badge
+                        variant={
+                          localCheck.report.outcome === "ok" || localCheck.report.ok === true
+                            ? "success"
+                            : "error"
+                        }
+                      >
+                        {String(localCheck.report.outcome ?? localCheck.report.verdict ?? "done")}
+                      </Badge>
+                    </div>
+                    <span className="font-mono text-xs text-kumo-subtle">
+                      {localCheck.ms.toFixed(1)}ms
+                      {typeof localCheck.report.distinct === "number"
+                        ? ` · ${localCheck.report.distinct.toLocaleString()} distinct states`
+                        : ""}
+                    </span>
+                  </div>
+                  {localCheck.report.text && (
+                    <pre className="p-3 rounded-md bg-kumo-recessed border border-kumo-hairline font-mono text-xs overflow-x-auto whitespace-pre-wrap">
+                      {localCheck.report.text}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {/* In-browser spock.wasm lint findings */}
+              {lintReport && (
+                <div className="rounded-lg border border-kumo-hairline bg-kumo-elevated/40 p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <MagicWandIcon size={15} className="text-kumo-brand" />
+                      <span className="text-xs font-semibold">
+                        Browser Lint Findings ({lintReport.lints.length})
+                      </span>
+                    </div>
+                    {lintReport.model && (
+                      <span className="font-mono text-xs text-kumo-subtle">
+                        model: {lintReport.model}
+                      </span>
+                    )}
+                  </div>
+                  {lintReport.lints.length === 0 ? (
+                    <p className="text-xs text-kumo-subtle">
+                      No lint issues found — spec looks clean.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {lintReport.lints.map((f, idx) => (
+                        <div
+                          key={`${f.code}-${idx}`}
+                          className="rounded-md border border-kumo-hairline bg-kumo-base p-3 space-y-1 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant={f.severity === "warning" ? "beta" : "info"}>
+                              {f.severity}
+                            </Badge>
+                            <code className="font-mono font-semibold">{f.code}</code>
+                            <Badge variant="outline">{f.class}</Badge>
+                            {f.location?.line && (
+                              <span className="font-mono text-kumo-subtle">
+                                {f.location.file ?? playFilename}:{f.location.line}:{f.location.column ?? 1}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-kumo-default">{f.message}</p>
+                          {f.fix && (
+                            <p className="text-kumo-subtle font-mono text-[11px]">
+                              Fix: {f.fix}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </Surface>
+          </div>
         )}
 
         {/* TAB 3: R2 DST WASI SNAPSHOTS */}
