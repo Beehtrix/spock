@@ -39,7 +39,9 @@ import {
   type TestShardRequest,
   aggregateTestShards,
   isSemanticFailure,
+  parseInstanceTypeOrThrow,
   partitionSeeds,
+  resolveShardPoolTag,
   sha256Hex,
 } from "./protocol.ts";
 import {
@@ -55,17 +57,15 @@ export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, Keystone
 const CONTAINER_PORT = 8080;
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
 const R2_ARTIFACT_THRESHOLD_BYTES = 1024 * 1024; // Store artifacts > 1 MiB in R2 (streamed, zero DO RAM spike).
-const SAFE_POOL_TAG = /^[A-Za-z0-9_-]{1,32}$/;
+const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024; // 128 MiB hard per-artifact ceiling (fits Ruby/CPython + rootfs).
+const DEFAULT_ARTIFACT_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14-day metadata TTL / R2 lifecycle alignment.
+const DEFAULT_SHARD_TIMEOUT_MS = 15 * 60 * 1000; // 15-minute bounded per-shard timeout.
+const MAX_SHARD_TIMEOUT_MS = 60 * 60 * 1000; // 60-minute max per-shard timeout.
+const MAX_SEEDS_PER_REQUEST = 1_000_000;
+const MAX_SHARDS_PER_REQUEST = 64;
 
-function resolveInstanceType(
-  raw: string | undefined,
-  fallback: InstanceTypeName,
-): InstanceTypeName {
-  if (raw && VALID_INSTANCE_TYPES.has(raw as InstanceTypeName)) {
-    return raw as InstanceTypeName;
-  }
-  return fallback;
-}
+// In-isolate active job AbortControllers so POST /v1/jobs/:id/cancel aborts in-flight shard fetches immediately.
+const activeJobControllers = new Map<string, AbortController>();
 
 export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
@@ -84,12 +84,6 @@ type AppVariables = {
 
 type AppEnv = { Bindings: Env; Variables: AppVariables };
 type AppContext = Context<AppEnv>;
-
-function sanitizePoolTag(raw: string | undefined): string {
-  if (!raw) return "";
-  const trimmed = raw.trim();
-  return SAFE_POOL_TAG.test(trimmed) ? `${trimmed}-` : "";
-}
 
 function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): SpockStorage {
   const rawArtifacts = new KeystoneTable(env, TableName.parse("artifacts"));
@@ -181,7 +175,11 @@ export class SpockRunner extends DurableObject<Env> {
 
   private async ensureReady(instanceType?: string): Promise<Fetcher> {
     const cfg = await openStorage(this.env).getRunnerConfig();
-    const requestedType = resolveInstanceType(instanceType, cfg.defaultInstanceType);
+    const requestedType = parseInstanceTypeOrThrow(
+      instanceType,
+      cfg.defaultInstanceType,
+      VALID_INSTANCE_TYPES,
+    );
     this.starting ??= this.startAndWaitForPort(requestedType, cfg.inactivityTimeoutMs).finally(
       () => {
         this.starting = undefined;
@@ -471,10 +469,20 @@ async function runCommandInContainer(
 
   const started = Date.now();
   const runnerCfg = await storage.getRunnerConfig();
+  let effectiveInstanceType: InstanceTypeName;
+  try {
+    effectiveInstanceType = parseInstanceTypeOrThrow(
+      body.instance_type,
+      runnerCfg.defaultInstanceType,
+      VALID_INSTANCE_TYPES,
+    );
+  } catch (err) {
+    return { status: 400, body: { error: err instanceof Error ? err.message : String(err) } };
+  }
   const poolWidth =
     runnerCfg.maxInstances !== null ? Math.max(1, Math.min(4, runnerCfg.maxInstances)) : 4;
   const slot = parseInt(body.files[0].hash.slice(0, 8), 16) % poolWidth;
-  const runnerName = `${kind}-${slot}`;
+  const runnerName = `${kind}-${effectiveInstanceType}-${slot}`;
   const specLabel = (body.paths && body.paths[0]) || body.files[0].path;
 
   const jobId = crypto.randomUUID();
@@ -829,9 +837,36 @@ app.get("/v1/jobs", handleListJobs);
 app.get("/api/jobs/:id", handleGetJob);
 app.get("/admin/api/jobs/:id", handleGetJob);
 app.get("/v1/jobs/:id", handleGetJob);
+async function handleCancelJob(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  let reason = "cancelled by user";
+  try {
+    const body = (await c.req.json()) as { reason?: string };
+    if (typeof body?.reason === "string" && body.reason.trim()) {
+      reason = body.reason.trim().slice(0, 200);
+    }
+  } catch {
+    // optional JSON body
+  }
+  const ac = activeJobControllers.get(id);
+  if (ac) {
+    ac.abort(new Error(reason));
+    activeJobControllers.delete(id);
+  }
+  const updated = await c.get("storage").cancelJob(id, reason);
+  if (!updated) return c.json({ error: "job not found" }, 404);
+  if (updated.status === "cancelled") {
+    c.get("publish")({ type: "job:finished", job: updated });
+  }
+  return c.json({ job: updated, cancelled: updated.status === "cancelled" });
+}
+
 app.get("/api/jobs/:id/logs", handleGetJobLogs);
 app.get("/admin/api/jobs/:id/logs", handleGetJobLogs);
 app.get("/v1/jobs/:id/logs", handleGetJobLogs);
+app.post("/api/jobs/:id/cancel", handleCancelJob);
+app.post("/admin/api/jobs/:id/cancel", handleCancelJob);
+app.post("/v1/jobs/:id/cancel", handleCancelJob);
 
 app.get("/api/snapshots", async (c) => {
   const wasmHash = c.req.query("wasm_hash") ?? undefined;
@@ -948,6 +983,15 @@ app.post("/v1/artifacts", async (c) => {
   const kind = c.req.header("x-spock-kind") ?? "blob";
   const name = c.req.header("x-spock-name") ?? declaredHash ?? "artifact";
   const contentLength = Number(c.req.header("content-length") ?? "0");
+  if (contentLength > MAX_ARTIFACT_BYTES) {
+    await c.req.raw.body?.cancel().catch(() => undefined);
+    return c.json(
+      { error: `artifact exceeds max size (${MAX_ARTIFACT_BYTES} bytes)` },
+      413,
+    );
+  }
+
+  const expiresAtIso = new Date(Date.now() + DEFAULT_ARTIFACT_TTL_MS).toISOString();
 
   // Fast streaming path for large artifacts (> 1 MiB) when caller provides `x-spock-sha256`:
   // stream directly into R2 with native edge SHA-256 verification (zero Worker RAM buffering!).
@@ -972,7 +1016,7 @@ app.post("/v1/artifacts", async (c) => {
     try {
       const putObj = await c.env.SNAPSHOTS.put(r2Key, c.req.raw.body, {
         sha256: declaredHash,
-        customMetadata: { kind, name },
+        customMetadata: { kind, name, expiresAt: expiresAtIso },
       });
       if (!putObj) {
         return c.json({ error: "failed writing artifact to R2" }, 500);
@@ -983,6 +1027,7 @@ app.post("/v1/artifacts", async (c) => {
         name,
         putObj.size,
         r2Key,
+        DEFAULT_ARTIFACT_TTL_MS,
       );
       return c.json(saved);
     } catch (err) {
@@ -995,6 +1040,12 @@ app.post("/v1/artifacts", async (c) => {
   }
 
   const raw = await c.req.arrayBuffer();
+  if (raw.byteLength > MAX_ARTIFACT_BYTES) {
+    return c.json(
+      { error: `artifact exceeds max size (${MAX_ARTIFACT_BYTES} bytes)` },
+      413,
+    );
+  }
   const actualHash = await sha256Hex(raw);
   if (declaredHash && declaredHash !== actualHash) {
     return c.json({ error: `sha256 mismatch: declared ${declaredHash}, actual ${actualHash}` }, 400);
@@ -1003,7 +1054,7 @@ app.post("/v1/artifacts", async (c) => {
     const r2Key = `artifacts/${actualHash}`;
     await c.env.SNAPSHOTS.put(r2Key, raw, {
       sha256: actualHash,
-      customMetadata: { kind, name },
+      customMetadata: { kind, name, expiresAt: expiresAtIso },
     });
     const saved = await storage.putArtifactR2Meta(
       actualHash,
@@ -1011,6 +1062,7 @@ app.post("/v1/artifacts", async (c) => {
       name,
       raw.byteLength,
       r2Key,
+      DEFAULT_ARTIFACT_TTL_MS,
     );
     return c.json(saved);
   }
@@ -1077,11 +1129,16 @@ app.post("/v1/snapshots", async (c) => {
       if (existing) return c.json({ snapshot: existing, cached: true });
     }
     const runnerCfg = await storage.getRunnerConfig();
-    const effectiveInstanceType = resolveInstanceType(
-      body.instance_type,
-      // Prefer at least standard-1 for Cranelift AOT precompile of large interpreters unless explicitly overridden.
-      body.instance_type ? runnerCfg.defaultInstanceType : runnerCfg.defaultInstanceType,
-    );
+    let effectiveInstanceType: InstanceTypeName;
+    try {
+      effectiveInstanceType = parseInstanceTypeOrThrow(
+        body.instance_type,
+        runnerCfg.defaultInstanceType,
+        VALID_INSTANCE_TYPES,
+      );
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
     const stub = c.env.SPOCK_RUNNER.getByName(
       `snapshot-${effectiveInstanceType}-${body.wasm_hash.slice(0, 8)}`,
     );
@@ -1194,6 +1251,12 @@ app.post("/v1/test", async (c) => {
   if (!Number.isInteger(seedStart) || !Number.isInteger(seedEnd) || seedEnd <= seedStart) {
     return c.json({ error: `invalid seed range [${seedStart}, ${seedEnd})` }, 400);
   }
+  if (seedEnd - seedStart > MAX_SEEDS_PER_REQUEST) {
+    return c.json(
+      { error: `seed range exceeds max ${MAX_SEEDS_PER_REQUEST} seeds per request` },
+      400,
+    );
+  }
 
   const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
   if (missing.length > 0) {
@@ -1201,15 +1264,32 @@ app.post("/v1/test", async (c) => {
   }
 
   const runnerCfg = await storage.getRunnerConfig();
-  const effectiveInstanceType = resolveInstanceType(
-    body.instance_type,
-    runnerCfg.defaultInstanceType,
+  let effectiveInstanceType: InstanceTypeName;
+  try {
+    effectiveInstanceType = parseInstanceTypeOrThrow(
+      body.instance_type,
+      runnerCfg.defaultInstanceType,
+      VALID_INSTANCE_TYPES,
+    );
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+  const poolTag = resolveShardPoolTag(body.pool, body.files);
+  const requestedShards = Math.min(
+    MAX_SHARDS_PER_REQUEST,
+    Math.max(1, body.shards ?? runnerCfg.defaultShards),
   );
-  const poolTag = sanitizePoolTag(body.pool);
-  const requestedShards = body.shards ?? runnerCfg.defaultShards;
-  const shards = partitionSeeds(seedStart, seedEnd, requestedShards, runnerCfg.maxInstances);
+  const effectiveMaxInstances =
+    runnerCfg.maxInstances !== null
+      ? Math.min(MAX_SHARDS_PER_REQUEST, runnerCfg.maxInstances)
+      : MAX_SHARDS_PER_REQUEST;
+  const shards = partitionSeeds(seedStart, seedEnd, requestedShards, effectiveMaxInstances);
   const stopOnFail = body.stop_on_fail !== false;
   const isAsync = body.async === true || c.req.query("async") === "1" || c.req.query("async") === "true";
+  const shardTimeoutMs =
+    typeof body.shard_timeout_ms === "number" && Number.isFinite(body.shard_timeout_ms)
+      ? Math.min(MAX_SHARD_TIMEOUT_MS, Math.max(10_000, Math.floor(body.shard_timeout_ms)))
+      : DEFAULT_SHARD_TIMEOUT_MS;
 
   const wasmFile = body.files.find((f) => !f.extract && f.path.endsWith(".wasm"));
   const cwasmSnap = wasmFile ? await storage.findCwasmSnapshot(wasmFile.hash) : null;
@@ -1230,13 +1310,20 @@ app.post("/v1/test", async (c) => {
     | { ok: false; status: number; payload: Record<string, unknown> }
   > => {
     const controller = new AbortController();
+    activeJobControllers.set(jobId, controller);
     let stoppedEarly = false;
     const completed: ShardResponse[] = [];
     const errors: string[] = [];
 
+    try {
     await Promise.all(
       shards.map(async (shard) => {
         if (controller.signal.aborted) return;
+        const curJob = await storage.getJob(jobId);
+        if (curJob?.status === "cancelled") {
+          controller.abort();
+          return;
+        }
         const runnerName = `shard-${effectiveInstanceType}-${poolTag}${shard.index}`;
         const stub = c.env.SPOCK_RUNNER.getByName(runnerName);
         const shardReq: TestShardRequest = {
@@ -1249,6 +1336,7 @@ app.post("/v1/test", async (c) => {
           root: body.root,
           single_seed: body.single_seed && shards.length === 1,
           instance_type: effectiveInstanceType,
+          shard_timeout_ms: shardTimeoutMs,
           ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
           ...(cwasmSnap ? { cwasm_snapshot_id: cwasmSnap.id } : {}),
           ...(Array.isArray(body.entry_bins) && body.entry_bins.length > 0
@@ -1266,12 +1354,16 @@ app.post("/v1/test", async (c) => {
           runnerName,
           `dispatching seeds [${shard.seed_start}, ${shard.seed_end}) on ${effectiveInstanceType}${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnap ? ` cwasm=${cwasmSnap.id.slice(0, 12)}` : ""}`,
         );
+        const shardSignal =
+          typeof AbortSignal.any === "function"
+            ? AbortSignal.any([controller.signal, AbortSignal.timeout(shardTimeoutMs)])
+            : controller.signal;
         try {
           const res = await stub.fetch("http://runner/internal/test", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify(shardReq),
-            signal: controller.signal,
+            signal: shardSignal,
           });
           if (!res.ok) {
             const text = await res.text();
@@ -1317,6 +1409,10 @@ app.post("/v1/test", async (c) => {
     );
 
     const wallMs = Date.now() - started;
+    const latestJob = await storage.getJob(jobId);
+    if (latestJob?.status === "cancelled") {
+      return { ok: false, status: 499, payload: { error: latestJob.summary ?? "cancelled", job_id: jobId, status: "cancelled" } };
+    }
     if (completed.length === 0) {
       const msg = errors.join("; ") || "all shards failed";
       const finished = await storage.finishJob(jobId, {
@@ -1344,6 +1440,9 @@ app.post("/v1/test", async (c) => {
     });
     if (finished) publish({ type: "job:finished", job: finished });
     return { ok: true, payload: fullPayload };
+    } finally {
+      activeJobControllers.delete(jobId);
+    }
   };
 
   if (isAsync) {
@@ -1368,6 +1467,7 @@ app.post("/v1/test", async (c) => {
         shards: shards.length,
         instance_type: effectiveInstanceType,
         poll_url: `/v1/jobs/${jobId}`,
+        cancel_url: `/v1/jobs/${jobId}/cancel`,
       },
       202,
     );

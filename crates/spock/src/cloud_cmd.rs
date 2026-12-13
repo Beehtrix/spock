@@ -81,6 +81,17 @@ enum CloudCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Cancel a running cloud job by ID.
+    Cancel {
+        /// Job ID from `spock cloud jobs`.
+        job_id: String,
+        /// Optional cancellation reason recorded in job logs.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List R2-backed DST WASI state & `.cwasm` snapshots.
     Snapshots {
         /// Emit machine-readable JSON.
@@ -352,6 +363,7 @@ pub fn run(args: CloudArgs) -> ExitCode {
         CloudCommand::Disconnect { json } => run_disconnect(json),
         CloudCommand::Jobs { running, json } => run_jobs(running, json),
         CloudCommand::Logs { job_id, json } => run_logs(&job_id, json),
+        CloudCommand::Cancel { job_id, reason, json } => run_cancel(&job_id, reason, json),
         CloudCommand::Snapshots { json } => run_snapshots(json),
         CloudCommand::Precompile { wasm, instance_type, label, json } => {
             run_precompile(&wasm, instance_type, label, json)
@@ -783,6 +795,45 @@ fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
     }
 }
 
+fn run_cancel(job_id: &str, reason: Option<String>, as_json: bool) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    let payload = match reason {
+        Some(r) => serde_json::json!({ "reason": r }),
+        None => serde_json::json!({}),
+    };
+    match client.post_json(&format!("/v1/jobs/{job_id}/cancel"), &payload) {
+        Ok(val) => {
+            if as_json {
+                println!("{val}");
+            } else {
+                let status = val["job"]["status"].as_str().unwrap_or("unknown");
+                let cancelled = val["cancelled"].as_bool().unwrap_or(false);
+                if cancelled {
+                    println!("Cancelled job {job_id} (status: {status}).");
+                } else {
+                    println!("Job {job_id} is not running (status: {status}).");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn run_snapshots(as_json: bool) -> ExitCode {
     let cfg = match load_config() {
         Ok(Some(c)) => c,
@@ -844,11 +895,8 @@ fn run_precompile(
         emit_error(as_json, &format!("wasm file not found: {}", wasm_path.display()));
         return ExitCode::from(2);
     }
-    let file_name = wasm_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("module.wasm")
-        .to_owned();
+    let file_name =
+        wasm_path.file_name().and_then(|n| n.to_str()).unwrap_or("module.wasm").to_owned();
     let art = LocalArtifact {
         rel_path: file_name.clone(),
         disk_path: wasm_path.to_path_buf(),
@@ -1265,6 +1313,24 @@ impl CloudClient {
                 self.known_present.insert(h);
             }
 
+            if !checked.missing.is_empty() {
+                let mut total_bytes: usize = 0;
+                let mut summary_parts: Vec<String> = Vec::new();
+                for h in &checked.missing {
+                    if let Some((art, bytes)) = by_hash.get(h) {
+                        total_bytes += bytes.len();
+                        let label = if art.extract { "bundle.tar" } else { &art.rel_path };
+                        summary_parts.push(format!("{label} ({})", format_bytes(bytes.len())));
+                    }
+                }
+                eprintln!(
+                    "spock cloud: uploading {} artifact(s) ({}): {}",
+                    checked.missing.len(),
+                    format_bytes(total_bytes),
+                    summary_parts.join(", "),
+                );
+            }
+
             for missing_hash in checked.missing {
                 let Some((art, bytes)) = by_hash.get(&missing_hash) else { continue };
                 let up_req = self.agent.post(&self.url("/v1/artifacts"));
@@ -1350,6 +1416,10 @@ impl CloudClient {
             if status == "running" {
                 continue;
             }
+            if status == "cancelled" {
+                let msg = job["summary"].as_str().unwrap_or("cloud job cancelled");
+                return Err(format!("cancelled: {msg}"));
+            }
             if status == "error" {
                 let msg = job["summary"]
                     .as_str()
@@ -1371,11 +1441,7 @@ impl CloudClient {
                     wall_ms: job["wallMs"].as_u64().unwrap_or(0),
                     runner_ids: job["runnerIds"]
                         .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect()
-                        })
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                         .unwrap_or_default(),
                 },
             });
@@ -1595,6 +1661,14 @@ pub(crate) fn collect_test_artifacts(
 
     let mut register_candidate = |raw: &Path, default_kind: &'static str| -> Result<(), String> {
         let candidate = if raw.is_absolute() { raw.to_path_buf() } else { abs_project.join(raw) };
+        if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
+            && is_sensitive_entry(name)
+        {
+            return Err(format!(
+                "refusing to upload sensitive path '{}' to spock cloud",
+                candidate.display()
+            ));
+        }
         if candidate.is_file() {
             let abs = canonical_or_abs(&candidate)?;
             let kind = if default_kind == "wasm"
@@ -1714,19 +1788,50 @@ pub(crate) fn collect_test_artifacts(
     Ok(CollectedTestArtifacts { artifacts, remote_spec, remote_root, remote_entry_bins })
 }
 
-fn should_skip_bundle_entry(name: &str) -> bool {
-    matches!(
-        name,
-        ".git" | ".hg" | ".svn" | "target" | "__pycache__" | ".DS_Store" | ".venv" | ".cache"
-    ) || name == ".env"
+/// Maximum uncompressed size of a single auto-collected directory tar bundle (128 MiB).
+const MAX_BUNDLE_BYTES: usize = 128 * 1024 * 1024;
+
+fn format_bytes(n: usize) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn is_sensitive_entry(name: &str) -> bool {
+    matches!(name, ".aws" | ".ssh" | ".env")
         || name.starts_with(".env.")
+        || name.starts_with("id_rsa")
+        || name.starts_with("id_ed25519")
         || name.ends_with(".pem")
         || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+}
+
+fn should_skip_bundle_entry(name: &str) -> bool {
+    is_sensitive_entry(name)
+        || matches!(
+            name,
+            ".git" | ".hg" | ".svn" | "target" | "__pycache__" | ".DS_Store" | ".venv" | ".cache"
+        )
 }
 
 /// Pack one or more directories into a deterministic POSIX ustar `.tar` archive relative to `base_dir`
-/// (sorted paths, zeroed timestamps/uid/gid for content-addressed R2 deduplication; skips secrets/VCS).
+/// (sorted paths, zeroed timestamps/uid/gid for content-addressed R2 deduplication; skips secrets/VCS/symlinks).
 fn build_directories_tar(base_dir: &Path, dirs: &[PathBuf]) -> Result<Vec<u8>, String> {
+    build_directories_tar_with_limit(base_dir, dirs, MAX_BUNDLE_BYTES)
+}
+
+fn build_directories_tar_with_limit(
+    base_dir: &Path,
+    dirs: &[PathBuf],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let canonical_base = canonical_or_abs(base_dir)?;
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut stack: Vec<PathBuf> = dirs.to_vec();
     while let Some(dir) = stack.pop() {
@@ -1744,6 +1849,16 @@ fn build_directories_tar(base_dir: &Path, dirs: &[PathBuf]) -> Result<Vec<u8>, S
                 .file_type()
                 .map_err(|e| format!("file_type error on {}: {e}", path.display()))?;
             if ft.is_symlink() {
+                // Reject symlinks escaping the allowed directory; skip in-tree symlinks cleanly.
+                if let Ok(target) = fs::canonicalize(&path)
+                    && !target.starts_with(&canonical_base)
+                {
+                    return Err(format!(
+                        "refusing symlink '{}' escaping bundle root '{}'",
+                        path.display(),
+                        canonical_base.display()
+                    ));
+                }
                 continue;
             }
             if ft.is_dir() {
@@ -1761,9 +1876,23 @@ fn build_directories_tar(base_dir: &Path, dirs: &[PathBuf]) -> Result<Vec<u8>, S
 
     let mut out = Vec::new();
     for (rel, disk_path) in files {
+        let meta = fs::metadata(&disk_path)
+            .map_err(|e| format!("failed stat bundled file {}: {e}", disk_path.display()))?;
+        if out.len().saturating_add(meta.len() as usize).saturating_add(2048) > max_bytes {
+            return Err(format!(
+                "bundle exceeds max size ({}); narrow --vfs-dir / --bundle paths",
+                format_bytes(max_bytes)
+            ));
+        }
         let data = fs::read(&disk_path)
             .map_err(|e| format!("failed reading bundled file {}: {e}", disk_path.display()))?;
         append_tar_file(&mut out, &rel, &data)?;
+        if out.len().saturating_add(1024) > max_bytes {
+            return Err(format!(
+                "bundle exceeds max size ({}); narrow --vfs-dir / --bundle paths",
+                format_bytes(max_bytes)
+            ));
+        }
     }
     // End-of-archive: two 512-byte zero blocks.
     out.resize(out.len() + 1024, 0);
@@ -1778,11 +1907,8 @@ fn append_tar_file(out: &mut Vec<u8>, rel_path: &str, data: &[u8]) -> Result<(),
         let len = rec.len() + 1;
         let digits = len.to_string().len();
         let total_len = rec.len() + digits;
-        let final_len = if total_len.to_string().len() > digits {
-            total_len + 1
-        } else {
-            total_len
-        };
+        let final_len =
+            if total_len.to_string().len() > digits { total_len + 1 } else { total_len };
         rec = format!("{final_len}{rec}");
         write_ustar_header(out, "PaxHeaders/path", b'x', rec.len() as u64)?;
         out.extend_from_slice(rec.as_bytes());
@@ -2026,4 +2152,74 @@ fn emit_command_response(resp: CommandRunResponse) -> ExitCode {
     }
     let code = u8::try_from(resp.exit_code).unwrap_or(1);
     ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_tar_filters_secrets_and_is_deterministic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let vfs = root.join("vfs");
+        fs::create_dir_all(vfs.join(".git")).unwrap();
+        fs::create_dir_all(vfs.join(".aws")).unwrap();
+        fs::create_dir_all(vfs.join(".ssh")).unwrap();
+        fs::create_dir_all(vfs.join("lib")).unwrap();
+
+        fs::write(vfs.join("app.py"), b"print('ok')\n").unwrap();
+        fs::write(vfs.join("lib/helper.py"), b"x = 1\n").unwrap();
+        fs::write(vfs.join(".git/config"), b"secret-git").unwrap();
+        fs::write(vfs.join(".env"), b"API_KEY=123").unwrap();
+        fs::write(vfs.join(".env.prod"), b"API_KEY=456").unwrap();
+        fs::write(vfs.join("cert.pem"), b"PEM").unwrap();
+        fs::write(vfs.join("tls.key"), b"KEY").unwrap();
+        fs::write(vfs.join("id_rsa"), b"SSHKEY").unwrap();
+        fs::write(vfs.join(".aws/credentials"), b"AWS").unwrap();
+        fs::write(vfs.join(".ssh/id_ed25519"), b"ED").unwrap();
+
+        let t1 = build_directories_tar(root, std::slice::from_ref(&vfs)).expect("tar 1");
+        let t2 = build_directories_tar(root, std::slice::from_ref(&vfs)).expect("tar 2");
+        assert_eq!(t1, t2, "tar archive must be byte-for-byte deterministic");
+
+        let text = String::from_utf8_lossy(&t1);
+        assert!(text.contains("vfs/app.py"));
+        assert!(text.contains("vfs/lib/helper.py"));
+        for forbidden in [
+            ".git",
+            ".env",
+            "API_KEY",
+            "cert.pem",
+            "tls.key",
+            "id_rsa",
+            "credentials",
+            "id_ed25519",
+        ] {
+            assert!(!text.contains(forbidden), "bundle must not contain {forbidden}");
+        }
+    }
+
+    #[test]
+    fn bundle_tar_enforces_max_size_and_rejects_escaping_symlink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("proj");
+        let vfs = root.join("vfs");
+        fs::create_dir_all(&vfs).unwrap();
+        fs::write(vfs.join("big.bin"), vec![0x42u8; 4096]).unwrap();
+
+        let err = build_directories_tar_with_limit(&root, std::slice::from_ref(&vfs), 2048)
+            .expect_err("must reject bundle exceeding max_bytes");
+        assert!(err.contains("bundle exceeds max size"), "unexpected err: {err}");
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.txt");
+            fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, vfs.join("escape.txt")).unwrap();
+            let err = build_directories_tar(&root, std::slice::from_ref(&vfs))
+                .expect_err("must reject symlink escaping bundle root");
+            assert!(err.contains("escaping bundle root"), "unexpected err: {err}");
+        }
+    }
 }

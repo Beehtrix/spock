@@ -1549,4 +1549,39 @@ mod tests {
         let reqs = ctl.handle_rpc(&clock, &json!({ "op": "trace.read", "channel": "requests" }));
         assert_eq!(reqs["events"].as_array().unwrap().len(), 3);
     }
+
+    #[test]
+    fn p2_component_detection_and_cwasm_precompile_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "spock-dst-wasm-p2-cwasm-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let core_path = dir.join("core.wasm");
+        let comp_path = dir.join("empty.component.wasm");
+        let cwasm_path = dir.join("empty.component.cwasm");
+
+        // Core WASM module header: \0asm \x01\0\0\0
+        fs::write(&core_path, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]).unwrap();
+        assert!(!is_wasm_component(&core_path));
+
+        // Empty valid WASI P2 Component binary: \0asm \x0d\x00\x01\x00
+        fs::write(&comp_path, [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]).unwrap();
+        assert!(is_wasm_component(&comp_path));
+
+        let size = precompile_component(&comp_path, &cwasm_path).expect("precompile_component");
+        assert!(size > 0);
+        assert!(cwasm_path.is_file());
+
+        // Deserialize the precompiled P2 component `.cwasm` exactly as `SPOCK_CWASM_FILE` does.
+        let mut cfg = Config::new();
+        cfg.async_support(true);
+        cfg.wasm_component_model(true);
+        cfg.consume_fuel(true);
+        let engine = Engine::new(&cfg).unwrap();
+        let _loaded = unsafe { Component::deserialize_file(&engine, &cwasm_path) }
+            .expect("deserialize precompiled P2 component .cwasm");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

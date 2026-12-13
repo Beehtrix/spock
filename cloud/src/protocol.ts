@@ -22,6 +22,7 @@ export interface TestShardRequest {
   cwasm_snapshot_id?: string | null;
   entry_bins?: string[];
   runtime_cmds?: string[];
+  shard_timeout_ms?: number;
 }
 
 export interface CloudTestRequest {
@@ -47,6 +48,8 @@ export interface CloudTestRequest {
   pool?: string;
   /** Run asynchronously in background (202 Accepted + poll `GET /v1/jobs/:id`) to avoid edge HTTP timeouts. */
   async?: boolean;
+  /** Optional bounded per-shard timeout in ms (clamped to 10s..60m, default 15m). */
+  shard_timeout_ms?: number;
 }
 
 export interface SnapshotCaptureRequest {
@@ -422,4 +425,39 @@ export function aggregateTestShards(
       runner_ids: runnerIds,
     },
   };
+}
+
+const SAFE_POOL_TAG = /^[A-Za-z0-9_-]{1,32}$/;
+
+export function parseInstanceTypeOrThrow<T extends string>(
+  raw: string | undefined,
+  fallback: T,
+  allowed: ReadonlySet<T>,
+): T {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (allowed.has(raw as T)) {
+    return raw as T;
+  }
+  throw new Error(`invalid instance_type '${raw}'; allowed: ${Array.from(allowed).join(", ")}`);
+}
+
+/**
+ * Derive a non-colliding shard pool tag that preserves warm `.cwasm` disk cache locality:
+ * - Explicit `pool` isolates concurrent runs of the same artifact.
+ * - Otherwise default to an 8-hex affinity prefix of the primary `.wasm` (or first artifact)
+ *   so different runtimes/specs never fight over `shard-0..N` while repeat runs hit warm caches.
+ */
+export function resolveShardPoolTag(
+  explicitPool: string | undefined,
+  files: readonly ArtifactRef[],
+): string {
+  if (explicitPool) {
+    const trimmed = explicitPool.trim();
+    if (SAFE_POOL_TAG.test(trimmed)) return `${trimmed}-`;
+  }
+  const primary = files.find((f) => !f.extract && f.path.endsWith(".wasm")) ?? files[0];
+  if (primary && typeof primary.hash === "string" && /^[0-9a-f]{8,64}$/i.test(primary.hash)) {
+    return `w-${primary.hash.slice(0, 8).toLowerCase()}-`;
+  }
+  return "";
 }

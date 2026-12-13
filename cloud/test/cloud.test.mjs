@@ -10,11 +10,13 @@ import {
   constantTimeEqual,
   isSemanticFailure,
   matchesExpect,
+  parseInstanceTypeOrThrow,
   partitionSeeds,
+  resolveShardPoolTag,
   sha256Hex,
   verifyBearerAuth,
 } from "../src/protocol.ts";
-import { MemoryKeystoneTable, SpockStorage } from "../src/storage.ts";
+import { MemoryKeystoneTable, SpockStorage, VALID_INSTANCE_TYPES } from "../src/storage.ts";
 import { authenticateRequest } from "../src/auth.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
 
@@ -181,6 +183,31 @@ describe("protocol: seed sharding and deterministic aggregation", () => {
     assert.equal(agg.result.detail, "trace-7");
     assert.equal(agg.result.replay, "spock test spec/a.spock --filter buggy --seed 7");
     assert.equal(agg.cloud.stopped_early, true);
+  });
+
+  it("validates instance_type allowlist and derives non-colliding wasm affinity pool tags", () => {
+    assert.equal(parseInstanceTypeOrThrow(undefined, "standard-1", VALID_INSTANCE_TYPES), "standard-1");
+    assert.equal(parseInstanceTypeOrThrow("standard-2", "standard-1", VALID_INSTANCE_TYPES), "standard-2");
+    assert.throws(
+      () => parseInstanceTypeOrThrow("mega-99", "standard-1", VALID_INSTANCE_TYPES),
+      /invalid instance_type/,
+    );
+
+    const pyWasm = "a1b2c3d4".repeat(8);
+    const rbWasm = "9f8e7d6c".repeat(8);
+    const specHash = "11111111".repeat(8);
+    const pyTag = resolveShardPoolTag(undefined, [
+      { path: "spec.spock", hash: specHash },
+      { path: "python.wasm", hash: pyWasm },
+    ]);
+    const rbTag = resolveShardPoolTag(undefined, [
+      { path: "spec.spock", hash: specHash },
+      { path: "ruby.wasm", hash: rbWasm },
+    ]);
+    assert.equal(pyTag, "w-a1b2c3d4-");
+    assert.equal(rbTag, "w-9f8e7d6c-");
+    assert.notEqual(pyTag, rbTag);
+    assert.equal(resolveShardPoolTag("pilot_1", [{ path: "python.wasm", hash: pyWasm }]), "pilot_1-");
   });
 
   it("matches Spock expect expressions", () => {
@@ -474,6 +501,90 @@ export function run(ctx) {
     });
     assert.equal(badTarRes.status, 400);
   });
+
+  it("captures cwasm and wasi-state snapshots via /internal/snapshots/capture wire protocol", async () => {
+    const capDir = mkdtempSync(join(tmpdir(), "spock-cap-test-"));
+    const mockDst = join(capDir, "mock-spock-dst-wasm");
+    writeFileSync(
+      mockDst,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--precompile") {
+  const [, wasmPath, outPath] = args;
+  const wasmBytes = fs.readFileSync(wasmPath);
+  const out = Buffer.concat([Buffer.from("CWASM!"), wasmBytes]);
+  fs.writeFileSync(outPath, out);
+  console.log(JSON.stringify({ kind: "cwasm", cwasm_bytes: out.length }));
+} else if (args[0] === "--snapshot-save") {
+  const [, , outPath, seed, steps] = args;
+  const out = Buffer.from("WASI_SNAP_V1");
+  fs.writeFileSync(outPath, out);
+  console.log(JSON.stringify({ kind: "wasi-state", seed: Number(seed), steps: Number(steps), memory_bytes: 65536 }));
+} else {
+  process.exit(2);
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const prevDst = process.env.SPOCK_DST_WASM_BIN;
+    process.env.SPOCK_DST_WASM_BIN = mockDst;
+    const mod = await import(`../runner/server.mjs?cap=${Date.now()}`);
+    const srv = mod.createRunnerServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+    try {
+      const wasmBytes = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
+      const wasmHash = createHash("sha256").update(wasmBytes).digest("hex");
+      const putRes = await fetch(`${url}/internal/artifacts/${wasmHash}`, {
+        method: "PUT",
+        body: wasmBytes,
+      });
+      assert.equal(putRes.status, 200);
+
+      // 1. Capture cwasm (also verifies fallback from wasm_hash -> files when files omitted)
+      const cwasmRes = await fetch(`${url}/internal/snapshots/capture`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          wasm_hash: wasmHash,
+          wasm_path: "starling.wasm",
+          kind: "cwasm",
+        }),
+      });
+      assert.equal(cwasmRes.status, 200);
+      const cwasmMeta = JSON.parse(cwasmRes.headers.get("x-spock-snapshot-meta") || "{}");
+      assert.equal(cwasmMeta.kind, "cwasm");
+      const cwasmBody = Buffer.from(await cwasmRes.arrayBuffer());
+      assert.equal(cwasmBody.subarray(0, 6).toString("utf8"), "CWASM!");
+      assert.equal(cwasmMeta.cwasm_bytes, cwasmBody.length);
+
+      // 2. Capture wasi-state with explicit files array
+      const snapRes = await fetch(`${url}/internal/snapshots/capture`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "app.wasm", hash: wasmHash }],
+          wasm_path: "app.wasm",
+          wasm_hash: wasmHash,
+          kind: "wasi-state",
+          seed: 7,
+          steps: 42,
+        }),
+      });
+      assert.equal(snapRes.status, 200);
+      const snapMeta = JSON.parse(snapRes.headers.get("x-spock-snapshot-meta") || "{}");
+      assert.equal(snapMeta.seed, 7);
+      assert.equal(snapMeta.steps, 42);
+      assert.equal(Buffer.from(await snapRes.arrayBuffer()).toString("utf8"), "WASI_SNAP_V1");
+    } finally {
+      await new Promise((r) => srv.close(r));
+      if (prevDst === undefined) delete process.env.SPOCK_DST_WASM_BIN;
+      else process.env.SPOCK_DST_WASM_BIN = prevDst;
+      rmSync(capDir, { recursive: true, force: true });
+    }
+  });
 });
 
 function makeMemoryStorage() {
@@ -501,7 +612,7 @@ describe("KeystoneDB storage: artifacts, jobs, logs, tokens, snapshots", () => {
     assert.equal(loaded.byteLength, big.byteLength);
     assert.equal(await sha256Hex(loaded), bigHash);
 
-    // R2-backed large artifact metadata
+    // R2-backed large artifact metadata with TTL
     const r2Hash = "d".repeat(64);
     const r2Saved = await storage.putArtifactR2Meta(
       r2Hash,
@@ -509,13 +620,16 @@ describe("KeystoneDB storage: artifacts, jobs, logs, tokens, snapshots", () => {
       "ruby.wasm",
       33 * 1024 * 1024,
       `artifacts/${r2Hash}`,
+      14 * 24 * 60 * 60 * 1000,
     );
     assert.equal(r2Saved.storage, "r2");
+    assert.ok(typeof r2Saved.expiresAt === "number" && r2Saved.expiresAt > Date.now());
     assert.equal(await storage.hasArtifact(r2Hash), true);
     const r2Meta = await storage.getArtifactMeta(r2Hash);
     assert.equal(r2Meta?.storage, "r2");
     assert.equal(r2Meta?.r2Key, `artifacts/${r2Hash}`);
     assert.equal(r2Meta?.size, 33 * 1024 * 1024);
+    assert.equal(r2Meta?.expiresAt, r2Saved.expiresAt);
 
     // Jobs + logs
     await storage.createJob({
@@ -544,6 +658,23 @@ describe("KeystoneDB storage: artifacts, jobs, logs, tokens, snapshots", () => {
     assert.equal(recent[0].status, "passed");
     const logs = await storage.getJobLogs("job-test-1");
     assert.ok(logs.some((l) => l.message === "dispatched 4 shards"));
+
+    // Job cancellation transitions running -> cancelled and removes from active index
+    await storage.createJob({
+      id: "job-cancel-1",
+      kind: "test",
+      user: "leo@example.com",
+      spec: "spec/long.spock",
+      testName: "deep_dst",
+      shardsRequested: 8,
+    });
+    assert.equal((await storage.listActiveJobs()).length, 1);
+    const cancelled = await storage.cancelJob("job-cancel-1", "pilot aborted");
+    assert.equal(cancelled?.status, "cancelled");
+    assert.equal(cancelled?.summary, "pilot aborted");
+    assert.equal((await storage.listActiveJobs()).length, 0);
+    const cancelLogs = await storage.getJobLogs("job-cancel-1");
+    assert.ok(cancelLogs.some((l) => l.level === "warn" && l.message.includes("pilot aborted")));
 
     // Device tokens
     const rawTok = "spock_test_device_token_123";

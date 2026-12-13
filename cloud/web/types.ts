@@ -1,5 +1,5 @@
 export type JobKind = "test" | "check" | "prove";
-export type JobStatus = "running" | "passed" | "failed" | "error";
+export type JobStatus = "running" | "passed" | "failed" | "error" | "cancelled";
 
 export interface JobRecord {
   id: string;

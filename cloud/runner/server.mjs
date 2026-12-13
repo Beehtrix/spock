@@ -369,6 +369,7 @@ async function handleTest(req, signal) {
     cwasm_snapshot_id = null,
     entry_bins = [],
     runtime_cmds = [],
+    shard_timeout_ms = null,
   } = body;
 
   if (typeof spec !== "string" || typeof test_name !== "string") {
@@ -424,7 +425,15 @@ async function handleTest(req, signal) {
       }
     }
 
-    const res = await runSpock(cliArgs, jobDir, signal, extraEnv);
+    const timeoutMs =
+      typeof shard_timeout_ms === "number" && Number.isFinite(shard_timeout_ms)
+        ? Math.min(3_600_000, Math.max(10_000, Math.floor(shard_timeout_ms)))
+        : null;
+    const effectiveSignal =
+      timeoutMs !== null && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : signal;
+    const res = await runSpock(cliArgs, jobDir, effectiveSignal, extraEnv);
     let results;
     try {
       results = JSON.parse(res.stdout);

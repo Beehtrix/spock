@@ -34,7 +34,7 @@ export interface KeystoneTableLike {
 }
 
 export type JobKind = "test" | "check" | "prove";
-export type JobStatus = "running" | "passed" | "failed" | "error";
+export type JobStatus = "running" | "passed" | "failed" | "error" | "cancelled";
 
 export interface JobRecord {
   readonly id: string;
@@ -83,6 +83,7 @@ export interface ArtifactMeta {
   readonly r2Key?: string;
   readonly chunks?: number;
   readonly createdAt: number;
+  readonly expiresAt?: number;
 }
 
 export interface SnapshotRecord {
@@ -211,6 +212,7 @@ export class SpockStorage {
       ...(typeof rec.r2Key === "string" ? { r2Key: rec.r2Key } : {}),
       ...(typeof rec.chunks === "number" ? { chunks: rec.chunks } : {}),
       createdAt: Number(rec.createdAt ?? 0),
+      ...(typeof rec.expiresAt === "number" ? { expiresAt: rec.expiresAt } : {}),
     };
   }
 
@@ -220,15 +222,24 @@ export class SpockStorage {
     name: string,
     size: number,
     r2Key: string,
-  ): Promise<{ hash: string; size: number; existed: boolean; storage: "r2" }> {
+    ttlMs?: number,
+  ): Promise<{ hash: string; size: number; existed: boolean; storage: "r2"; expiresAt?: number }> {
     if (!HEX_SHA256.test(hash)) {
       throw new Error(`invalid artifact hash: ${hash}`);
     }
     const existing = await this.artifacts.get(["meta", hash]);
     if (existing.found) {
       const rec = asRecord(existing.value);
-      return { hash, size: Number(rec?.size ?? size), existed: true, storage: "r2" };
+      return {
+        hash,
+        size: Number(rec?.size ?? size),
+        existed: true,
+        storage: "r2",
+        ...(typeof rec?.expiresAt === "number" ? { expiresAt: rec.expiresAt } : {}),
+      };
     }
+    const now = Date.now();
+    const expiresAt = ttlMs && ttlMs > 0 ? now + ttlMs : undefined;
     await this.artifacts.put(
       ["meta", hash],
       {
@@ -238,11 +249,18 @@ export class SpockStorage {
         name,
         storage: "r2",
         r2Key,
-        createdAt: Date.now(),
+        createdAt: now,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
       },
-      { ifAbsent: true },
+      { ifAbsent: true, ...(ttlMs && ttlMs > 0 ? { ttlMs } : {}) },
     );
-    return { hash, size, existed: false, storage: "r2" };
+    return {
+      hash,
+      size,
+      existed: false,
+      storage: "r2",
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    };
   }
 
   async checkArtifacts(
@@ -428,10 +446,36 @@ export class SpockStorage {
     ]);
     await this.appendLog(
       jobId,
-      outcome.status === "error" ? "error" : "info",
+      outcome.status === "error" ? "error" : outcome.status === "cancelled" ? "warn" : "info",
       "coordinator",
       `finished (${outcome.status}) in ${outcome.wallMs}ms: ${outcome.summary}`,
     );
+    return next;
+  }
+
+  async cancelJob(jobId: string, reason = "cancelled by user"): Promise<JobRecord | null> {
+    const existing = await this.jobs.get(["job_by_id", jobId]);
+    const wrap = asRecord(existing.value);
+    if (!existing.found || !wrap || typeof wrap.inv !== "string") return null;
+    const prev = wrap.record as unknown as JobRecord;
+    if (prev.status !== "running") return prev;
+    const now = Date.now();
+    const wallMs = Math.max(0, now - prev.startedAt);
+    const next: JobRecord = {
+      ...prev,
+      status: "cancelled",
+      finishedAt: now,
+      updatedAt: now,
+      wallMs,
+      summary: reason,
+    };
+    const json = next as unknown as JsonValue;
+    await Promise.all([
+      this.jobs.rm(["active", jobId]),
+      this.jobs.put(["job", wrap.inv, jobId], json),
+      this.jobs.put(["job_by_id", jobId], { inv: wrap.inv, record: json }),
+    ]);
+    await this.appendLog(jobId, "warn", "coordinator", `cancelled after ${wallMs}ms: ${reason}`);
     return next;
   }
 

@@ -552,18 +552,18 @@ fn run_one_cloud(
         remote_root,
         remote_entry_bins,
     } = match crate::cloud_cmd::collect_test_artifacts(
-            &item.spec,
-            &project_dir,
-            &item.test.entry,
-            &item.test.runtime,
-            &item.test.args,
-            &args.bundles,
-            entry_bins,
-            args.root.as_deref(),
-        ) {
-            Ok(v) => v,
-            Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
-        };
+        &item.spec,
+        &project_dir,
+        &item.test.entry,
+        &item.test.runtime,
+        &item.test.args,
+        &args.bundles,
+        entry_bins,
+        args.root.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return make_err(&spec_str, &item.test, "error", e, None, 0, started),
+    };
 
     let files = match client.sync_artifacts(&artifacts) {
         Ok(f) => f,
