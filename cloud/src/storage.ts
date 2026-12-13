@@ -89,6 +89,41 @@ export interface SnapshotRecord {
   readonly createdAt: number;
 }
 
+export type InstanceTypeName =
+  | "lite"
+  | "basic"
+  | "standard-1"
+  | "standard-2"
+  | "standard-3"
+  | "standard-4";
+
+export const VALID_INSTANCE_TYPES: ReadonlySet<InstanceTypeName> = new Set<InstanceTypeName>([
+  "lite",
+  "basic",
+  "standard-1",
+  "standard-2",
+  "standard-3",
+  "standard-4",
+]);
+
+export interface RunnerConfig {
+  /** Maximum concurrent container instances, or null for unlimited (scale as needed). */
+  readonly maxInstances: number | null;
+  readonly defaultShards: number;
+  readonly defaultInstanceType: InstanceTypeName;
+  readonly inactivityTimeoutMs: number;
+  readonly updatedAt: number;
+  readonly updatedBy?: string;
+}
+
+export const DEFAULT_RUNNER_CONFIG: RunnerConfig = {
+  maxInstances: null,
+  defaultShards: 4,
+  defaultInstanceType: "standard-1",
+  inactivityTimeoutMs: 300_000,
+  updatedAt: 0,
+};
+
 function encodeBase64(bytes: Uint8Array): string {
   let bin = "";
   const step = 0x8000;
@@ -122,6 +157,7 @@ export class SpockStorage {
   private readonly jobs: KeystoneTableLike;
   private readonly tokens: KeystoneTableLike;
   private readonly snapshots: KeystoneTableLike;
+  private readonly config: KeystoneTableLike;
   private readonly logSeqs = new Map<string, number>();
 
   constructor(tables: {
@@ -129,11 +165,13 @@ export class SpockStorage {
     jobs: KeystoneTableLike;
     tokens: KeystoneTableLike;
     snapshots?: KeystoneTableLike;
+    config?: KeystoneTableLike;
   }) {
     this.artifacts = tables.artifacts;
     this.jobs = tables.jobs;
     this.tokens = tables.tokens;
     this.snapshots = tables.snapshots ?? new MemoryKeystoneTable();
+    this.config = tables.config ?? new MemoryKeystoneTable();
   }
 
   // -------------------------------------------------------------------------
@@ -448,6 +486,118 @@ export class SpockStorage {
     const res = await this.snapshots.scan(prefix, { limit, direction: "asc" });
     const items = res.entries.map((e) => e.value as unknown as SnapshotRecord);
     return opts?.kind && !opts.wasmHash ? items.filter((s) => s.kind === opts.kind) : items;
+  }
+
+  // -------------------------------------------------------------------------
+  // Runtime runner configuration (table: "config")
+  // -------------------------------------------------------------------------
+
+  async getRunnerConfig(): Promise<RunnerConfig> {
+    const res = await this.config.get(["runner"]);
+    if (!res.found) return DEFAULT_RUNNER_CONFIG;
+    const rec = asRecord(res.value);
+    if (!rec) return DEFAULT_RUNNER_CONFIG;
+    const rawMax = rec.maxInstances;
+    const maxInstances =
+      rawMax === null || rawMax === undefined
+        ? null
+        : typeof rawMax === "number" && Number.isInteger(rawMax) && rawMax > 0
+          ? rawMax
+          : null;
+    const defaultShards =
+      typeof rec.defaultShards === "number" &&
+      Number.isInteger(rec.defaultShards) &&
+      rec.defaultShards > 0
+        ? rec.defaultShards
+        : DEFAULT_RUNNER_CONFIG.defaultShards;
+    const defaultInstanceType =
+      typeof rec.defaultInstanceType === "string" &&
+      VALID_INSTANCE_TYPES.has(rec.defaultInstanceType as InstanceTypeName)
+        ? (rec.defaultInstanceType as InstanceTypeName)
+        : DEFAULT_RUNNER_CONFIG.defaultInstanceType;
+    const inactivityTimeoutMs =
+      typeof rec.inactivityTimeoutMs === "number" &&
+      Number.isInteger(rec.inactivityTimeoutMs) &&
+      rec.inactivityTimeoutMs >= 5_000
+        ? rec.inactivityTimeoutMs
+        : DEFAULT_RUNNER_CONFIG.inactivityTimeoutMs;
+    const updatedAt = typeof rec.updatedAt === "number" ? rec.updatedAt : 0;
+    const updatedBy = typeof rec.updatedBy === "string" ? rec.updatedBy : undefined;
+    return {
+      maxInstances,
+      defaultShards,
+      defaultInstanceType,
+      inactivityTimeoutMs,
+      updatedAt,
+      ...(updatedBy ? { updatedBy } : {}),
+    };
+  }
+
+  async updateRunnerConfig(
+    patch: {
+      maxInstances?: number | null;
+      defaultShards?: number;
+      defaultInstanceType?: string;
+      inactivityTimeoutMs?: number;
+    },
+    updatedBy?: string,
+  ): Promise<RunnerConfig> {
+    const cur = await this.getRunnerConfig();
+    let maxInstances = cur.maxInstances;
+    if ("maxInstances" in patch) {
+      if (patch.maxInstances === null) {
+        maxInstances = null;
+      } else if (
+        typeof patch.maxInstances === "number" &&
+        Number.isInteger(patch.maxInstances) &&
+        patch.maxInstances > 0
+      ) {
+        maxInstances = patch.maxInstances;
+      } else {
+        throw new Error("maxInstances must be a positive integer or null (unlimited)");
+      }
+    }
+    let defaultShards = cur.defaultShards;
+    if (patch.defaultShards !== undefined) {
+      if (
+        typeof patch.defaultShards !== "number" ||
+        !Number.isInteger(patch.defaultShards) ||
+        patch.defaultShards < 1
+      ) {
+        throw new Error("defaultShards must be a positive integer");
+      }
+      defaultShards = patch.defaultShards;
+    }
+    let defaultInstanceType = cur.defaultInstanceType;
+    if (patch.defaultInstanceType !== undefined) {
+      if (!VALID_INSTANCE_TYPES.has(patch.defaultInstanceType as InstanceTypeName)) {
+        throw new Error(
+          `invalid defaultInstanceType: expected one of ${Array.from(VALID_INSTANCE_TYPES).join(", ")}`,
+        );
+      }
+      defaultInstanceType = patch.defaultInstanceType as InstanceTypeName;
+    }
+    let inactivityTimeoutMs = cur.inactivityTimeoutMs;
+    if (patch.inactivityTimeoutMs !== undefined) {
+      if (
+        typeof patch.inactivityTimeoutMs !== "number" ||
+        !Number.isInteger(patch.inactivityTimeoutMs) ||
+        patch.inactivityTimeoutMs < 5_000
+      ) {
+        throw new Error("inactivityTimeoutMs must be an integer >= 5000");
+      }
+      inactivityTimeoutMs = patch.inactivityTimeoutMs;
+    }
+    const next: RunnerConfig = {
+      maxInstances,
+      defaultShards,
+      defaultInstanceType,
+      inactivityTimeoutMs,
+      updatedAt: Date.now(),
+      ...(updatedBy ? { updatedBy } : {}),
+    };
+    await this.config.put(["runner"], next as unknown as JsonValue);
+    return next;
   }
 
   async storageStats(): Promise<{

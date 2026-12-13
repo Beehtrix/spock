@@ -41,36 +41,25 @@ import {
   partitionSeeds,
   sha256Hex,
 } from "./protocol.ts";
-import { type KeystoneTableLike, SpockStorage } from "./storage.ts";
+import {
+  type InstanceTypeName,
+  type KeystoneTableLike,
+  type RunnerConfig,
+  SpockStorage,
+  VALID_INSTANCE_TYPES,
+} from "./storage.ts";
 
 export { Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO };
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
 
-type NamedInstanceType =
-  | "lite"
-  | "basic"
-  | "standard-1"
-  | "standard-2"
-  | "standard-3"
-  | "standard-4";
-
-const VALID_INSTANCE_TYPES = new Set<NamedInstanceType>([
-  "lite",
-  "basic",
-  "standard-1",
-  "standard-2",
-  "standard-3",
-  "standard-4",
-]);
-
 function resolveInstanceType(
   raw: string | undefined,
-  fallback: NamedInstanceType,
-): NamedInstanceType {
-  if (raw && VALID_INSTANCE_TYPES.has(raw as NamedInstanceType)) {
-    return raw as NamedInstanceType;
+  fallback: InstanceTypeName,
+): InstanceTypeName {
+  if (raw && VALID_INSTANCE_TYPES.has(raw as InstanceTypeName)) {
+    return raw as InstanceTypeName;
   }
   return fallback;
 }
@@ -80,10 +69,6 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
-  MAX_INSTANCES?: string;
-  DEFAULT_INSTANCE_TYPE?: string;
-  DEFAULT_SHARDS?: string;
-  INACTIVITY_TIMEOUT_MS?: string;
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -91,11 +76,6 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
-}
-
-function parsePositiveInt(raw: string | undefined, fallback: number): number {
-  const n = Number(raw);
-  return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
 function decodeBase64(b64: string): Uint8Array {
@@ -138,6 +118,7 @@ function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): Spock
     jobs: new KeystoneTable(env, TableName.parse("jobs")),
     tokens: new KeystoneTable(env, TableName.parse("device_tokens")),
     snapshots: new KeystoneTable(env, TableName.parse("snapshots")),
+    config: new KeystoneTable(env, TableName.parse("config")),
   });
 }
 
@@ -155,8 +136,10 @@ export class SpockRunner extends DurableObject<Env> {
     super(ctx, env);
     const container = ctx.container;
     if (container?.running) {
-      const timeoutMs = parsePositiveInt(env.INACTIVITY_TIMEOUT_MS, 300_000);
-      void ctx.blockConcurrencyWhile(() => container.setInactivityTimeout(timeoutMs));
+      void ctx.blockConcurrencyWhile(async () => {
+        const cfg = await openStorage(env).getRunnerConfig().catch(() => null);
+        await container.setInactivityTimeout(cfg?.inactivityTimeoutMs ?? 300_000);
+      });
       this.observeExit();
     }
   }
@@ -183,18 +166,22 @@ export class SpockRunner extends DurableObject<Env> {
   }
 
   private async ensureReady(instanceType?: string): Promise<Fetcher> {
-    const fallback = resolveInstanceType(this.env.DEFAULT_INSTANCE_TYPE, "standard-1");
-    const requestedType = resolveInstanceType(instanceType, fallback);
-    this.starting ??= this.startAndWaitForPort(requestedType).finally(() => {
-      this.starting = undefined;
-    });
+    const cfg = await openStorage(this.env).getRunnerConfig();
+    const requestedType = resolveInstanceType(instanceType, cfg.defaultInstanceType);
+    this.starting ??= this.startAndWaitForPort(requestedType, cfg.inactivityTimeoutMs).finally(
+      () => {
+        this.starting = undefined;
+      },
+    );
     await this.starting;
     return this.getContainer().getTcpPort(CONTAINER_PORT);
   }
 
-  private async startAndWaitForPort(instanceType: NamedInstanceType): Promise<void> {
+  private async startAndWaitForPort(
+    instanceType: InstanceTypeName,
+    timeoutMs: number,
+  ): Promise<void> {
     const container = this.getContainer();
-    const timeoutMs = parsePositiveInt(this.env.INACTIVITY_TIMEOUT_MS, 300_000);
     if (!container.running) {
       this.syncedHashes.clear();
       this.syncedSnapshots.clear();
@@ -495,10 +482,9 @@ async function handleTestFanout(
     return jsonResponse({ error: "missing artifacts", missing }, 422);
   }
 
-  const maxInstances = parsePositiveInt(env.MAX_INSTANCES, 16);
-  const defaultShards = parsePositiveInt(env.DEFAULT_SHARDS, 4);
-  const requestedShards = body.shards ?? defaultShards;
-  const shards = partitionSeeds(seedStart, seedEnd, requestedShards, maxInstances);
+  const runnerCfg = await storage.getRunnerConfig();
+  const requestedShards = body.shards ?? runnerCfg.defaultShards;
+  const shards = partitionSeeds(seedStart, seedEnd, requestedShards, runnerCfg.maxInstances);
   const stopOnFail = body.stop_on_fail !== false;
 
   // Auto-attach cached precompiled .cwasm snapshot from R2 when running a .wasm target.
@@ -646,9 +632,10 @@ async function runSingleRunnerCommand(
   }
 
   const started = Date.now();
-  const maxInstances = parsePositiveInt(env.MAX_INSTANCES, 16);
-  const slot =
-    parseInt(body.files[0].hash.slice(0, 8), 16) % Math.max(1, Math.min(4, maxInstances));
+  const runnerCfg = await storage.getRunnerConfig();
+  const poolWidth =
+    runnerCfg.maxInstances !== null ? Math.max(1, Math.min(4, runnerCfg.maxInstances)) : 4;
+  const slot = parseInt(body.files[0].hash.slice(0, 8), 16) % poolWidth;
   const runnerName = `${kind}-${slot}`;
   const specLabel = (body.paths && body.paths[0]) || body.files[0].path;
 
@@ -706,6 +693,7 @@ function buildHealthPayload(
   env: Env,
   authRequired: boolean,
   identity: AuthIdentity | null,
+  runnerCfg: RunnerConfig,
 ): Record<string, unknown> {
   return {
     ok: true,
@@ -720,11 +708,11 @@ function buildHealthPayload(
     admin_url: "/admin",
     mcp_url: "/mcp",
     container_pool: {
-      max_instances: parsePositiveInt(env.MAX_INSTANCES, 16),
-      default_instance_type: env.DEFAULT_INSTANCE_TYPE ?? "standard-1",
-      default_shards: parsePositiveInt(env.DEFAULT_SHARDS, 4),
+      max_instances: runnerCfg.maxInstances,
+      default_instance_type: runnerCfg.defaultInstanceType,
+      default_shards: runnerCfg.defaultShards,
       scheduling_policy: "durable-object",
-      inactivity_timeout_ms: parsePositiveInt(env.INACTIVITY_TIMEOUT_MS, 300_000),
+      inactivity_timeout_ms: runnerCfg.inactivityTimeoutMs,
     },
   };
 }
@@ -739,6 +727,7 @@ export default {
 
     // Public health probe (still validates credentials if supplied).
     if (method === "GET" && pathname === "/health") {
+      const runnerCfg = await storage.getRunnerConfig();
       const hasAnyCred =
         Boolean(ctx.access) ||
         request.headers.has("authorization") ||
@@ -746,12 +735,12 @@ export default {
         request.headers.has("cf-access-token");
       try {
         const identity = await authenticateRequest(request, env, url, storage, ctx.access);
-        return jsonResponse(buildHealthPayload(env, authRequired, identity), 200);
+        return jsonResponse(buildHealthPayload(env, authRequired, identity, runnerCfg), 200);
       } catch (err) {
         if (hasAnyCred && err instanceof AuthError) {
           return jsonResponse({ ok: false, error: err.message }, err.status);
         }
-        return jsonResponse(buildHealthPayload(env, authRequired, null), 200);
+        return jsonResponse(buildHealthPayload(env, authRequired, null, runnerCfg), 200);
       }
     }
 
@@ -787,13 +776,42 @@ export default {
         createdAt: Date.now(),
         revoked: false,
       });
+      const runnerCfg = await storage.getRunnerConfig();
       return jsonResponse({
         token,
         user: identity.user,
         ...(identity.email ? { email: identity.email } : {}),
         auth_mode: identity.authMode,
-        health: buildHealthPayload(env, authRequired, identity),
+        health: buildHealthPayload(env, authRequired, identity, runnerCfg),
       });
+    }
+
+    // Live KeystoneDB-backed runner configuration (limits, shards, instance type, inactivity timeout).
+    if (method === "GET" && pathname === "/v1/config") {
+      const config = await storage.getRunnerConfig();
+      return jsonResponse({ config });
+    }
+    if (method === "PUT" && pathname === "/v1/config") {
+      let body: {
+        maxInstances?: number | null;
+        defaultShards?: number;
+        defaultInstanceType?: string;
+        inactivityTimeoutMs?: number;
+      };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonResponse({ error: "invalid JSON body" }, 400);
+      }
+      try {
+        const config = await storage.updateRunnerConfig(body, identity.user);
+        return jsonResponse({ config });
+      } catch (err) {
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : String(err) },
+          400,
+        );
+      }
     }
 
     // Admin panel UI + JSON/SSE log tailing API.
@@ -801,9 +819,6 @@ export default {
       storage,
       version: env.SPOCK_CLOUD_VERSION ?? "0.17.0",
       runtimes: DEFAULT_RUNTIMES,
-      maxInstances: parsePositiveInt(env.MAX_INSTANCES, 16),
-      defaultInstanceType: env.DEFAULT_INSTANCE_TYPE ?? "standard-1",
-      defaultShards: parsePositiveInt(env.DEFAULT_SHARDS, 4),
       user: identity.user,
     });
     if (adminRes) return adminRes;
@@ -814,8 +829,6 @@ export default {
         storage,
         version: env.SPOCK_CLOUD_VERSION ?? "0.17.0",
         runtimes: DEFAULT_RUNTIMES,
-        maxInstances: parsePositiveInt(env.MAX_INSTANCES, 16),
-        defaultInstanceType: env.DEFAULT_INSTANCE_TYPE ?? "standard-1",
         user: identity.user,
         runInlineCommand: async (kind, input) => {
           const reqBody =

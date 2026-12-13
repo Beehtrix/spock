@@ -6,9 +6,6 @@ export interface AdminContext {
   readonly storage: SpockStorage;
   readonly version: string;
   readonly runtimes: readonly string[];
-  readonly maxInstances: number;
-  readonly defaultInstanceType: string;
-  readonly defaultShards: number;
   readonly user: string;
 }
 
@@ -38,10 +35,11 @@ export async function handleAdminRequest(
   }
 
   if (method === "GET" && pathname === "/admin/api/overview") {
-    const [active, recent, storage] = await Promise.all([
+    const [active, recent, storage, runnerCfg] = await Promise.all([
       ctx.storage.listActiveJobs(50),
       ctx.storage.listRecentJobs(50),
       ctx.storage.storageStats(),
+      ctx.storage.getRunnerConfig(),
     ]);
     return jsonResponse({
       service: "spock-cloud",
@@ -50,15 +48,42 @@ export async function handleAdminRequest(
       runtimes: ctx.runtimes,
       mcp_endpoint: "/mcp",
       container_pool: {
-        max_instances: ctx.maxInstances,
-        default_instance_type: ctx.defaultInstanceType,
-        default_shards: ctx.defaultShards,
+        max_instances: runnerCfg.maxInstances,
+        default_instance_type: runnerCfg.defaultInstanceType,
+        default_shards: runnerCfg.defaultShards,
+        inactivity_timeout_ms: runnerCfg.inactivityTimeoutMs,
         scheduling_policy: "durable-object",
       },
+      config: runnerCfg,
       storage,
       active_jobs: active,
       recent_jobs: recent,
     });
+  }
+
+  if (method === "GET" && pathname === "/admin/api/config") {
+    const config = await ctx.storage.getRunnerConfig();
+    return jsonResponse({ config });
+  }
+
+  if (method === "PUT" && pathname === "/admin/api/config") {
+    let body: {
+      maxInstances?: number | null;
+      defaultShards?: number;
+      defaultInstanceType?: string;
+      inactivityTimeoutMs?: number;
+    };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResponse({ error: "invalid JSON body" }, 400);
+    }
+    try {
+      const config = await ctx.storage.updateRunnerConfig(body, ctx.user);
+      return jsonResponse({ config });
+    } catch (err) {
+      return jsonResponse({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
   }
 
   if (method === "GET" && pathname === "/admin/api/jobs") {
@@ -246,7 +271,18 @@ function renderAdminHtml(ctx: AdminContext): string {
     <div class="card"><h2>Running Jobs</h2><div class="metric" id="mActive">-</div><div class="sub" id="mPool">-</div></div>
     <div class="card"><h2>Recent Jobs</h2><div class="metric" id="mRecent">-</div><div class="sub" id="mRuntimes">-</div></div>
     <div class="card"><h2>KeystoneDB Artifacts</h2><div class="metric" id="mArt">-</div><div class="sub" id="mArtSub">-</div></div>
-    <div class="card"><h2>MCP Endpoint</h2><div class="metric" style="font-size:14px">/mcp</div><div class="sub">spock_cloud_{status,jobs,job_logs,check,prove}</div></div>
+    <div class="card"><h2>MCP Endpoint</h2><div class="metric" style="font-size:14px">/mcp</div><div class="sub">spock_cloud_{status,config,jobs,snapshots,check,prove}</div></div>
+  </section>
+
+  <section class="card">
+    <div class="row-between"><h2>Runner Config (KeystoneDB)</h2><span class="sub" id="cfgStatus">loaded from DB</span></div>
+    <form id="cfgForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;align-items:end;margin-top:8px">
+      <label class="sub">maxInstances (blank = unlimited)<br><input id="cfgMax" type="number" min="1" placeholder="unlimited" style="width:100%;margin-top:4px;padding:6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+      <label class="sub">defaultShards<br><input id="cfgShards" type="number" min="1" style="width:100%;margin-top:4px;padding:6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+      <label class="sub">defaultInstanceType<br><select id="cfgType" style="width:100%;margin-top:4px;padding:6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-family:var(--mono)"><option>lite</option><option>basic</option><option>standard-1</option><option>standard-2</option><option>standard-3</option><option>standard-4</option></select></label>
+      <label class="sub">inactivityTimeoutMs<br><input id="cfgTimeout" type="number" min="5000" step="1000" style="width:100%;margin-top:4px;padding:6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-family:var(--mono)"></label>
+      <button class="btn" type="submit" style="height:32px">Save Config</button>
+    </form>
   </section>
 
   <section class="card">
@@ -338,7 +374,14 @@ async function refresh() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     const data = await res.json();
     document.getElementById("mActive").textContent = String(data.active_jobs.length);
-    document.getElementById("mPool").textContent = "max " + data.container_pool.max_instances + " × " + data.container_pool.default_instance_type;
+    const maxLabel = data.container_pool.max_instances == null ? "unlimited" : "max " + data.container_pool.max_instances;
+    document.getElementById("mPool").textContent = maxLabel + " × " + data.container_pool.default_instance_type + " · idle " + Math.round((data.container_pool.inactivity_timeout_ms || 300000) / 1000) + "s";
+    if (data.config && document.activeElement?.form?.id !== "cfgForm") {
+      document.getElementById("cfgMax").value = data.config.maxInstances == null ? "" : String(data.config.maxInstances);
+      document.getElementById("cfgShards").value = String(data.config.defaultShards);
+      document.getElementById("cfgType").value = data.config.defaultInstanceType;
+      document.getElementById("cfgTimeout").value = String(data.config.inactivityTimeoutMs);
+    }
     document.getElementById("mRecent").textContent = String(data.recent_jobs.length);
     document.getElementById("mRuntimes").textContent = data.runtimes.join(", ");
     if (data.storage.artifacts) {
@@ -365,6 +408,21 @@ async function refresh() {
   }
 }
 
+document.getElementById("cfgForm").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const rawMax = document.getElementById("cfgMax").value.trim();
+  const payload = {
+    maxInstances: rawMax === "" ? null : Number(rawMax),
+    defaultShards: Number(document.getElementById("cfgShards").value),
+    defaultInstanceType: document.getElementById("cfgType").value,
+    inactivityTimeoutMs: Number(document.getElementById("cfgTimeout").value),
+  };
+  const st = document.getElementById("cfgStatus");
+  st.textContent = "saving…";
+  const r = await fetch("/admin/api/config", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+  st.textContent = r.ok ? "saved to KeystoneDB" : "error: HTTP " + r.status;
+  if (r.ok) refresh();
+};
 document.getElementById("refreshBtn").onclick = refresh;
 refresh();
 setInterval(refresh, 2000);

@@ -203,16 +203,17 @@ export interface SeedShard {
   seed_end: number;
 }
 
-/** Partition [seedStart, seedEnd) into at most min(requestedShards, maxInstances) balanced shards. */
+/** Partition [seedStart, seedEnd) into balanced shards, capped by maxInstances only when non-null. */
 export function partitionSeeds(
   seedStart: number,
   seedEnd: number,
   requestedShards: number,
-  maxInstances: number,
+  maxInstances: number | null = null,
 ): SeedShard[] {
   const total = seedEnd - seedStart;
   if (total <= 0) return [];
-  const count = Math.max(1, Math.min(total, requestedShards, maxInstances));
+  const cap = maxInstances !== null && maxInstances > 0 ? maxInstances : total;
+  const count = Math.max(1, Math.min(total, requestedShards, cap));
   const base = Math.floor(total / count);
   const rem = total % count;
   const shards: SeedShard[] = [];

@@ -59,7 +59,8 @@ describe("protocol: seed sharding and deterministic aggregation", () => {
       { index: 0, seed_start: 10, seed_end: 11 },
       { index: 1, seed_start: 11, seed_end: 12 },
     ]);
-    assert.deepEqual(partitionSeeds(0, 100, 32, 8).length, 8);
+    assert.equal(partitionSeeds(0, 100, 32, 8).length, 8);
+    assert.equal(partitionSeeds(0, 100, 32, null).length, 32);
     assert.deepEqual(partitionSeeds(5, 5, 4, 16), []);
   });
 
@@ -427,6 +428,7 @@ function makeMemoryStorage() {
     jobs: new MemoryKeystoneTable(),
     tokens: new MemoryKeystoneTable(),
     snapshots: new MemoryKeystoneTable(),
+    config: new MemoryKeystoneTable(),
   });
 }
 
@@ -504,6 +506,21 @@ describe("KeystoneDB storage: artifacts, jobs, logs, tokens, snapshots", () => {
     assert.equal(foundCwasm.id, cwasmId);
     const allSnaps = await storage.listSnapshots(10);
     assert.equal(allSnaps.length, 1);
+
+    // Runner config (defaults to unlimited maxInstances = null, editable live in DB)
+    const defCfg = await storage.getRunnerConfig();
+    assert.equal(defCfg.maxInstances, null);
+    assert.equal(defCfg.defaultShards, 4);
+    assert.equal(defCfg.inactivityTimeoutMs, 300_000);
+    const updatedCfg = await storage.updateRunnerConfig(
+      { maxInstances: 64, defaultShards: 12, inactivityTimeoutMs: 600_000 },
+      "alice@example.com",
+    );
+    assert.equal(updatedCfg.maxInstances, 64);
+    assert.equal(updatedCfg.defaultShards, 12);
+    assert.equal(updatedCfg.inactivityTimeoutMs, 600_000);
+    const backToUnlimited = await storage.updateRunnerConfig({ maxInstances: null });
+    assert.equal(backToUnlimited.maxInstances, null);
   });
 });
 
@@ -587,11 +604,8 @@ describe("auth, admin panel, and remote MCP server", () => {
     const adminCtx = {
       storage,
       user: "leo@example.com",
-      authMode: "cloudflare-access",
       version: "0.2.0",
       runtimes: ["wasm", "js"],
-      maxInstances: 16,
-      defaultInstanceType: "standard-1",
     };
 
     const htmlRes = await handleAdminRequest(
@@ -609,6 +623,20 @@ describe("auth, admin panel, and remote MCP server", () => {
     ).then((r) => r.json());
     assert.equal(overview.service, "spock-cloud");
     assert.equal(overview.recent_jobs.length, 1);
+    assert.equal(overview.container_pool.max_instances, null);
+
+    // PUT /admin/api/config persists live runner settings to KeystoneDB
+    const putCfg = await handleAdminRequest(
+      new Request("http://127.0.0.1/admin/api/config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ maxInstances: 32, inactivityTimeoutMs: 120_000 }),
+      }),
+      new URL("http://127.0.0.1/admin/api/config"),
+      adminCtx,
+    ).then((r) => r.json());
+    assert.equal(putCfg.config.maxInstances, 32);
+    assert.equal(putCfg.config.inactivityTimeoutMs, 120_000);
 
     const sseRes = await handleAdminRequest(
       new Request("http://127.0.0.1/admin/api/jobs/job-admin-1/stream"),
@@ -629,10 +657,10 @@ describe("auth, admin panel, and remote MCP server", () => {
       user: "leo@example.com",
       version: "0.2.0",
       runtimes: ["wasm", "js"],
-      maxInstances: 16,
-      defaultInstanceType: "standard-1",
-      runCheck: async () => ({ exit_code: 0, stdout: '{"ok":true}', stderr: "", elapsed_ms: 5, runner_id: "r0" }),
-      runProve: async () => ({ exit_code: 0, stdout: '{"ok":true}', stderr: "", elapsed_ms: 5, runner_id: "r0" }),
+      runInlineCommand: async () => ({
+        jobId: "j0",
+        response: { exit_code: 0, stdout: '{"ok":true}', stderr: "", elapsed_ms: 5, runner_id: "r0" },
+      }),
     };
 
     const init = await handleMcpRequest(
@@ -656,6 +684,8 @@ describe("auth, admin panel, and remote MCP server", () => {
     const toolNames = list.result.tools.map((t) => t.name);
     assert.ok(toolNames.includes("spock_cloud_status"));
     assert.ok(toolNames.includes("spock_cloud_snapshots"));
+    assert.ok(toolNames.includes("spock_cloud_config_get"));
+    assert.ok(toolNames.includes("spock_cloud_config_set"));
 
     const statusCall = await handleMcpRequest(
       new Request("http://127.0.0.1/mcp", {

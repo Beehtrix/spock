@@ -87,6 +87,24 @@ enum CloudCommand {
         #[arg(long)]
         json: bool,
     },
+    /// View or update live KeystoneDB runner configuration (limits, shards, instance type, timeout).
+    Config {
+        /// Max concurrent container instances, or `unlimited` (stored as null in DB).
+        #[arg(long, value_name = "N|unlimited")]
+        max_instances: Option<String>,
+        /// Default number of shards when `--shards` is not passed.
+        #[arg(long, value_name = "N")]
+        default_shards: Option<u64>,
+        /// Default Cloudflare Container instance type (`lite`, `basic`, `standard-1`..`standard-4`).
+        #[arg(long, value_name = "TYPE")]
+        default_instance_type: Option<String>,
+        /// Container inactivity timeout in milliseconds (>= 5000).
+        #[arg(long, value_name = "MS")]
+        inactivity_timeout_ms: Option<u64>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,7 +132,7 @@ pub(crate) struct CloudConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ContainerPoolInfo {
     #[serde(default)]
-    pub(crate) max_instances: u64,
+    pub(crate) max_instances: Option<u64>,
     #[serde(default)]
     pub(crate) default_instance_type: String,
     #[serde(default)]
@@ -307,6 +325,19 @@ pub fn run(args: CloudArgs) -> ExitCode {
         CloudCommand::Jobs { running, json } => run_jobs(running, json),
         CloudCommand::Logs { job_id, json } => run_logs(&job_id, json),
         CloudCommand::Snapshots { json } => run_snapshots(json),
+        CloudCommand::Config {
+            max_instances,
+            default_shards,
+            default_instance_type,
+            inactivity_timeout_ms,
+            json,
+        } => run_config(
+            max_instances,
+            default_shards,
+            default_instance_type,
+            inactivity_timeout_ms,
+            json,
+        ),
     }
 }
 
@@ -491,9 +522,11 @@ fn run_connect(
         }
         println!("  runtimes: {}", health.runtimes.join(", "));
         if let Some(pool) = &health.container_pool {
+            let cap =
+                pool.max_instances.map_or_else(|| "unlimited".to_owned(), |n| format!("up to {n}"));
             println!(
-                "  pool:     up to {} containers ({}, {})",
-                pool.max_instances, pool.default_instance_type, pool.scheduling_policy
+                "  pool:     {cap} containers ({}, {})",
+                pool.default_instance_type, pool.scheduling_policy
             );
         }
         println!("  admin:    {}/admin", cfg.endpoint);
@@ -563,9 +596,12 @@ fn run_status(as_json: bool) -> ExitCode {
                 println!("  version:  {}", health.version);
                 println!("  runtimes: {}", health.runtimes.join(", "));
                 if let Some(pool) = &health.container_pool {
+                    let cap = pool
+                        .max_instances
+                        .map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
                     println!(
-                        "  pool:     max_instances={}, instance_type={}, policy={}",
-                        pool.max_instances, pool.default_instance_type, pool.scheduling_policy
+                        "  pool:     max_instances={cap}, instance_type={}, policy={}",
+                        pool.default_instance_type, pool.scheduling_policy
                     );
                 }
                 println!(
@@ -746,6 +782,87 @@ fn run_snapshots(as_json: bool) -> ExitCode {
                         s["wasmHash"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
                     );
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_config(
+    max_instances: Option<String>,
+    default_shards: Option<u64>,
+    default_instance_type: Option<String>,
+    inactivity_timeout_ms: Option<u64>,
+    as_json: bool,
+) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    let mut patch = serde_json::Map::new();
+    if let Some(raw) = max_instances {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed == "unlimited" || trimmed == "none" || trimmed == "null" {
+            patch.insert("maxInstances".into(), serde_json::Value::Null);
+        } else if let Ok(n) = trimmed.parse::<u64>()
+            && n > 0
+        {
+            patch.insert("maxInstances".into(), serde_json::Value::from(n));
+        } else {
+            emit_error(
+                as_json,
+                &format!(
+                    "invalid --max-instances `{raw}`: expected positive integer or `unlimited`"
+                ),
+            );
+            return ExitCode::from(2);
+        }
+    }
+    if let Some(s) = default_shards {
+        patch.insert("defaultShards".into(), serde_json::Value::from(s));
+    }
+    if let Some(t) = default_instance_type {
+        patch.insert("defaultInstanceType".into(), serde_json::Value::from(t));
+    }
+    if let Some(ms) = inactivity_timeout_ms {
+        patch.insert("inactivityTimeoutMs".into(), serde_json::Value::from(ms));
+    }
+
+    let res = if patch.is_empty() {
+        client.get_json("/v1/config")
+    } else {
+        client.put_json("/v1/config", &serde_json::Value::Object(patch))
+    };
+
+    match res {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                let c = &val["config"];
+                let cap = c["maxInstances"]
+                    .as_u64()
+                    .map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+                println!("spock cloud runner config (KeystoneDB):");
+                println!("  max_instances:         {cap}");
+                println!("  default_shards:        {}", c["defaultShards"]);
+                println!(
+                    "  default_instance_type: {}",
+                    c["defaultInstanceType"].as_str().unwrap_or("standard-1")
+                );
+                println!("  inactivity_timeout_ms: {}", c["inactivityTimeoutMs"]);
             }
             ExitCode::SUCCESS
         }
@@ -938,6 +1055,22 @@ impl CloudClient {
     pub(crate) fn get_json(&mut self, path: &str) -> Result<serde_json::Value, String> {
         let req = self.agent.get(&self.url(path));
         let mut resp = self.apply_auth(req).call().map_err(|e| format!("HTTP error: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}: {}", extract_error_message(&body)));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {path}: {e}"))
+    }
+
+    pub(crate) fn put_json<T: Serialize>(
+        &mut self,
+        path: &str,
+        payload: &T,
+    ) -> Result<serde_json::Value, String> {
+        let req = self.agent.put(&self.url(path));
+        let mut resp =
+            self.apply_auth(req).send_json(payload).map_err(|e| format!("HTTP error: {e}"))?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
         if !(200..300).contains(&status) {

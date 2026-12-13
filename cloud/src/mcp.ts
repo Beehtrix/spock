@@ -9,8 +9,6 @@ export interface McpHandlerDeps {
   readonly storage: SpockStorage;
   readonly version: string;
   readonly runtimes: readonly string[];
-  readonly maxInstances: number;
-  readonly defaultInstanceType: string;
   readonly user: string;
   readonly runInlineCommand: (
     kind: "check" | "prove",
@@ -37,8 +35,30 @@ export const MCP_TOOLS = [
   {
     name: "spock_cloud_status",
     description:
-      "Return spock cloud health, available runtimes, Cloudflare Container pool limits, active job count, and KeystoneDB storage stats.",
+      "Return spock cloud health, available runtimes, KeystoneDB runner config (limits, shards, timeout), active job count, and storage stats.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "spock_cloud_config_get",
+    description: "Read the live KeystoneDB-backed runner configuration (maxInstances, defaultShards, defaultInstanceType, inactivityTimeoutMs).",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "spock_cloud_config_set",
+    description: "Update the live KeystoneDB-backed runner configuration (set maxInstances to null for unlimited).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        maxInstances: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+        defaultShards: { type: "integer", minimum: 1 },
+        defaultInstanceType: {
+          type: "string",
+          enum: ["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"],
+        },
+        inactivityTimeoutMs: { type: "integer", minimum: 5000 },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: "spock_cloud_jobs",
@@ -196,9 +216,10 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
 
     try {
       if (toolName === "spock_cloud_status") {
-        const [active, storage] = await Promise.all([
+        const [active, storage, runnerCfg] = await Promise.all([
           deps.storage.listActiveJobs(50),
           deps.storage.storageStats(),
+          deps.storage.getRunnerConfig(),
         ]);
         return rpcOk(
           id,
@@ -209,13 +230,41 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
             runtimes: deps.runtimes,
             active_jobs: active.length,
             container_pool: {
-              max_instances: deps.maxInstances,
-              default_instance_type: deps.defaultInstanceType,
+              max_instances: runnerCfg.maxInstances,
+              default_instance_type: runnerCfg.defaultInstanceType,
+              default_shards: runnerCfg.defaultShards,
+              inactivity_timeout_ms: runnerCfg.inactivityTimeoutMs,
               scheduling_policy: "durable-object",
             },
             storage,
           }),
         );
+      }
+
+      if (toolName === "spock_cloud_config_get") {
+        const config = await deps.storage.getRunnerConfig();
+        return rpcOk(id, toolText({ config }));
+      }
+
+      if (toolName === "spock_cloud_config_set") {
+        const config = await deps.storage.updateRunnerConfig(
+          {
+            ...("maxInstances" in args
+              ? { maxInstances: args.maxInstances as number | null }
+              : {}),
+            ...(typeof args.defaultShards === "number"
+              ? { defaultShards: args.defaultShards }
+              : {}),
+            ...(typeof args.defaultInstanceType === "string"
+              ? { defaultInstanceType: args.defaultInstanceType }
+              : {}),
+            ...(typeof args.inactivityTimeoutMs === "number"
+              ? { inactivityTimeoutMs: args.inactivityTimeoutMs }
+              : {}),
+          },
+          deps.user,
+        );
+        return rpcOk(id, toolText({ config }));
       }
 
       if (toolName === "spock_cloud_jobs") {

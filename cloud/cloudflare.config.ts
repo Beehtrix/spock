@@ -43,14 +43,11 @@ export default defineConfig(({ mode }) => {
       },
       observability: {
         enabled: true,
-        logs: { enabled: true, invocationLogs: true, persist: true },
+        headSamplingRate: 0.01,
+        logs: { enabled: true, headSamplingRate: 0.01, invocationLogs: true, persist: true },
       },
       env: {
         SPOCK_CLOUD_VERSION: bindings.text("0.17.0"),
-        MAX_INSTANCES: bindings.text("16"),
-        DEFAULT_INSTANCE_TYPE: bindings.text("standard-1"),
-        DEFAULT_SHARDS: bindings.text("4"),
-        INACTIVITY_TIMEOUT_MS: bindings.text("300000"),
         SNAPSHOTS: bindings.r2({ name: "spock-cloud-snapshots" }),
         SPOCK_RUNNER: bindings.durableObject({
           worker: WORKER_NAME,
