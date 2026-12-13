@@ -20,6 +20,7 @@ import TypedTLA.Tableau
 import TypedTLA.Structs
 import TypedTLA.COI
 import TypedTLA.POR
+import TypedTLA.Float
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -159,3 +160,25 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.por_nonvacuous_witness
 #print axioms TypedTLA.por_disabled_dependent_nonvacuous_witness
 #print axioms TypedTLA.por_bounded_depth_unsound_counterexample
+-- v0.16-v0.17: Sized Floats (`f8`, `f16`, `f32`, `f64`)
+#print axioms TypedTLA.FloatVal.fromBits_canonical
+#print axioms TypedTLA.FloatVal.fromBits_idempotent
+#print axioms TypedTLA.FloatVal.nan_unique_canonical
+#print axioms TypedTLA.FloatVal.totalKeyBV_toInt_eq
+#print axioms TypedTLA.FloatVal.totalKey_inj
+#print axioms TypedTLA.FloatVal.totalCmp_eq_iff
+#print axioms TypedTLA.FloatVal.totalCmp_swap
+#print axioms TypedTLA.FloatVal.totalLt_irrefl
+#print axioms TypedTLA.FloatVal.totalLt_trans
+#print axioms TypedTLA.FloatVal.totalLt_trichotomy
+#print axioms TypedTLA.FloatVal.negZero_lt_posZero
+#print axioms TypedTLA.FloatVal.f8_canonical_nan_greatest
+#print axioms TypedTLA.FloatVal.floatMin_comm
+#print axioms TypedTLA.FloatVal.floatMax_comm
+#print axioms TypedTLA.FloatVal.floatMin_assoc
+#print axioms TypedTLA.FloatVal.floatMax_assoc
+#print axioms TypedTLA.FloatVal.floatMin_signed_zero
+#print axioms TypedTLA.FloatVal.floatMax_signed_zero
+#print axioms TypedTLA.parse_small_float_scale_div_exact
+#print axioms TypedTLA.rne_round_decision_correct
+#print axioms TypedTLA.double_rounding_f8_witness
