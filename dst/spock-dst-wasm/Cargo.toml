@@ -4,12 +4,14 @@
 name = "spock-dst-wasm"
 version = "0.17.0"
 edition = "2024"
-description = "Universal deterministic WASI Preview 1 sandbox host for spock test (mode = dst)"
+description = "Universal deterministic WASI sandbox host with VFS, virtual net, snapshots, and host crypto for spock test (mode = dst)"
 
 [dependencies]
 anyhow = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime"] }
 
 [profile.release]

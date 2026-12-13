@@ -1,17 +1,19 @@
 //! `spock-dst-wasm`: Universal deterministic WASI Preview 1 sandbox host for `spock test` (`mode = dst`).
 //!
-//! Compiles any WASI Preview 1 `.wasm` module (Rust, Go `GOOS=wasip1`, Zig, C, Swift, ...)
-//! once, then runs deterministic seeded simulations in fresh isolated linear memories with:
-//!   - **Zero ambient OS authority**: no host filesystem, no host network, no host env, no host clock.
-//!   - **Deterministic `random_get`**: SplitMix64 PRNG seeded strictly from `seed`.
-//!   - **Virtual monotonic & wall clocks (`clock_time_get`)** starting at fixed deterministic epochs.
-//!   - **Instant virtual time warp (`poll_oneoff`)**: guest `sleep` / timers (`std::thread::sleep`,
-//!     Go `time.Sleep` / `time.After`, Zig `sleep`, C `nanosleep`) advance virtual time instantly
-//!     without burning wall-clock milliseconds.
-//!   - **Deterministic instruction fuel (`consume_fuel`)** catching infinite loops deterministically.
-//!
-//! Speaks `spock test` (`mode = dst`) JSON-lines worker protocol on stdin/stdout, and also supports
-//! `--once --seed N --steps M` for standalone CLI benchmarking and determinism checks.
+//! Includes 4 deterministic host extensions (all 100% hermetic, zero OS leakage):
+//!   1. **Virtual Fault-Injecting POSIX VFS (`vfs.rs`)**: preopened `/` at fd 3, separate
+//!      dirty/durable buffers, `fsync`, `spock_dst::vfs_power_loss()`, `spock_dst::vfs_inject_write_err()`.
+//!   2. **Virtual Deterministic Network (`net.rs`)**: `spock_dst::net_send`, `net_recv`,
+//!      `net_partition`, `net_pending` with seeded `drop`/`reorder`/`duplicate`/`partition`.
+//!   3. **Post-Boot WASM Memory Snapshots (`snapshot.rs`)**: boots `_start`/`_initialize` ONCE,
+//!      snapshots linear memory + globals + VFS, restores in ~0.1ms per seed for `spock_run(seed, steps)`.
+//!   4. **Deterministic Host Crypto & Compression (`crypto.rs`)**: native `crypto_sha256`,
+//!      `crypto_hmac_sha256`, `compress_deflate`, `decompress_inflate` in `spock_dst`.
+
+mod crypto;
+mod net;
+mod snapshot;
+mod vfs;
 
 use std::{
     collections::BTreeMap,
@@ -26,10 +28,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use wasmtime::{Caller, Config, Engine, Linker, Module, Store};
 
-// WASI Preview 1 errno constants.
-const ESUCCESS: i32 = 0;
-const EBADF: i32 = 8;
-const EINVAL: i32 = 28;
+use crate::{
+    net::VirtualNet,
+    snapshot::SnapshotRunner,
+    vfs::{
+        EBADF, EINVAL, ESUCCESS, FILETYPE_CHARACTER_DEVICE, FILETYPE_DIRECTORY, ROOT_FD, VirtualFs,
+    },
+};
+
 const ENOSYS: i32 = 52;
 
 // WASI Preview 1 clock IDs.
@@ -42,10 +48,10 @@ const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
 
 // Fixed deterministic wall-clock epoch: 2025-01-01T00:00:00Z in nanoseconds.
 const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
-const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
+pub(crate) const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
 
-/// Load a pre-compiled `.cwasm` cache next to `<module>.wasm` (invalidated automatically when
-/// mtime or file size changes), or compile once with Cranelift and save `.cwasm`.
+/// Load a pre-compiled `.cwasm` cache (invalidated automatically when mtime or file size changes),
+/// or compile once with Cranelift and save `.cwasm`.
 fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, bool)> {
     let meta = fs::metadata(wasm_path)
         .with_context(|| format!("failed to stat {}", wasm_path.display()))?;
@@ -82,16 +88,16 @@ fn load_or_compile_module(engine: &Engine, wasm_path: &Path) -> Result<(Module, 
 }
 
 /// SplitMix64 deterministic PRNG — zero OS entropy.
-struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self { state: seed ^ 0x9e37_79b9_7f4a_7c15 }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -99,7 +105,7 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    fn fill_bytes(&mut self, buf: &mut [u8]) {
+    pub(crate) fn fill_bytes(&mut self, buf: &mut [u8]) {
         let mut i = 0;
         while i < buf.len() {
             let word = self.next_u64().to_le_bytes();
@@ -110,9 +116,9 @@ impl SplitMix64 {
     }
 }
 
-/// Custom trap error for clean WASI `proc_exit(code)`.
+/// Custom trap error for clean WASI `proc_exit(code)` or `spock_dst::checkpoint()`.
 #[derive(Debug)]
-struct WasiExit(i32);
+pub(crate) struct WasiExit(pub(crate) i32);
 
 impl std::fmt::Display for WasiExit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,26 +129,22 @@ impl std::fmt::Display for WasiExit {
 impl std::error::Error for WasiExit {}
 
 /// Per-seed deterministic sandbox state.
-struct SandboxState {
-    rng: SplitMix64,
-    /// Monotonic virtual time in nanoseconds since start of this seed (starts at 0).
-    virtual_ns: u64,
-    /// Hermetic guest argv (`["spock-dst-wasm", ...extra_args]`).
-    args: Vec<String>,
-    /// Hermetic guest env (`SPOCK_SEED=...`, `SPOCK_STEPS=...`, `SPOCK_FAULTS=...`).
-    envs: Vec<String>,
-    /// Captured guest stdout (NDJSON trace lines).
-    stdout: Vec<u8>,
-    /// Captured guest stderr (diagnostics).
-    stderr: Vec<u8>,
-    /// Total virtual nanoseconds warped via `poll_oneoff` sleeps.
-    warped_ns: u64,
-    /// Total `random_get` bytes served deterministically.
-    random_bytes: u64,
+pub(crate) struct SandboxState {
+    pub(crate) rng: SplitMix64,
+    /// Monotonic virtual time in nanoseconds (starts at 1s so Go runtime never sees 0).
+    pub(crate) virtual_ns: u64,
+    pub(crate) args: Vec<String>,
+    pub(crate) envs: Vec<String>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) warped_ns: u64,
+    pub(crate) random_bytes: u64,
+    pub(crate) vfs: VirtualFs,
+    pub(crate) net: VirtualNet,
 }
 
 impl SandboxState {
-    fn new(
+    pub(crate) fn new(
         seed: u64,
         steps: u64,
         faults: &BTreeMap<String, Value>,
@@ -169,7 +171,39 @@ impl SandboxState {
             stderr: Vec::new(),
             warped_ns: 0,
             random_bytes: 0,
+            vfs: VirtualFs::new(),
+            net: VirtualNet::from_faults(faults),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reset_for_seed(
+        &mut self,
+        seed: u64,
+        steps: u64,
+        faults: &BTreeMap<String, Value>,
+        extra_args: &[String],
+        vfs: VirtualFs,
+        virtual_ns: u64,
+        net: VirtualNet,
+    ) {
+        self.rng = SplitMix64::new(seed);
+        self.virtual_ns = virtual_ns;
+        self.args.clear();
+        self.args.push("spock-dst-wasm".to_owned());
+        self.args.extend(extra_args.iter().cloned());
+        let faults_json = serde_json::to_string(faults).unwrap_or_else(|_| "{}".to_owned());
+        self.envs = vec![
+            format!("SPOCK_SEED={seed}"),
+            format!("SPOCK_STEPS={steps}"),
+            format!("SPOCK_FAULTS={faults_json}"),
+        ];
+        self.stdout.clear();
+        self.stderr.clear();
+        self.warped_ns = 0;
+        self.random_bytes = 0;
+        self.vfs = vfs;
+        self.net = net;
     }
 
     fn clock_now(&self, clock_id: i32) -> Option<u64> {
@@ -191,18 +225,14 @@ fn get_memory(caller: &mut Caller<'_, SandboxState>) -> Result<wasmtime::Memory>
 fn write_u32(mem: &mut [u8], ptr: u32, val: u32) -> Result<()> {
     let start = ptr as usize;
     let end = start.checked_add(4).context("u32 write overflow")?;
-    mem.get_mut(start..end)
-        .context("u32 write out of bounds")?
-        .copy_from_slice(&val.to_le_bytes());
+    mem.get_mut(start..end).context("u32 write out of bounds")?.copy_from_slice(&val.to_le_bytes());
     Ok(())
 }
 
 fn write_u64(mem: &mut [u8], ptr: u32, val: u64) -> Result<()> {
     let start = ptr as usize;
     let end = start.checked_add(8).context("u64 write overflow")?;
-    mem.get_mut(start..end)
-        .context("u64 write out of bounds")?
-        .copy_from_slice(&val.to_le_bytes());
+    mem.get_mut(start..end).context("u64 write out of bounds")?.copy_from_slice(&val.to_le_bytes());
     Ok(())
 }
 
@@ -227,10 +257,29 @@ fn read_u16(mem: &[u8], ptr: u32) -> Result<u16> {
     Ok(u16::from_le_bytes(bytes))
 }
 
+fn read_str(mem: &[u8], ptr: u32, len: u32) -> Result<String> {
+    let start = ptr as usize;
+    let end = start.checked_add(len as usize).context("str overflow")?;
+    let bytes = mem.get(start..end).context("str oob")?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn write_filestat(mem: &mut [u8], ptr: u32, filetype: u8, size: u64, mtime_ns: u64) -> Result<()> {
+    let start = ptr as usize;
+    mem.get_mut(start..start + 64).context("filestat oob")?.fill(0);
+    mem[start + 16] = filetype;
+    write_u64(mem, ptr + 24, 1)?; // nlink = 1
+    write_u64(mem, ptr + 32, size)?;
+    write_u64(mem, ptr + 40, mtime_ns)?;
+    write_u64(mem, ptr + 48, mtime_ns)?;
+    write_u64(mem, ptr + 56, mtime_ns)?;
+    Ok(())
+}
+
 fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> {
     const WASI: &str = "wasi_snapshot_preview1";
 
-    // 1. args_sizes_get(argc_ptr, argv_buf_size_ptr) -> errno
+    // --- Args & Environ ---
     linker.func_wrap(
         WASI,
         "args_sizes_get",
@@ -245,7 +294,6 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 2. args_get(argv_ptr, argv_buf_ptr) -> errno
     linker.func_wrap(
         WASI,
         "args_get",
@@ -269,7 +317,6 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 3. environ_sizes_get(count_ptr, buf_size_ptr) -> errno
     linker.func_wrap(
         WASI,
         "environ_sizes_get",
@@ -284,7 +331,6 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 4. environ_get(environ_ptr, environ_buf_ptr) -> errno
     linker.func_wrap(
         WASI,
         "environ_get",
@@ -308,7 +354,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 5. random_get(buf, buf_len) -> errno — 100% deterministic seeded PRNG!
+    // --- Seeded PRNG & Virtual Clocks ---
     linker.func_wrap(
         WASI,
         "random_get",
@@ -326,7 +372,6 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 6. clock_res_get(clock_id, res_ptr) -> errno
     linker.func_wrap(
         WASI,
         "clock_res_get",
@@ -335,12 +380,11 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 return Ok(EINVAL);
             }
             let mem = get_memory(&mut caller)?;
-            write_u64(mem.data_mut(&mut caller), res_ptr, 1_000)?; // 1µs resolution
+            write_u64(mem.data_mut(&mut caller), res_ptr, 1_000)?;
             Ok(ESUCCESS)
         },
     )?;
 
-    // 7. clock_time_get(clock_id, precision, time_ptr) -> errno — 100% virtual clock!
     linker.func_wrap(
         WASI,
         "clock_time_get",
@@ -358,8 +402,6 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 8. poll_oneoff(in_ptr, out_ptr, nsubscriptions, nevents_ptr) -> errno
-    //    Virtual time warp: immediately advances virtual clock to earliest timer deadline!
     linker.func_wrap(
         WASI,
         "poll_oneoff",
@@ -373,8 +415,6 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 return Ok(EINVAL);
             }
             let mem = get_memory(&mut caller)?;
-
-            // Parse subscriptions (each WASI preview1 subscription is 48 bytes).
             struct ClockSub {
                 userdata: u64,
                 deadline_mono_ns: u64,
@@ -406,13 +446,11 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             }
 
             if clock_subs.is_empty() {
-                // Non-clock fd subscriptions are unsupported in hermetic sandbox.
                 let data = mem.data_mut(&mut caller);
                 write_u32(data, nevents_ptr, 0)?;
                 return Ok(ENOSYS);
             }
 
-            // Warp virtual clock to the earliest deadline (zero real wall-clock delay!).
             let min_deadline =
                 clock_subs.iter().map(|s| s.deadline_mono_ns).min().unwrap_or(cur_mono);
             if min_deadline > cur_mono {
@@ -423,14 +461,12 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             }
             let now_mono = caller.data().virtual_ns;
 
-            // Emit WASI events (each event is 32 bytes) for every subscription whose deadline arrived.
             let mut emitted: u32 = 0;
             let data = mem.data_mut(&mut caller);
             for sub in &clock_subs {
                 if sub.deadline_mono_ns <= now_mono {
                     let ev_base = out_ptr + emitted * 32;
                     write_u64(data, ev_base, sub.userdata)?;
-                    // error: u16 = 0 (ESUCCESS), pad, type: u8 = EVENTTYPE_CLOCK
                     let start = (ev_base + 8) as usize;
                     data.get_mut(start..start + 24).context("poll event oob")?.fill(0);
                     *data.get_mut((ev_base + 10) as usize).context("poll event type oob")? =
@@ -443,14 +479,82 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         },
     )?;
 
-    // 9. sched_yield() -> errno
     linker.func_wrap(WASI, "sched_yield", |mut caller: Caller<'_, SandboxState>| -> i32 {
-        // Advance virtual clock by 1µs deterministically on explicit yield.
         caller.data_mut().virtual_ns = caller.data().virtual_ns.saturating_add(1_000);
         ESUCCESS
     })?;
 
-    // 10. fd_write(fd, iovs_ptr, iovs_len, nwritten_ptr) -> errno
+    // --- Extension 1: Virtual Fault-Injecting POSIX Filesystem + Stdio ---
+    linker.func_wrap(
+        WASI,
+        "fd_prestat_get",
+        |mut caller: Caller<'_, SandboxState>, fd: i32, prestat_ptr: u32| -> Result<i32> {
+            if fd != ROOT_FD {
+                return Ok(EBADF);
+            }
+            let mem = get_memory(&mut caller)?;
+            let data = mem.data_mut(&mut caller);
+            // prestat { tag: u8 = 0 (DIR), pad[3], pr_name_len: u32 = 1 ("/") }
+            write_u32(data, prestat_ptr, 0)?;
+            write_u32(data, prestat_ptr + 4, 1)?;
+            Ok(ESUCCESS)
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "fd_prestat_dir_name",
+        |mut caller: Caller<'_, SandboxState>,
+         fd: i32,
+         path_ptr: u32,
+         path_len: u32|
+         -> Result<i32> {
+            if fd != ROOT_FD {
+                return Ok(EBADF);
+            }
+            if path_len < 1 {
+                return Ok(EINVAL);
+            }
+            let mem = get_memory(&mut caller)?;
+            let data = mem.data_mut(&mut caller);
+            *data.get_mut(path_ptr as usize).context("prestat dir name oob")? = b'/';
+            Ok(ESUCCESS)
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "path_open",
+        |mut caller: Caller<'_, SandboxState>,
+         dirfd: i32,
+         _dirflags: i32,
+         path_ptr: u32,
+         path_len: u32,
+         oflags: i32,
+         _rights_base: i64,
+         _rights_inh: i64,
+         fdflags: i32,
+         opened_fd_ptr: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let rel_path = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let now = caller.data().virtual_ns;
+            match caller.data_mut().vfs.path_open(
+                dirfd,
+                &rel_path,
+                oflags as u16,
+                fdflags as u16,
+                now,
+            ) {
+                Ok(fd) => {
+                    write_u32(mem.data_mut(&mut caller), opened_fd_ptr, fd as u32)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
     linker.func_wrap(
         WASI,
         "fd_write",
@@ -460,12 +564,8 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          iovs_len: u32,
          nwritten_ptr: u32|
          -> Result<i32> {
-            if fd != 1 && fd != 2 {
-                return Ok(EBADF);
-            }
             let mem = get_memory(&mut caller)?;
             let mut chunks = Vec::new();
-            let mut total: u32 = 0;
             {
                 let data = mem.data(&caller);
                 for i in 0..iovs_len {
@@ -475,167 +575,498 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                     let end = buf_ptr.checked_add(buf_len).context("fd_write overflow")?;
                     let slice = data.get(buf_ptr..end).context("fd_write oob")?;
                     chunks.extend_from_slice(slice);
-                    total = total.saturating_add(buf_len as u32);
                 }
             }
             if fd == 1 {
                 caller.data_mut().stdout.extend_from_slice(&chunks);
-            } else {
-                caller.data_mut().stderr.extend_from_slice(&chunks);
+                write_u32(mem.data_mut(&mut caller), nwritten_ptr, chunks.len() as u32)?;
+                return Ok(ESUCCESS);
             }
-            write_u32(mem.data_mut(&mut caller), nwritten_ptr, total)?;
-            Ok(ESUCCESS)
+            if fd == 2 {
+                caller.data_mut().stderr.extend_from_slice(&chunks);
+                write_u32(mem.data_mut(&mut caller), nwritten_ptr, chunks.len() as u32)?;
+                return Ok(ESUCCESS);
+            }
+            let now = caller.data().virtual_ns;
+            match caller.data_mut().vfs.fd_write(fd, &chunks, now) {
+                Ok(n) => {
+                    write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
         },
     )?;
 
-    // 11. fd_read(fd, iovs, iovs_len, nread_ptr) -> errno (EOF on stdin, EBADF otherwise)
+    linker.func_wrap(
+        WASI,
+        "fd_pwrite",
+        |mut caller: Caller<'_, SandboxState>,
+         fd: i32,
+         iovs_ptr: u32,
+         iovs_len: u32,
+         offset: i64,
+         nwritten_ptr: u32|
+         -> Result<i32> {
+            if offset < 0 {
+                return Ok(EINVAL);
+            }
+            let mem = get_memory(&mut caller)?;
+            let mut chunks = Vec::new();
+            {
+                let data = mem.data(&caller);
+                for i in 0..iovs_len {
+                    let base = iovs_ptr + i * 8;
+                    let buf_ptr = read_u32(data, base)? as usize;
+                    let buf_len = read_u32(data, base + 4)? as usize;
+                    let end = buf_ptr.checked_add(buf_len).context("fd_pwrite overflow")?;
+                    chunks.extend_from_slice(data.get(buf_ptr..end).context("fd_pwrite oob")?);
+                }
+            }
+            let now = caller.data().virtual_ns;
+            match caller.data_mut().vfs.fd_pwrite(fd, offset as u64, &chunks, now) {
+                Ok(n) => {
+                    write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
     linker.func_wrap(
         WASI,
         "fd_read",
         |mut caller: Caller<'_, SandboxState>,
          fd: i32,
-         _iovs: u32,
-         _iovs_len: u32,
+         iovs_ptr: u32,
+         iovs_len: u32,
          nread_ptr: u32|
          -> Result<i32> {
-            if fd != 0 {
-                return Ok(EBADF);
-            }
             let mem = get_memory(&mut caller)?;
-            write_u32(mem.data_mut(&mut caller), nread_ptr, 0)?;
-            Ok(ESUCCESS)
+            if fd == 0 {
+                write_u32(mem.data_mut(&mut caller), nread_ptr, 0)?;
+                return Ok(ESUCCESS);
+            }
+            let mut iovs = Vec::with_capacity(iovs_len as usize);
+            let mut total_cap = 0usize;
+            {
+                let data = mem.data(&caller);
+                for i in 0..iovs_len {
+                    let base = iovs_ptr + i * 8;
+                    let ptr = read_u32(data, base)? as usize;
+                    let len = read_u32(data, base + 4)? as usize;
+                    iovs.push((ptr, len));
+                    total_cap = total_cap.saturating_add(len);
+                }
+            }
+            let mut buf = vec![0u8; total_cap];
+            match caller.data_mut().vfs.fd_read(fd, &mut buf) {
+                Ok(n) => {
+                    let data = mem.data_mut(&mut caller);
+                    let mut off = 0usize;
+                    for (ptr, len) in iovs {
+                        if off >= n {
+                            break;
+                        }
+                        let take = (n - off).min(len);
+                        data.get_mut(ptr..ptr + take)
+                            .context("fd_read oob")?
+                            .copy_from_slice(&buf[off..off + take]);
+                        off += take;
+                    }
+                    write_u32(data, nread_ptr, n as u32)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
         },
     )?;
 
-    // 12. fd_fdstat_get(fd, stat_ptr) -> errno (minimal character-device stat for stdio fds)
+    linker.func_wrap(
+        WASI,
+        "fd_pread",
+        |mut caller: Caller<'_, SandboxState>,
+         fd: i32,
+         iovs_ptr: u32,
+         iovs_len: u32,
+         offset: i64,
+         nread_ptr: u32|
+         -> Result<i32> {
+            if offset < 0 {
+                return Ok(EINVAL);
+            }
+            let mem = get_memory(&mut caller)?;
+            let mut iovs = Vec::with_capacity(iovs_len as usize);
+            let mut total_cap = 0usize;
+            {
+                let data = mem.data(&caller);
+                for i in 0..iovs_len {
+                    let base = iovs_ptr + i * 8;
+                    let ptr = read_u32(data, base)? as usize;
+                    let len = read_u32(data, base + 4)? as usize;
+                    iovs.push((ptr, len));
+                    total_cap = total_cap.saturating_add(len);
+                }
+            }
+            let mut buf = vec![0u8; total_cap];
+            match caller.data().vfs.fd_pread(fd, offset as u64, &mut buf) {
+                Ok(n) => {
+                    let data = mem.data_mut(&mut caller);
+                    let mut off = 0usize;
+                    for (ptr, len) in iovs {
+                        if off >= n {
+                            break;
+                        }
+                        let take = (n - off).min(len);
+                        data.get_mut(ptr..ptr + take)
+                            .context("fd_pread oob")?
+                            .copy_from_slice(&buf[off..off + take]);
+                        off += take;
+                    }
+                    write_u32(data, nread_ptr, n as u32)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "fd_seek",
+        |mut caller: Caller<'_, SandboxState>,
+         fd: i32,
+         offset: i64,
+         whence: i32,
+         newoffset_ptr: u32|
+         -> Result<i32> {
+            match caller.data_mut().vfs.fd_seek(fd, offset, whence as u8) {
+                Ok(pos) => {
+                    let mem = get_memory(&mut caller)?;
+                    write_u64(mem.data_mut(&mut caller), newoffset_ptr, pos)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "fd_tell",
+        |mut caller: Caller<'_, SandboxState>, fd: i32, offset_ptr: u32| -> Result<i32> {
+            match caller.data().vfs.fd_tell(fd) {
+                Ok(pos) => {
+                    let mem = get_memory(&mut caller)?;
+                    write_u64(mem.data_mut(&mut caller), offset_ptr, pos)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
+    linker.func_wrap(WASI, "fd_close", |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
+        if (0..=2).contains(&fd) { ESUCCESS } else { caller.data_mut().vfs.fd_close(fd) }
+    })?;
+
+    linker.func_wrap(WASI, "fd_sync", |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
+        if (0..=2).contains(&fd) { ESUCCESS } else { caller.data_mut().vfs.fd_sync(fd) }
+    })?;
+
+    linker.func_wrap(
+        WASI,
+        "fd_datasync",
+        |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
+            if (0..=2).contains(&fd) { ESUCCESS } else { caller.data_mut().vfs.fd_sync(fd) }
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "fd_filestat_set_size",
+        |mut caller: Caller<'_, SandboxState>, fd: i32, size: i64| -> i32 {
+            if size < 0 {
+                return EINVAL;
+            }
+            let now = caller.data().virtual_ns;
+            caller.data_mut().vfs.fd_set_size(fd, size as u64, now)
+        },
+    )?;
+
     linker.func_wrap(
         WASI,
         "fd_fdstat_get",
         |mut caller: Caller<'_, SandboxState>, fd: i32, stat_ptr: u32| -> Result<i32> {
-            if !(0..=2).contains(&fd) {
-                return Ok(EBADF);
-            }
             let mem = get_memory(&mut caller)?;
+            let (ft, rights) = if (0..=2).contains(&fd) {
+                (FILETYPE_CHARACTER_DEVICE, if fd == 0 { 1u64 << 1 } else { 1u64 << 6 })
+            } else if let Some(f) = caller.data().vfs.fds.get(&fd) {
+                let ft = if f.is_dir { FILETYPE_DIRECTORY } else { vfs::FILETYPE_REGULAR_FILE };
+                (ft, u64::MAX >> 2)
+            } else {
+                return Ok(EBADF);
+            };
             let data = mem.data_mut(&mut caller);
             let start = stat_ptr as usize;
             data.get_mut(start..start + 24).context("fd_fdstat_get oob")?.fill(0);
-            // filetype = CHARACTER_DEVICE (2)
-            data[start] = 2;
-            // fs_rights_base (all rights bits for stdio write/read)
-            let rights: u64 = if fd == 0 { 1 << 1 } else { 1 << 6 };
+            data[start] = ft;
             write_u64(data, stat_ptr + 8, rights)?;
+            write_u64(data, stat_ptr + 16, rights)?;
             Ok(ESUCCESS)
         },
     )?;
 
-    // 13. fd_prestat_get / fd_prestat_dir_name — NO preopened host directories!
-    linker.func_wrap(
-        WASI,
-        "fd_prestat_get",
-        |_caller: Caller<'_, SandboxState>, _fd: i32, _prestat_ptr: u32| -> i32 { EBADF },
-    )?;
-    linker.func_wrap(
-        WASI,
-        "fd_prestat_dir_name",
-        |_caller: Caller<'_, SandboxState>, _fd: i32, _path: u32, _len: u32| -> i32 { EBADF },
-    )?;
-
-    // 14. Stubs for common fd/path operations invoked by Go/Rust/Zig stdlib init.
-    linker.func_wrap(
-        WASI,
-        "fd_close",
-        |_caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
-            if (0..=2).contains(&fd) { ESUCCESS } else { EBADF }
-        },
-    )?;
-    linker.func_wrap(
-        WASI,
-        "fd_seek",
-        |_caller: Caller<'_, SandboxState>,
-         _fd: i32,
-         _offset: i64,
-         _whence: i32,
-         _newoffset: u32|
-         -> i32 { EBADF },
-    )?;
     linker.func_wrap(
         WASI,
         "fd_filestat_get",
         |mut caller: Caller<'_, SandboxState>, fd: i32, stat_ptr: u32| -> Result<i32> {
-            if !(0..=2).contains(&fd) {
-                return Ok(EBADF);
+            let mem = get_memory(&mut caller)?;
+            if (0..=2).contains(&fd) {
+                write_filestat(
+                    mem.data_mut(&mut caller),
+                    stat_ptr,
+                    FILETYPE_CHARACTER_DEVICE,
+                    0,
+                    0,
+                )?;
+                return Ok(ESUCCESS);
             }
+            match caller.data().vfs.stat_fd(fd) {
+                Ok((ft, size, mtime)) => {
+                    write_filestat(mem.data_mut(&mut caller), stat_ptr, ft, size, mtime)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "path_filestat_get",
+        |mut caller: Caller<'_, SandboxState>,
+         dirfd: i32,
+         _flags: i32,
+         path_ptr: u32,
+         path_len: u32,
+         stat_ptr: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            match caller.data().vfs.stat_path(dirfd, &rel) {
+                Ok((ft, size, mtime)) => {
+                    write_filestat(mem.data_mut(&mut caller), stat_ptr, ft, size, mtime)?;
+                    Ok(ESUCCESS)
+                }
+                Err(errno) => Ok(errno),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "path_create_directory",
+        |mut caller: Caller<'_, SandboxState>,
+         dirfd: i32,
+         path_ptr: u32,
+         path_len: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            let now = caller.data().virtual_ns;
+            Ok(caller.data_mut().vfs.create_dir(dirfd, &rel, now))
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "path_unlink_file",
+        |mut caller: Caller<'_, SandboxState>,
+         dirfd: i32,
+         path_ptr: u32,
+         path_len: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            Ok(caller.data_mut().vfs.unlink_file(dirfd, &rel))
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "path_remove_directory",
+        |mut caller: Caller<'_, SandboxState>,
+         dirfd: i32,
+         path_ptr: u32,
+         path_len: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            Ok(caller.data_mut().vfs.remove_dir(dirfd, &rel))
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "path_rename",
+        |mut caller: Caller<'_, SandboxState>,
+         old_dirfd: i32,
+         old_ptr: u32,
+         old_len: u32,
+         new_dirfd: i32,
+         new_ptr: u32,
+         new_len: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let old_rel = read_str(mem.data(&caller), old_ptr, old_len)?;
+            let new_rel = read_str(mem.data(&caller), new_ptr, new_len)?;
+            Ok(caller.data_mut().vfs.rename(old_dirfd, &old_rel, new_dirfd, &new_rel))
+        },
+    )?;
+
+    linker.func_wrap(
+        WASI,
+        "fd_readdir",
+        |mut caller: Caller<'_, SandboxState>,
+         fd: i32,
+         buf_ptr: u32,
+         buf_len: u32,
+         cookie: i64,
+         bufused_ptr: u32|
+         -> Result<i32> {
+            let entries = match caller.data().vfs.list_dir(fd) {
+                Ok(e) => e,
+                Err(errno) => return Ok(errno),
+            };
             let mem = get_memory(&mut caller)?;
             let data = mem.data_mut(&mut caller);
-            let start = stat_ptr as usize;
-            data.get_mut(start..start + 64).context("fd_filestat_get oob")?.fill(0);
-            data[start + 16] = 2; // CHARACTER_DEVICE
+            let mut written = 0usize;
+            let cap = buf_len as usize;
+            let start_idx = cookie.max(0) as usize;
+            for (idx, (name, ft)) in entries.into_iter().enumerate().skip(start_idx) {
+                let name_bytes = name.as_bytes();
+                let rec_len = 24 + name_bytes.len();
+                let mut rec = vec![0u8; rec_len];
+                // d_next (u64), d_ino (u64), d_namlen (u32), d_type (u8)
+                rec[0..8].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+                rec[8..16].copy_from_slice(&((idx + 10) as u64).to_le_bytes());
+                rec[16..20].copy_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+                rec[20] = ft;
+                rec[24..].copy_from_slice(name_bytes);
+                let take = (cap - written).min(rec.len());
+                if take == 0 {
+                    break;
+                }
+                let dst_start = buf_ptr as usize + written;
+                data.get_mut(dst_start..dst_start + take)
+                    .context("fd_readdir oob")?
+                    .copy_from_slice(&rec[..take]);
+                written += take;
+                if take < rec.len() {
+                    break;
+                }
+            }
+            write_u32(data, bufused_ptr, written as u32)?;
             Ok(ESUCCESS)
+        },
+    )?;
+
+    // Remaining WASI Preview 1 stubs.
+    linker.func_wrap(
+        WASI,
+        "fd_fdstat_set_flags",
+        |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { ESUCCESS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "fd_fdstat_set_rights",
+        |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64| -> i32 { ESUCCESS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "fd_filestat_set_times",
+        |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64, _: i32| -> i32 { ESUCCESS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "fd_advise",
+        |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64, _: i32| -> i32 { ESUCCESS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "fd_allocate",
+        |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64| -> i32 { ESUCCESS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "fd_renumber",
+        |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { ENOSYS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "path_filestat_set_times",
+        |_: Caller<'_, SandboxState>,
+         _: i32,
+         _: i32,
+         _: u32,
+         _: u32,
+         _: i64,
+         _: i64,
+         _: i32|
+         -> i32 { ESUCCESS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "path_link",
+        |_: Caller<'_, SandboxState>,
+         _: i32,
+         _: i32,
+         _: u32,
+         _: u32,
+         _: i32,
+         _: u32,
+         _: u32|
+         -> i32 { ENOSYS },
+    )?;
+    linker.func_wrap(
+        WASI,
+        "path_readlink",
+        |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 {
+            ENOSYS
         },
     )?;
     linker.func_wrap(
         WASI,
-        "fd_fdstat_set_flags",
-        |_caller: Caller<'_, SandboxState>, _fd: i32, _flags: i32| -> i32 { ESUCCESS },
+        "path_symlink",
+        |_: Caller<'_, SandboxState>, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { ENOSYS },
+    )?;
+    linker
+        .func_wrap(WASI, "proc_raise", |_: Caller<'_, SandboxState>, _: i32| -> i32 { ENOSYS })?;
+    linker.func_wrap(
+        WASI,
+        "sock_accept",
+        |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32| -> i32 { ENOSYS },
     )?;
     linker.func_wrap(
         WASI,
-        "fd_sync",
-        |_caller: Caller<'_, SandboxState>, _fd: i32| -> i32 { ESUCCESS },
+        "sock_recv",
+        |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 {
+            ENOSYS
+        },
     )?;
     linker.func_wrap(
         WASI,
-        "path_open",
-        |_caller: Caller<'_, SandboxState>,
-         _fd: i32,
-         _dirflags: i32,
-         _path: u32,
-         _path_len: u32,
-         _oflags: i32,
-         _rights_base: i64,
-         _rights_inh: i64,
-         _fdflags: i32,
-         _opened_fd: u32|
-         -> i32 { EBADF },
+        "sock_send",
+        |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32| -> i32 { ENOSYS },
     )?;
     linker.func_wrap(
         WASI,
-        "path_filestat_get",
-        |_caller: Caller<'_, SandboxState>,
-         _fd: i32,
-         _flags: i32,
-         _path: u32,
-         _path_len: u32,
-         _buf: u32|
-         -> i32 { EBADF },
+        "sock_shutdown",
+        |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { ENOSYS },
     )?;
-    // Complete the remaining WASI Preview 1 surface hermetically (no host FS/sockets!).
-    linker.func_wrap(WASI, "fd_filestat_set_size", |_: Caller<'_, SandboxState>, _: i32, _: i64| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_filestat_set_times", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64, _: i32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_advise", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64, _: i32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_allocate", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_datasync", |_: Caller<'_, SandboxState>, _: i32| -> i32 { ESUCCESS })?;
-    linker.func_wrap(WASI, "fd_fdstat_set_rights", |_: Caller<'_, SandboxState>, _: i32, _: i64, _: i64| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_pread", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i64, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_pwrite", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i64, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_readdir", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i64, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_renumber", |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "fd_tell", |_: Caller<'_, SandboxState>, _: i32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_create_directory", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_filestat_set_times", |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32, _: u32, _: i64, _: i64, _: i32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_link", |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_readlink", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_remove_directory", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_rename", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_symlink", |_: Caller<'_, SandboxState>, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "path_unlink_file", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32| -> i32 { EBADF })?;
-    linker.func_wrap(WASI, "proc_raise", |_: Caller<'_, SandboxState>, _: i32| -> i32 { ENOSYS })?;
-    linker.func_wrap(WASI, "sock_accept", |_: Caller<'_, SandboxState>, _: i32, _: i32, _: u32| -> i32 { ENOSYS })?;
-    linker.func_wrap(WASI, "sock_recv", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32, _: u32| -> i32 { ENOSYS })?;
-    linker.func_wrap(WASI, "sock_send", |_: Caller<'_, SandboxState>, _: i32, _: u32, _: u32, _: i32, _: u32| -> i32 { ENOSYS })?;
-    linker.func_wrap(WASI, "sock_shutdown", |_: Caller<'_, SandboxState>, _: i32, _: i32| -> i32 { ENOSYS })?;
 
-    // 15. proc_exit(code) -> !
     linker.func_wrap(
         WASI,
         "proc_exit",
@@ -645,16 +1076,220 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
     Ok(())
 }
 
-struct RunOutput {
-    stdout: String,
-    stderr: String,
-    exit_code: i32,
-    warped_ns: u64,
-    random_bytes: u64,
-    fuel_used: u64,
+/// Register the `spock_dst` deterministic host extensions (VFS fault controls, Virtual Network,
+/// Post-Boot Checkpoint, and Native Host Crypto & Compression).
+fn register_spock_dst_extensions(linker: &mut Linker<SandboxState>) -> Result<()> {
+    const EXT: &str = "spock_dst";
+
+    // --- Extension 1 controls: Virtual VFS fault injection ---
+    linker.func_wrap(EXT, "vfs_power_loss", |mut caller: Caller<'_, SandboxState>| {
+        caller.data_mut().vfs.power_loss();
+    })?;
+
+    linker.func_wrap(
+        EXT,
+        "vfs_inject_write_err",
+        |mut caller: Caller<'_, SandboxState>, countdown: i32| {
+            caller.data_mut().vfs.write_err_countdown =
+                if countdown < 0 { None } else { Some(countdown as u32) };
+        },
+    )?;
+
+    // --- Extension 2: Deterministic Fault-Injecting Virtual Network ---
+    linker.func_wrap(
+        EXT,
+        "net_send",
+        |mut caller: Caller<'_, SandboxState>,
+         from: u32,
+         to: u32,
+         ptr: u32,
+         len: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let payload = {
+                let data = mem.data(&caller);
+                let start = ptr as usize;
+                let end = start.checked_add(len as usize).context("net_send overflow")?;
+                data.get(start..end).context("net_send oob")?.to_vec()
+            };
+            let st = caller.data_mut();
+            let now = st.virtual_ns;
+            let res = st.net.send(from, to, payload, now, || st.rng.next_u64());
+            Ok(res)
+        },
+    )?;
+
+    linker.func_wrap(
+        EXT,
+        "net_recv",
+        |mut caller: Caller<'_, SandboxState>,
+         node: u32,
+         from_out_ptr: u32,
+         buf_ptr: u32,
+         buf_cap: u32|
+         -> Result<i32> {
+            let pkt = {
+                let st = caller.data_mut();
+                st.net.recv(node, || st.rng.next_u64())
+            };
+            let Some(pkt) = pkt else {
+                return Ok(-1);
+            };
+            let mem = get_memory(&mut caller)?;
+            let data = mem.data_mut(&mut caller);
+            write_u32(data, from_out_ptr, pkt.from)?;
+            let take = pkt.payload.len().min(buf_cap as usize);
+            let start = buf_ptr as usize;
+            data.get_mut(start..start + take)
+                .context("net_recv oob")?
+                .copy_from_slice(&pkt.payload[..take]);
+            Ok(take as i32)
+        },
+    )?;
+
+    linker.func_wrap(
+        EXT,
+        "net_partition",
+        |mut caller: Caller<'_, SandboxState>, node: u32, isolated: i32| {
+            caller.data_mut().net.set_partition(node, isolated != 0);
+        },
+    )?;
+
+    linker.func_wrap(EXT, "net_pending", |caller: Caller<'_, SandboxState>, node: u32| -> u32 {
+        caller.data().net.pending(node)
+    })?;
+
+    // --- Extension 3: Explicit Post-Boot Checkpoint ---
+    linker.func_wrap(EXT, "checkpoint", |_caller: Caller<'_, SandboxState>| -> Result<()> {
+        Err(WasiExit(0).into())
+    })?;
+
+    // --- Extension 4: Deterministic Host Crypto & Compression ---
+    linker.func_wrap(
+        EXT,
+        "crypto_sha256",
+        |mut caller: Caller<'_, SandboxState>,
+         in_ptr: u32,
+         in_len: u32,
+         out32_ptr: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let digest = {
+                let data = mem.data(&caller);
+                let start = in_ptr as usize;
+                let end = start.checked_add(in_len as usize).context("sha256 overflow")?;
+                crypto::sha256(data.get(start..end).context("sha256 oob")?)
+            };
+            let data = mem.data_mut(&mut caller);
+            let out_start = out32_ptr as usize;
+            data.get_mut(out_start..out_start + 32)
+                .context("sha256 out oob")?
+                .copy_from_slice(&digest);
+            Ok(0)
+        },
+    )?;
+
+    linker.func_wrap(
+        EXT,
+        "crypto_hmac_sha256",
+        |mut caller: Caller<'_, SandboxState>,
+         key_ptr: u32,
+         key_len: u32,
+         msg_ptr: u32,
+         msg_len: u32,
+         out32_ptr: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let mac = {
+                let data = mem.data(&caller);
+                let ks = key_ptr as usize;
+                let ke = ks.checked_add(key_len as usize).context("hmac key overflow")?;
+                let ms = msg_ptr as usize;
+                let me = ms.checked_add(msg_len as usize).context("hmac msg overflow")?;
+                let key = data.get(ks..ke).context("hmac key oob")?;
+                let msg = data.get(ms..me).context("hmac msg oob")?;
+                crypto::hmac_sha256(key, msg)
+            };
+            let data = mem.data_mut(&mut caller);
+            let out_start = out32_ptr as usize;
+            data.get_mut(out_start..out_start + 32).context("hmac out oob")?.copy_from_slice(&mac);
+            Ok(0)
+        },
+    )?;
+
+    linker.func_wrap(
+        EXT,
+        "compress_deflate",
+        |mut caller: Caller<'_, SandboxState>,
+         in_ptr: u32,
+         in_len: u32,
+         out_ptr: u32,
+         out_cap: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let compressed = {
+                let data = mem.data(&caller);
+                let start = in_ptr as usize;
+                let end = start.checked_add(in_len as usize).context("deflate overflow")?;
+                crypto::deflate(data.get(start..end).context("deflate oob")?)?
+            };
+            if compressed.len() > out_cap as usize {
+                return Ok(-1);
+            }
+            let data = mem.data_mut(&mut caller);
+            let out_start = out_ptr as usize;
+            data.get_mut(out_start..out_start + compressed.len())
+                .context("deflate out oob")?
+                .copy_from_slice(&compressed);
+            Ok(compressed.len() as i32)
+        },
+    )?;
+
+    linker.func_wrap(
+        EXT,
+        "decompress_inflate",
+        |mut caller: Caller<'_, SandboxState>,
+         in_ptr: u32,
+         in_len: u32,
+         out_ptr: u32,
+         out_cap: u32|
+         -> Result<i32> {
+            let mem = get_memory(&mut caller)?;
+            let inflated = {
+                let data = mem.data(&caller);
+                let start = in_ptr as usize;
+                let end = start.checked_add(in_len as usize).context("inflate overflow")?;
+                match crypto::inflate(data.get(start..end).context("inflate oob")?) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(-2),
+                }
+            };
+            if inflated.len() > out_cap as usize {
+                return Ok(-1);
+            }
+            let data = mem.data_mut(&mut caller);
+            let out_start = out_ptr as usize;
+            data.get_mut(out_start..out_start + inflated.len())
+                .context("inflate out oob")?
+                .copy_from_slice(&inflated);
+            Ok(inflated.len() as i32)
+        },
+    )?;
+
+    Ok(())
 }
 
-fn run_seed(
+pub(crate) struct RunOutput {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: i32,
+    pub(crate) warped_ns: u64,
+    pub(crate) random_bytes: u64,
+    pub(crate) fuel_used: u64,
+    pub(crate) used_snapshot: bool,
+}
+
+fn run_seed_fresh(
     engine: &Engine,
     linker: &Linker<SandboxState>,
     module: &Module,
@@ -693,7 +1328,44 @@ fn run_seed(
         warped_ns: st.warped_ns,
         random_bytes: st.random_bytes,
         fuel_used,
+        used_snapshot: false,
     })
+}
+
+enum CachedRunner {
+    Fresh(Module),
+    Snapshot(Box<SnapshotRunner>),
+}
+
+impl CachedRunner {
+    fn open(
+        engine: &Engine,
+        linker: &Linker<SandboxState>,
+        wasm_path: &Path,
+        extra_args: &[String],
+    ) -> Result<(Self, bool)> {
+        let (module, cache_hit) = load_or_compile_module(engine, wasm_path)?;
+        if let Some(snap) = SnapshotRunner::try_new(engine, linker, &module, extra_args)? {
+            Ok((Self::Snapshot(Box::new(snap)), cache_hit))
+        } else {
+            Ok((Self::Fresh(module), cache_hit))
+        }
+    }
+
+    fn run_seed(
+        &mut self,
+        engine: &Engine,
+        linker: &Linker<SandboxState>,
+        seed: u64,
+        steps: u64,
+        faults: &BTreeMap<String, Value>,
+        extra_args: &[String],
+    ) -> Result<RunOutput> {
+        match self {
+            Self::Fresh(m) => run_seed_fresh(engine, linker, m, seed, steps, faults, extra_args),
+            Self::Snapshot(s) => s.run_seed(seed, steps, faults, extra_args),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -725,6 +1397,7 @@ fn main() -> Result<()> {
     let engine = Engine::new(&config)?;
     let mut linker: Linker<SandboxState> = Linker::new(&engine);
     register_deterministic_wasi(&mut linker)?;
+    register_spock_dst_extensions(&mut linker)?;
 
     // Standalone benchmark mode: `--bench <wasm> <seeds> [steps]`.
     if argv[0] == "--bench" {
@@ -735,8 +1408,12 @@ fn main() -> Result<()> {
         let seeds: u64 = argv[2].parse().context("parse SEEDS")?;
         let steps: u64 = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(50);
         let t_compile = Instant::now();
-        let (module, cache_hit) = load_or_compile_module(&engine, &wasm_path)?;
+        let (mut runner, cache_hit) = CachedRunner::open(&engine, &linker, &wasm_path, &[])?;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
+        let (snapshot_mode, boot_fuel, snap_kb) = match &runner {
+            CachedRunner::Snapshot(s) => (true, s.boot_fuel(), s.snapshot_bytes() / 1024),
+            CachedRunner::Fresh(_) => (false, 0, 0),
+        };
 
         let faults = BTreeMap::new();
         let t_run = Instant::now();
@@ -745,7 +1422,7 @@ fn main() -> Result<()> {
         let mut total_fuel = 0u64;
         let mut first_out = String::new();
         for seed in 0..seeds {
-            let out = run_seed(&engine, &linker, &module, seed, steps, &faults, &[])?;
+            let out = runner.run_seed(&engine, &linker, seed, steps, &faults, &[])?;
             if out.exit_code != 0 {
                 bail!("seed {seed} exited with {}: {}", out.exit_code, out.stderr);
             }
@@ -757,14 +1434,16 @@ fn main() -> Result<()> {
             total_fuel += out.fuel_used;
         }
         let elapsed = t_run.elapsed().as_secs_f64();
-        // Determinism check: re-run seed 0 and verify exact byte-for-byte match!
-        let replay = run_seed(&engine, &linker, &module, 0, steps, &faults, &[])?;
+        let replay = runner.run_seed(&engine, &linker, 0, steps, &faults, &[])?;
         let deterministic = replay.stdout == first_out;
         println!(
             "{}",
             json!({
                 "module": wasm_path.display().to_string(),
                 "cache_hit": cache_hit,
+                "snapshot_mode": snapshot_mode,
+                "boot_fuel": boot_fuel,
+                "snapshot_kb": snap_kb,
                 "compile_ms": (compile_ms * 10.0).round() / 10.0,
                 "seeds": seeds,
                 "steps": steps,
@@ -785,7 +1464,7 @@ fn main() -> Result<()> {
     // Persistent `spock test` (`mode = dst`) worker mode.
     let default_wasm = PathBuf::from(&argv[0]);
     let extra_args: Vec<String> = argv[1..].to_vec();
-    let mut cached: Option<(PathBuf, Module)> = None;
+    let mut cached: Option<(PathBuf, CachedRunner)> = None;
 
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -804,13 +1483,14 @@ fn main() -> Result<()> {
             }
         };
 
-        let wasm_path = req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
-        let module = match &cached {
-            Some((p, m)) if *p == wasm_path => m,
-            _ => match load_or_compile_module(&engine, &wasm_path) {
-                Ok((m, _)) => {
-                    cached = Some((wasm_path, m));
-                    &cached.as_ref().expect("cached").1
+        let wasm_path =
+            req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
+        let runner = match &mut cached {
+            Some((p, r)) if *p == wasm_path => r,
+            _ => match CachedRunner::open(&engine, &linker, &wasm_path, &extra_args) {
+                Ok((r, _)) => {
+                    cached = Some((wasm_path, r));
+                    &mut cached.as_mut().expect("cached").1
                 }
                 Err(e) => {
                     writeln!(
@@ -824,8 +1504,9 @@ fn main() -> Result<()> {
             },
         };
 
-        match run_seed(&engine, &linker, module, req.seed, req.steps, &req.faults, &extra_args) {
+        match runner.run_seed(&engine, &linker, req.seed, req.steps, &req.faults, &extra_args) {
             Ok(out) if out.exit_code == 0 => {
+                let _ = out.used_snapshot;
                 if !out.stdout.is_empty() {
                     write!(stdout, "{}", out.stdout)?;
                     if !out.stdout.ends_with('\n') {
