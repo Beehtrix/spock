@@ -65,6 +65,46 @@ func main() {
 }
 ```
 
+### 4. Deterministic Simulation Testing (`spocktest/dst`) for native Go and WASI (`GOOS=wasip1 GOARCH=wasm`)
+
+Import `github.com/leostera/spock/plugins/go/spocktest/dst` to drive deterministic simulations inside `spock-dst-wasm` (`spock test` with `mode = dst; runtime = wasm`):
+
+```go
+package main
+
+import (
+    "github.com/leostera/spock/plugins/go/spocktest/dst"
+)
+
+func main() {
+    rng := dst.NewRngFromEnv()
+    steps := dst.EnvSteps(30)
+    ctl, err := dst.Connect() // talks to /dev/spock_ctl inside spock-dst-wasm
+    if err != nil {
+        panic(err)
+    }
+    defer ctl.Close()
+
+    out := dst.StdoutEmitter()
+    defer out.Flush()
+
+    _, _ = ctl.FaultsChaos(dst.IntensityMedium, "vfs")
+    _, _ = ctl.TimeAdvanceMs(60_000)
+
+    _ = out.Init(map[string]any{"committed": 0})
+    for i := 0; i < steps; i++ {
+        _ = out.Step("State::tick", []any{rng.Intn(4)}, map[string]any{"committed": i + 1})
+    }
+}
+```
+
+Key primitives in `spocktest/dst`:
+- **`dst.Ctl`**: `/dev/spock_ctl` JSON-lines client (`VFSPowerLoss`, `VFSInjectWriteErr`, `VFSInjectTornWrite`, `VFSSetMaxBytes`, `VFSCorruptFile`, `VFSStats`, `TimeNow`, `TimeAdvanceMs`, `TimeJumpWallMs`, `NetPartitionNode`, `NetPartitionLink`, `NetHeal`, `FaultsChaos`, `FaultsClear`, `TraceEnable`, `TraceRead`, `SnapshotSave`, `SnapshotRestore`).
+- **`dst.Rng`**: SplitMix64 PRNG seeded from `SPOCK_SEED` (`Intn`, `ChancePct`, `Shuffle`, generic `ShuffleSlice` / `Choose`).
+- **`dst.Emitter`**: thread-safe buffered JSONL trace emitter (`Init`, `Step`, `Step0`, `Flush`).
+- **`dst.Spy[A, R]`**: generic programmable spy (`CallThrough`, `Return`, `Sequence`, `Invoke`, `Calls`).
+- **Environment helpers**: `EnvSeed()`, `EnvSteps(defaultSteps)`, `EnvFaults()`, `FaultInt(...)`.
+
 ### Options
 
 - `spocktest.Partial()` — relax strict coverage defaults for partial scenarios
@@ -75,12 +115,19 @@ func main() {
 - `spocktest.WithCoverage(tracker)` — accumulate suite-wide coverage across tests
 - `spocktest.WithDaemon()` / `spocktest.WithNoDaemon()` / `spocktest.WithSocket(path)` — opt into or configure `spockd` warm JIT reuse
 
-## Example
+## Examples
 
-See [`examples/stock_ledger`](examples/stock_ledger/) for a standalone runnable Go module with both passing and intentionally failing tests:
-
-```sh
-cd examples/stock_ledger
-go test -race -v ./...
-SPOCK_FAILING_EXAMPLES=1 go test -v -run TestFailing ./...
-```
+- [`examples/stock_ledger`](examples/stock_ledger/): Go `Ledger` using `*slog.Logger` and `spocktest.Expect` (passing + intentionally failing tests):
+  ```sh
+  cd examples/stock_ledger
+  go test -race -v ./...
+  SPOCK_FAILING_EXAMPLES=1 go test -v -run TestFailing ./...
+  ```
+- [`examples/dst_wal`](examples/dst_wal/): Go CRC32-framed WAL compiled to `GOOS=wasip1 GOARCH=wasm` and verified via `spock test` (`mode = dst; runtime = wasm`) under VFS power-loss, torn writes, `ENOSPC`, silent bit-rot + snapshots, NTP clock jumps, and `dst.Spy`:
+  ```sh
+  cd examples/dst_wal
+  go test -race -v ./...
+  mkdir -p build && GOOS=wasip1 GOARCH=wasm go build -o build/dst_wal.wasm ./cmd/dst_wal
+  spock test
+  spock test --filter go_dst_wal_bug_no_fsync --seed 0
+  ```
