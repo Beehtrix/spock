@@ -77,18 +77,10 @@ NotSolved == big # 4
     let cfg = "SPECIFICATION Spec\nINVARIANTS TypeOK NotSolved\n";
     let res = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
     assert!(res.formatted, "output must format cleanly");
-    assert!(
-        res.typecheck_errors.is_empty(),
-        "errors: {:?}\n{}",
-        res.typecheck_errors,
-        res.code
-    );
+    assert!(res.typecheck_errors.is_empty(), "errors: {:?}\n{}", res.typecheck_errors, res.code);
     assert!(res.code.contains("big: 0..=5"));
     assert!(res.code.contains("small: 0..=3"));
-    assert!(
-        !res.code.contains("State::type_ok"),
-        "TypeOK should be elided statically"
-    );
+    assert!(!res.code.contains("State::type_ok"), "TypeOK should be elided statically");
 
     let report = check_migrated(&res.code);
     assert_eq!(report.distinct, 14);
@@ -174,12 +166,7 @@ TPSpec == TPInit /\ [][TPNext]_<<rmState, tmState, tmPrepared, msgs>>
 "#;
     let cfg = "CONSTANT RM = {r1, r2, r3}\nINVARIANT TPTypeOK\nSPECIFICATION TPSpec\n";
     let res = migrate_str(tla, Some(cfg), &MigrateOptions::default()).unwrap();
-    assert!(
-        res.typecheck_errors.is_empty(),
-        "errors: {:?}\n{}",
-        res.typecheck_errors,
-        res.code
-    );
+    assert!(res.typecheck_errors.is_empty(), "errors: {:?}\n{}", res.typecheck_errors, res.code);
     assert!(res.code.contains("type Message ="));
     assert!(res.code.contains("all rm: RM"));
 
@@ -248,10 +235,7 @@ Spec == Init /\ [][Next]_<<maxBal, maxVal, msgs>>
     let opt_report = check_migrated(&opt_res.code);
 
     // Unoptimized: single tagged enum `Set<Message>` with `require let`
-    let raw_opts = MigrateOptions {
-        optimize: false,
-        ..MigrateOptions::default()
-    };
+    let raw_opts = MigrateOptions { optimize: false, ..MigrateOptions::default() };
     let raw_res = migrate_str(tla, Some(cfg), &raw_opts).unwrap();
     assert!(
         raw_res.typecheck_errors.is_empty(),
@@ -269,10 +253,8 @@ Spec == Init /\ [][Next]_<<maxBal, maxVal, msgs>>
 
 #[test]
 fn tlaplus_examples_corpus_exact_parity() {
-    let examples_dir = PathBuf::from(
-        std::env::var("HOME").unwrap_or_default(),
-    )
-    .join("Developer/github.com/tlaplus/Examples/main/specifications");
+    let examples_dir = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join("Developer/github.com/tlaplus/Examples/main/specifications");
     if !examples_dir.exists() {
         // CI without local tlaplus/Examples checkout skips cleanly.
         return;
@@ -288,35 +270,11 @@ fn tlaplus_examples_corpus_exact_parity() {
             12,
             1,
         ),
-        (
-            "transaction_commit/TCommit.tla",
-            "transaction_commit/TCommit.cfg",
-            true,
-            34,
-            7,
-        ),
-        (
-            "transaction_commit/TwoPhase.tla",
-            "transaction_commit/TwoPhase.cfg",
-            true,
-            288,
-            11,
-        ),
+        ("transaction_commit/TCommit.tla", "transaction_commit/TCommit.cfg", true, 34, 7),
+        ("transaction_commit/TwoPhase.tla", "transaction_commit/TwoPhase.cfg", true, 288, 11),
         ("ewd840/EWD840.tla", "ewd840/EWD840.cfg", true, 302, 9),
-        (
-            "locks_auxiliary_vars/Peterson.tla",
-            "locks_auxiliary_vars/Peterson.cfg",
-            true,
-            42,
-            11,
-        ),
-        (
-            "locks_auxiliary_vars/Lock.tla",
-            "locks_auxiliary_vars/Lock.cfg",
-            true,
-            12,
-            5,
-        ),
+        ("locks_auxiliary_vars/Peterson.tla", "locks_auxiliary_vars/Peterson.cfg", true, 42, 11),
+        ("locks_auxiliary_vars/Lock.tla", "locks_auxiliary_vars/Lock.cfg", true, 12, 5),
         (
             "MissionariesAndCannibals/MissionariesAndCannibals.tla",
             "MissionariesAndCannibals/MissionariesAndCannibals.cfg",
@@ -338,55 +296,13 @@ fn tlaplus_examples_corpus_exact_parity() {
             12,
             2,
         ),
-        (
-            "allocator/SimpleAllocator.tla",
-            "allocator/SimpleAllocator.cfg",
-            true,
-            400,
-            6,
-        ),
-        (
-            "ewd426/TokenRing.tla",
-            "ewd426/TokenRing.cfg",
-            true,
-            46656,
-            1,
-        ),
-        (
-            "GameOfLife/GameOfLife.tla",
-            "GameOfLife/GameOfLife.cfg",
-            true,
-            65536,
-            1,
-        ),
-        (
-            "CoffeeCan/CoffeeCan.tla",
-            "CoffeeCan/CoffeeCan100Beans.cfg",
-            true,
-            5150,
-            1,
-        ),
-        (
-            "Paxos/MCVoting.tla",
-            "Paxos/MCVoting.cfg",
-            true,
-            77,
-            11,
-        ),
-        (
-            "Paxos/MCPaxos.tla",
-            "Paxos/MCPaxos.cfg",
-            true,
-            25,
-            9,
-        ),
-        (
-            "Paxos/MCConsensus.tla",
-            "Paxos/MCConsensus.cfg",
-            true,
-            4,
-            1,
-        ),
+        ("allocator/SimpleAllocator.tla", "allocator/SimpleAllocator.cfg", true, 400, 6),
+        ("ewd426/TokenRing.tla", "ewd426/TokenRing.cfg", true, 46656, 1),
+        ("GameOfLife/GameOfLife.tla", "GameOfLife/GameOfLife.cfg", true, 65536, 1),
+        ("CoffeeCan/CoffeeCan.tla", "CoffeeCan/CoffeeCan100Beans.cfg", true, 5150, 1),
+        ("Paxos/MCVoting.tla", "Paxos/MCVoting.cfg", true, 77, 11),
+        ("Paxos/MCPaxos.tla", "Paxos/MCPaxos.cfg", true, 25, 9),
+        ("Paxos/MCConsensus.tla", "Paxos/MCConsensus.cfg", true, 4, 1),
         (
             "SpecifyingSystems/FIFO/MCInnerFIFO.tla",
             "SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
@@ -408,27 +324,9 @@ fn tlaplus_examples_corpus_exact_parity() {
             20,
             3,
         ),
-        (
-            "ReadersWriters/MC.tla",
-            "ReadersWriters/MC.cfg",
-            true,
-            21527,
-            13,
-        ),
-        (
-            "TeachingConcurrency/Simple.tla",
-            "TeachingConcurrency/Simple.cfg",
-            true,
-            723,
-            11,
-        ),
-        (
-            "SpanningTree/SpanTree.tla",
-            "SpanningTree/SpanTree.cfg",
-            true,
-            1236,
-            5,
-        ),
+        ("ReadersWriters/MC.tla", "ReadersWriters/MC.cfg", true, 21527, 13),
+        ("TeachingConcurrency/Simple.tla", "TeachingConcurrency/Simple.cfg", true, 723, 11),
+        ("SpanningTree/SpanTree.tla", "SpanningTree/SpanTree.cfg", true, 1236, 5),
         (
             "DiningPhilosophers/DiningPhilosophersPCal.tla",
             "DiningPhilosophers/DiningPhilosophersPCal.cfg",
@@ -436,13 +334,22 @@ fn tlaplus_examples_corpus_exact_parity() {
             67,
             29,
         ),
+        ("byihive/VoucherLifeCycle.tla", "byihive/VoucherLifeCycle.cfg", true, 64, 7),
         (
-            "byihive/VoucherLifeCycle.tla",
-            "byihive/VoucherLifeCycle.cfg",
+            "Prisoners_Single_Switch/Prisoner.tla",
+            "Prisoners_Single_Switch/Prisoner.cfg",
             true,
-            64,
-            7,
+            16,
+            5,
         ),
+        (
+            "Prisoners_Single_Switch/Prisoner.tla",
+            "Prisoners_Single_Switch/PrisonerLightUnknown.cfg",
+            true,
+            62,
+            10,
+        ),
+        ("StaleViewShrink/StaleShrink.tla", "StaleViewShrink/StaleShrink.cfg", true, 16848, 52),
     ];
 
     for &(tla_rel, cfg_rel, expect_ok, exp_distinct, exp_depth) in cases {

@@ -68,8 +68,7 @@ fn load_rec(
     visited: &mut HashSet<String>,
     ordered: &mut Vec<TlaModule>,
 ) -> Result<(), String> {
-    let src =
-        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let module = parse_tla(&src)?;
     if !visited.insert(module.name.clone()) {
         return Ok(());
@@ -117,14 +116,11 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
         };
     };
 
-    let mut seen_consts: HashSet<String> = merged.constants.iter().map(|c| c.name.clone()).collect();
+    let mut seen_consts: HashSet<String> =
+        merged.constants.iter().map(|c| c.name.clone()).collect();
     let mut seen_vars: HashSet<String> = merged.variables.iter().cloned().collect();
-    let mut def_index: BTreeMap<String, usize> = merged
-        .defs
-        .iter()
-        .enumerate()
-        .map(|(i, d)| (d.name.clone(), i))
-        .collect();
+    let mut def_index: BTreeMap<String, usize> =
+        merged.defs.iter().enumerate().map(|(i, d)| (d.name.clone(), i)).collect();
 
     for m in iter {
         // Keep the base module name if the outer module is an MC* wrapper, otherwise update.
@@ -216,10 +212,7 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
                 continue;
             }
             let prefixed = format!("{alias}_{}", d.name);
-            sub_map.insert(
-                d.name.clone(),
-                Expr::new(ExprKind::Ident(prefixed.clone()), d.span),
-            );
+            sub_map.insert(d.name.clone(), Expr::new(ExprKind::Ident(prefixed.clone()), d.span));
             alias_renames.insert((alias.clone(), d.name.clone()), prefixed.clone());
             to_emit.push((prefixed, d.clone()));
         }
@@ -289,10 +282,8 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
                     if let ExprKind::Ident(name) = &callee.kind
                         && let Some(prefixed) = renames.get(&(alias.clone(), name.clone()))
                     {
-                        let new_args = args
-                            .iter()
-                            .map(|a| rewrite_alias_refs(a, renames))
-                            .collect();
+                        let new_args =
+                            args.iter().map(|a| rewrite_alias_refs(a, renames)).collect();
                         return Expr::new(
                             ExprKind::Apply {
                                 callee: Box::new(Expr::new(
@@ -329,10 +320,7 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
         }
         ExprKind::Apply { callee, args } => ExprKind::Apply {
             callee: Box::new(rewrite_alias_refs(callee, renames)),
-            args: args
-                .iter()
-                .map(|a| rewrite_alias_refs(a, renames))
-                .collect(),
+            args: args.iter().map(|a| rewrite_alias_refs(a, renames)).collect(),
         },
         ExprKind::Quant { kind, bounds, body } => ExprKind::Quant {
             kind: *kind,
@@ -345,11 +333,7 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
                 .collect(),
             body: Box::new(rewrite_alias_refs(body, renames)),
         },
-        ExprKind::If {
-            cond,
-            then_br,
-            else_br,
-        } => ExprKind::If {
+        ExprKind::If { cond, then_br, else_br } => ExprKind::If {
             cond: Box::new(rewrite_alias_refs(cond, renames)),
             then_br: Box::new(rewrite_alias_refs(then_br, renames)),
             else_br: Box::new(rewrite_alias_refs(else_br, renames)),
@@ -359,9 +343,7 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
                 .iter()
                 .map(|(g, v)| (rewrite_alias_refs(g, renames), rewrite_alias_refs(v, renames)))
                 .collect(),
-            other: other
-                .as_deref()
-                .map(|o| Box::new(rewrite_alias_refs(o, renames))),
+            other: other.as_deref().map(|o| Box::new(rewrite_alias_refs(o, renames))),
         },
         ExprKind::Let { defs, body } => ExprKind::Let {
             defs: defs
@@ -409,15 +391,10 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
         },
         ExprKind::FuncApply { base, args } => ExprKind::FuncApply {
             base: Box::new(rewrite_alias_refs(base, renames)),
-            args: args
-                .iter()
-                .map(|a| rewrite_alias_refs(a, renames))
-                .collect(),
+            args: args.iter().map(|a| rewrite_alias_refs(a, renames)).collect(),
         },
         ExprKind::RecordLit(fs) => ExprKind::RecordLit(
-            fs.iter()
-                .map(|(k, v)| (k.clone(), rewrite_alias_refs(v, renames)))
-                .collect(),
+            fs.iter().map(|(k, v)| (k.clone(), rewrite_alias_refs(v, renames))).collect(),
         ),
         ExprKind::FieldAccess(b, f) => {
             ExprKind::FieldAccess(Box::new(rewrite_alias_refs(b, renames)), f.clone())
@@ -447,10 +424,7 @@ fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) 
 }
 
 fn sanitize_custom_op_name(raw: &str) -> String {
-    if raw
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return raw.to_string();
     }
     let stripped = raw.trim_start_matches('\\');
@@ -478,12 +452,7 @@ fn sanitize_custom_op_name(raw: &str) -> String {
 
 fn span_of(node: Node<'_>) -> Span {
     let pos = node.start_position();
-    Span {
-        line: pos.row + 1,
-        col: pos.column + 1,
-        start: node.start_byte(),
-        end: node.end_byte(),
-    }
+    Span { line: pos.row + 1, col: pos.column + 1, start: node.start_byte(), end: node.end_byte() }
 }
 
 fn text_of<'a>(node: Node<'a>, src: &'a str) -> &'a str {
@@ -493,7 +462,12 @@ fn text_of<'a>(node: Node<'a>, src: &'a str) -> &'a str {
 fn is_comment_or_line(kind: &str) -> bool {
     matches!(
         kind,
-        "comment" | "block_comment" | "single_line" | "double_line" | "header_line" | "pcal_algorithm"
+        "comment"
+            | "block_comment"
+            | "single_line"
+            | "double_line"
+            | "header_line"
+            | "pcal_algorithm"
     )
 }
 
@@ -557,9 +531,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                 }
             }
             "assumption" => {
-                let aname = child
-                    .child_by_field_name("name")
-                    .map(|n| text_of(n, src).to_string());
+                let aname = child.child_by_field_name("name").map(|n| text_of(n, src).to_string());
                 if let Some(expr_node) = find_last_expr_child(child) {
                     assumes.push(AssumeDecl {
                         name: aname,
@@ -636,16 +608,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
         }
     }
 
-    TlaModule {
-        name,
-        extends,
-        constants,
-        variables,
-        assumes,
-        defs,
-        instances,
-        span: span_of(node),
-    }
+    TlaModule { name, extends, constants, variables, assumes, defs, instances, span: span_of(node) }
 }
 
 fn count_op_decl_params(node: Node<'_>) -> usize {
@@ -664,10 +627,7 @@ fn lower_op_params(node: Node<'_>, src: &str) -> Vec<OpParam> {
     let mut c = node.walk();
     for ch in node.children_by_field_name("parameter", &mut c) {
         match ch.kind() {
-            "identifier" => params.push(OpParam {
-                name: text_of(ch, src).to_string(),
-                arity: 0,
-            }),
+            "identifier" => params.push(OpParam { name: text_of(ch, src).to_string(), arity: 0 }),
             "operator_declaration" => {
                 if let Some(n) = ch.child_by_field_name("name") {
                     params.push(OpParam {
@@ -683,32 +643,21 @@ fn lower_op_params(node: Node<'_>, src: &str) -> Vec<OpParam> {
 }
 
 fn lower_op_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
-    let raw_name = node
-        .child_by_field_name("name")
-        .map(|n| text_of(n, src).to_string())
-        .unwrap_or_default();
+    let raw_name =
+        node.child_by_field_name("name").map(|n| text_of(n, src).to_string()).unwrap_or_default();
     let name = sanitize_custom_op_name(&raw_name);
     let params = lower_op_params(node, src);
     let body = node
         .child_by_field_name("definition")
         .map(|n| lower_expr(n, src))
         .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("empty def".into()), span_of(node)));
-    OpDef {
-        name,
-        params,
-        body,
-        is_local,
-        is_recursive: false,
-        span: span_of(node),
-    }
+    OpDef { name, params, body, is_local, is_recursive: false, span: span_of(node) }
 }
 
 /// `f[x \in S] == body` is equivalent to `f == [x \in S |-> body]`.
 fn lower_func_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
-    let name = node
-        .child_by_field_name("name")
-        .map(|n| text_of(n, src).to_string())
-        .unwrap_or_default();
+    let name =
+        node.child_by_field_name("name").map(|n| text_of(n, src).to_string()).unwrap_or_default();
     let mut bounds = Vec::new();
     let mut c = node.walk();
     for ch in node.named_children(&mut c) {
@@ -716,25 +665,12 @@ fn lower_func_def(node: Node<'_>, src: &str, is_local: bool) -> OpDef {
             bounds.push(lower_quant_bound(ch, src));
         }
     }
-    let body_expr = node
-        .child_by_field_name("definition")
-        .map(|n| lower_expr(n, src))
-        .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("empty func def".into()), span_of(node)));
-    let body = Expr::new(
-        ExprKind::FuncLit {
-            bounds,
-            body: Box::new(body_expr),
-        },
-        span_of(node),
-    );
-    OpDef {
-        name,
-        params: vec![],
-        body,
-        is_local,
-        is_recursive: false,
-        span: span_of(node),
-    }
+    let body_expr =
+        node.child_by_field_name("definition").map(|n| lower_expr(n, src)).unwrap_or_else(|| {
+            Expr::new(ExprKind::Unsupported("empty func def".into()), span_of(node))
+        });
+    let body = Expr::new(ExprKind::FuncLit { bounds, body: Box::new(body_expr) }, span_of(node));
+    OpDef { name, params: vec![], body, is_local, is_recursive: false, span: span_of(node) }
 }
 
 fn lower_module_def(node: Node<'_>, src: &str, is_local: bool) -> Option<InstanceDef> {
@@ -774,23 +710,14 @@ fn lower_instance(
             _ => {}
         }
     }
-    InstanceDef {
-        alias,
-        params,
-        module,
-        substitutions,
-        is_local,
-        span: span_of(node),
-    }
+    InstanceDef { alias, params, module, substitutions, is_local, span: span_of(node) }
 }
 
 fn find_last_expr_child<'a>(node: Node<'a>) -> Option<Node<'a>> {
     let mut c = node.walk();
     let mut last = None;
     for ch in node.named_children(&mut c) {
-        if !is_comment_or_line(ch.kind())
-            && !matches!(ch.kind(), "def_eq" | "identifier")
-        {
+        if !is_comment_or_line(ch.kind()) && !matches!(ch.kind(), "def_eq" | "identifier") {
             last = Some(ch);
         }
     }
@@ -815,10 +742,9 @@ fn lower_quant_bound(node: Node<'_>, src: &str) -> QuantBound {
             _ => {}
         }
     }
-    let domain = node
-        .child_by_field_name("set")
-        .map(|n| lower_expr(n, src))
-        .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing bound domain".into()), span_of(node)));
+    let domain = node.child_by_field_name("set").map(|n| lower_expr(n, src)).unwrap_or_else(|| {
+        Expr::new(ExprKind::Unsupported("missing bound domain".into()), span_of(node))
+    });
     QuantBound { pats, domain }
 }
 
@@ -888,10 +814,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         }
         "string" => {
             let raw = text_of(node, src);
-            let inner = raw
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(raw);
+            let inner = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw);
             Expr::new(ExprKind::Str(unescape_tla_str(inner)), sp)
         }
         "nat_number_set" => Expr::new(ExprKind::NatSet, sp),
@@ -1046,13 +969,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     args.push(lower_expr(ch, src));
                 }
             }
-            Expr::new(
-                ExprKind::Apply {
-                    callee: Box::new(callee),
-                    args,
-                },
-                sp,
-            )
+            Expr::new(ExprKind::Apply { callee: Box::new(callee), args }, sp)
         }
 
         "prefixed_op" => {
@@ -1063,17 +980,11 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     prefix.push(text_of(ch, src).trim_end_matches('!').to_string());
                 }
             }
-            let op = node
-                .child_by_field_name("op")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing prefixed op".into()), sp));
-            Expr::new(
-                ExprKind::ModuleRef {
-                    prefix,
-                    op: Box::new(op),
-                },
-                sp,
-            )
+            let op =
+                node.child_by_field_name("op").map(|n| lower_expr(n, src)).unwrap_or_else(|| {
+                    Expr::new(ExprKind::Unsupported("missing prefixed op".into()), sp)
+                });
+            Expr::new(ExprKind::ModuleRef { prefix, op: Box::new(op) }, sp)
         }
 
         "subexpression" => {
@@ -1102,14 +1013,9 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     _ => {}
                 }
             }
-            let op = nav.unwrap_or_else(|| Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp));
-            Expr::new(
-                ExprKind::ModuleRef {
-                    prefix,
-                    op: Box::new(op),
-                },
-                sp,
-            )
+            let op = nav
+                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp));
+            Expr::new(ExprKind::ModuleRef { prefix, op: Box::new(op) }, sp)
         }
 
         "bounded_quantification" => {
@@ -1124,18 +1030,11 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     bounds.push(lower_quant_bound(ch, src));
                 }
             }
-            let body = node
-                .child_by_field_name("expression")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing quant body".into()), sp));
-            Expr::new(
-                ExprKind::Quant {
-                    kind,
-                    bounds,
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            let body =
+                node.child_by_field_name("expression").map(|n| lower_expr(n, src)).unwrap_or_else(
+                    || Expr::new(ExprKind::Unsupported("missing quant body".into()), sp),
+                );
+            Expr::new(ExprKind::Quant { kind, bounds, body: Box::new(body) }, sp)
         }
 
         "unbounded_quantification" => {
@@ -1150,18 +1049,11 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     vars.push(text_of(ch, src).to_string());
                 }
             }
-            let body = node
-                .child_by_field_name("expression")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing quant body".into()), sp));
-            Expr::new(
-                ExprKind::UnboundedQuant {
-                    kind,
-                    vars,
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            let body =
+                node.child_by_field_name("expression").map(|n| lower_expr(n, src)).unwrap_or_else(
+                    || Expr::new(ExprKind::Unsupported("missing quant body".into()), sp),
+                );
+            Expr::new(ExprKind::UnboundedQuant { kind, vars, body: Box::new(body) }, sp)
         }
 
         "choose" => {
@@ -1179,18 +1071,11 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 None => BoundPat::Ident("_".to_string()),
             };
             let domain = node.child_by_field_name("set").map(|n| Box::new(lower_expr(n, src)));
-            let body = node
-                .child_by_field_name("expression")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing choose body".into()), sp));
-            Expr::new(
-                ExprKind::Choose {
-                    pat,
-                    domain,
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            let body =
+                node.child_by_field_name("expression").map(|n| lower_expr(n, src)).unwrap_or_else(
+                    || Expr::new(ExprKind::Unsupported("missing choose body".into()), sp),
+                );
+            Expr::new(ExprKind::Choose { pat, domain, body: Box::new(body) }, sp)
         }
 
         "if_then_else" => {
@@ -1253,13 +1138,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("expression")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing let body".into()), sp));
-            Expr::new(
-                ExprKind::Let {
-                    defs,
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            Expr::new(ExprKind::Let { defs, body: Box::new(body) }, sp)
         }
 
         "finite_set_literal" => {
@@ -1279,20 +1158,14 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                 .child_by_field_name("filter")
                 .map(|n| lower_expr(n, src))
                 .unwrap_or_else(|| Expr::new(ExprKind::Bool(true), sp));
-            Expr::new(
-                ExprKind::SetFilter {
-                    bound: Box::new(bound),
-                    filter: Box::new(filter),
-                },
-                sp,
-            )
+            Expr::new(ExprKind::SetFilter { bound: Box::new(bound), filter: Box::new(filter) }, sp)
         }
 
         "set_map" => {
-            let expr = node
-                .child_by_field_name("map")
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing set_map expr".into()), sp));
+            let expr =
+                node.child_by_field_name("map").map(|n| lower_expr(n, src)).unwrap_or_else(|| {
+                    Expr::new(ExprKind::Unsupported("missing set_map expr".into()), sp)
+                });
             let mut bounds = Vec::new();
             let mut c = node.walk();
             for ch in node.children_by_field_name("generator", &mut c) {
@@ -1300,13 +1173,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     bounds.push(lower_quant_bound(ch, src));
                 }
             }
-            Expr::new(
-                ExprKind::SetMap {
-                    expr: Box::new(expr),
-                    bounds,
-                },
-                sp,
-            )
+            Expr::new(ExprKind::SetMap { expr: Box::new(expr), bounds }, sp)
         }
 
         "function_literal" => {
@@ -1323,16 +1190,10 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     body_node = Some(ch);
                 }
             }
-            let body = body_node
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing func body".into()), sp));
-            Expr::new(
-                ExprKind::FuncLit {
-                    bounds,
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            let body = body_node.map(|n| lower_expr(n, src)).unwrap_or_else(|| {
+                Expr::new(ExprKind::Unsupported("missing func body".into()), sp)
+            });
+            Expr::new(ExprKind::FuncLit { bounds, body: Box::new(body) }, sp)
         }
 
         "set_of_functions" => {
@@ -1355,13 +1216,7 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
             if kids.len() >= 2 {
                 let base = lower_expr(kids[0], src);
                 let args = kids[1..].iter().map(|&k| lower_expr(k, src)).collect();
-                Expr::new(
-                    ExprKind::FuncApply {
-                        base: Box::new(base),
-                        args,
-                    },
-                    sp,
-                )
+                Expr::new(ExprKind::FuncApply { base: Box::new(base), args }, sp)
             } else {
                 Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp)
             }
@@ -1387,10 +1242,8 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
         "set_of_records" => {
             let mut fields = Vec::new();
             let mut c = node.walk();
-            let kids: Vec<_> = node
-                .named_children(&mut c)
-                .filter(|n| !is_comment_or_line(n.kind()))
-                .collect();
+            let kids: Vec<_> =
+                node.named_children(&mut c).filter(|n| !is_comment_or_line(n.kind())).collect();
             let mut i = 0;
             while i + 1 < kids.len() {
                 let fname = text_of(kids[i], src).to_string();
@@ -1421,7 +1274,9 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
             let base = node
                 .child_by_field_name("expr_to_update")
                 .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing except base".into()), sp));
+                .unwrap_or_else(|| {
+                    Expr::new(ExprKind::Unsupported("missing except base".into()), sp)
+                });
             let mut updates = Vec::new();
             let mut c = node.walk();
             for ch in node.named_children(&mut c) {
@@ -1442,7 +1297,9 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                                     }
                                     "except_update_record_field" => {
                                         if let Some(f) = expr_children(step).into_iter().next() {
-                                            path.push(ExceptStep::Field(text_of(f, src).to_string()));
+                                            path.push(ExceptStep::Field(
+                                                text_of(f, src).to_string(),
+                                            ));
                                         }
                                     }
                                     _ => {}
@@ -1454,18 +1311,15 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                         .child_by_field_name("new_val")
                         .map(|n| lower_expr(n, src))
                         .unwrap_or_else(|| {
-                            Expr::new(ExprKind::Unsupported("missing except val".into()), span_of(ch))
+                            Expr::new(
+                                ExprKind::Unsupported("missing except val".into()),
+                                span_of(ch),
+                            )
                         });
                     updates.push(ExceptUpdate { path, value: val });
                 }
             }
-            Expr::new(
-                ExprKind::Except {
-                    base: Box::new(base),
-                    updates,
-                },
-                sp,
-            )
+            Expr::new(ExprKind::Except { base: Box::new(base), updates }, sp)
         }
 
         "fairness" => {
@@ -1517,16 +1371,10 @@ fn lower_expr(node: Node<'_>, src: &str) -> Expr {
                     body_node = Some(ch);
                 }
             }
-            let body = body_node
-                .map(|n| lower_expr(n, src))
-                .unwrap_or_else(|| Expr::new(ExprKind::Unsupported("missing lambda body".into()), sp));
-            Expr::new(
-                ExprKind::Lambda {
-                    params,
-                    body: Box::new(body),
-                },
-                sp,
-            )
+            let body = body_node.map(|n| lower_expr(n, src)).unwrap_or_else(|| {
+                Expr::new(ExprKind::Unsupported("missing lambda body".into()), sp)
+            });
+            Expr::new(ExprKind::Lambda { params, body: Box::new(body) }, sp)
         }
 
         _ => Expr::new(ExprKind::Unsupported(text_of(node, src).into()), sp),

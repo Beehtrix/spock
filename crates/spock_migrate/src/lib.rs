@@ -55,10 +55,8 @@ pub fn migrate_file(
 
     let mut effective_opts = opts.clone();
     if effective_opts.source_name.is_none() {
-        effective_opts.source_name = tla_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(String::from);
+        effective_opts.source_name =
+            tla_path.file_name().and_then(|n| n.to_str()).map(String::from);
     }
 
     let env = infer::infer_module(&merged, &cfg);

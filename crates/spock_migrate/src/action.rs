@@ -50,11 +50,8 @@ pub struct SplitTagBucket {
 /// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
 pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
-    let mut out = SpecStructure {
-        init_op: cfg.init.clone(),
-        next_op: cfg.next.clone(),
-        fairness: vec![],
-    };
+    let mut out =
+        SpecStructure { init_op: cfg.init.clone(), next_op: cfg.next.clone(), fairness: vec![] };
 
     if let Some(spec_name) = &cfg.specification
         && let Some(def) = defs.get(spec_name.as_str())
@@ -114,11 +111,7 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                     binders: vec![],
                 });
             }
-            ExprKind::Quant {
-                kind: QuantKind::Forall,
-                bounds,
-                body,
-            } => {
+            ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => {
                 if let ExprKind::Fairness { strong, action, .. } = &body.kind {
                     out.fairness.push(FairnessSpec {
                         strong: *strong,
@@ -211,11 +204,7 @@ fn expr_has_unchanged(expr: &Expr) -> bool {
     }
 }
 
-fn collect_primed_or_unchanged(
-    expr: &Expr,
-    vars: &HashSet<&str>,
-    out: &mut HashSet<String>,
-) {
+fn collect_primed_or_unchanged(expr: &Expr, vars: &HashSet<&str>, out: &mut HashSet<String>) {
     match &expr.kind {
         ExprKind::Postfix(PostfixOp::Prime, inner) => {
             if let ExprKind::Ident(v) = &inner.kind
@@ -259,11 +248,7 @@ pub fn collect_unchanged_vars(expr: &Expr, vars: &HashSet<&str>, out: &mut HashS
 fn has_disj_or_exists_action(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::DisjList(_) | ExprKind::Infix(InfixOp::Or, _, _) => true,
-        ExprKind::Quant {
-            kind: QuantKind::Exists,
-            body,
-            ..
-        } => expr_has_prime(body),
+        ExprKind::Quant { kind: QuantKind::Exists, body, .. } => expr_has_prime(body),
         ExprKind::ConjList(xs) => xs.iter().any(has_disj_or_exists_action),
         ExprKind::Infix(InfixOp::And, a, b) => {
             has_disj_or_exists_action(a) || has_disj_or_exists_action(b)
@@ -291,11 +276,9 @@ pub fn expr_has_prime(expr: &Expr) -> bool {
         ExprKind::Choose { domain, body, .. } => {
             domain.as_deref().is_some_and(expr_has_prime) || expr_has_prime(body)
         }
-        ExprKind::If {
-            cond,
-            then_br,
-            else_br,
-        } => expr_has_prime(cond) || expr_has_prime(then_br) || expr_has_prime(else_br),
+        ExprKind::If { cond, then_br, else_br } => {
+            expr_has_prime(cond) || expr_has_prime(then_br) || expr_has_prime(else_br)
+        }
         ExprKind::Case { arms, other } => {
             arms.iter().any(|(a, b)| expr_has_prime(a) || expr_has_prime(b))
                 || other.as_deref().is_some_and(expr_has_prime)
@@ -354,9 +337,7 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
             ExprKind::TupleLit(xs.iter().map(|x| subst_expr(x, bindings)).collect())
         }
         ExprKind::RecordLit(fs) => ExprKind::RecordLit(
-            fs.iter()
-                .map(|(k, v)| (k.clone(), subst_expr(v, bindings)))
-                .collect(),
+            fs.iter().map(|(k, v)| (k.clone(), subst_expr(v, bindings))).collect(),
         ),
         ExprKind::FieldAccess(b, f) => {
             ExprKind::FieldAccess(Box::new(subst_expr(b, bindings)), f.clone())
@@ -384,11 +365,7 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
                 })
                 .collect(),
         },
-        ExprKind::If {
-            cond,
-            then_br,
-            else_br,
-        } => ExprKind::If {
+        ExprKind::If { cond, then_br, else_br } => ExprKind::If {
             cond: Box::new(subst_expr(cond, bindings)),
             then_br: Box::new(subst_expr(then_br, bindings)),
             else_br: Box::new(subst_expr(else_br, bindings)),
@@ -398,10 +375,8 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
             let new_bounds = bounds
                 .iter()
                 .map(|b| {
-                    let nb = QuantBound {
-                        pats: b.pats.clone(),
-                        domain: subst_expr(&b.domain, &inner),
-                    };
+                    let nb =
+                        QuantBound { pats: b.pats.clone(), domain: subst_expr(&b.domain, &inner) };
                     for p in &b.pats {
                         for n in p.names() {
                             inner.remove(n);
@@ -427,17 +402,12 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
                     nd
                 })
                 .collect();
-            ExprKind::Let {
-                defs: new_defs,
-                body: Box::new(subst_expr(body, &inner)),
-            }
+            ExprKind::Let { defs: new_defs, body: Box::new(subst_expr(body, &inner)) }
         }
         ExprKind::SetFilter { bound, filter } => {
             let mut inner = bindings.clone();
-            let nb = QuantBound {
-                pats: bound.pats.clone(),
-                domain: subst_expr(&bound.domain, &inner),
-            };
+            let nb =
+                QuantBound { pats: bound.pats.clone(), domain: subst_expr(&bound.domain, &inner) };
             for p in &bound.pats {
                 for n in p.names() {
                     inner.remove(n);
@@ -453,10 +423,8 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
             let new_bounds = bounds
                 .iter()
                 .map(|b| {
-                    let nb = QuantBound {
-                        pats: b.pats.clone(),
-                        domain: subst_expr(&b.domain, &inner),
-                    };
+                    let nb =
+                        QuantBound { pats: b.pats.clone(), domain: subst_expr(&b.domain, &inner) };
                     for p in &b.pats {
                         for n in p.names() {
                             inner.remove(n);
@@ -465,9 +433,62 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
                     nb
                 })
                 .collect();
-            ExprKind::SetMap {
-                expr: Box::new(subst_expr(e, &inner)),
-                bounds: new_bounds,
+            ExprKind::SetMap { expr: Box::new(subst_expr(e, &inner)), bounds: new_bounds }
+        }
+        ExprKind::FuncLit { bounds, body } => {
+            let mut inner = bindings.clone();
+            let new_bounds = bounds
+                .iter()
+                .map(|b| {
+                    let nb =
+                        QuantBound { pats: b.pats.clone(), domain: subst_expr(&b.domain, &inner) };
+                    for p in &b.pats {
+                        for n in p.names() {
+                            inner.remove(n);
+                        }
+                    }
+                    nb
+                })
+                .collect();
+            ExprKind::FuncLit { bounds: new_bounds, body: Box::new(subst_expr(body, &inner)) }
+        }
+        ExprKind::FuncSet { domain, codomain } => ExprKind::FuncSet {
+            domain: Box::new(subst_expr(domain, bindings)),
+            codomain: Box::new(subst_expr(codomain, bindings)),
+        },
+        ExprKind::RecordSet(fs) => ExprKind::RecordSet(
+            fs.iter()
+                .map(|(k, v)| (k.clone(), subst_expr(v, bindings)))
+                .collect(),
+        ),
+        ExprKind::Case { arms, other } => ExprKind::Case {
+            arms: arms
+                .iter()
+                .map(|(g, v)| (subst_expr(g, bindings), subst_expr(v, bindings)))
+                .collect(),
+            other: other.as_ref().map(|o| Box::new(subst_expr(o, bindings))),
+        },
+        ExprKind::Choose { pat, domain, body } => {
+            let mut inner = bindings.clone();
+            let new_dom = domain.as_ref().map(|d| Box::new(subst_expr(d, &inner)));
+            for n in pat.names() {
+                inner.remove(n);
+            }
+            ExprKind::Choose {
+                pat: pat.clone(),
+                domain: new_dom,
+                body: Box::new(subst_expr(body, &inner)),
+            }
+        }
+        ExprKind::UnboundedQuant { kind, vars, body } => {
+            let mut inner = bindings.clone();
+            for v in vars {
+                inner.remove(v);
+            }
+            ExprKind::UnboundedQuant {
+                kind: *kind,
+                vars: vars.clone(),
+                body: Box::new(subst_expr(body, &inner)),
             }
         }
         other => other.clone(),
@@ -619,11 +640,7 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
-        ExprKind::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
+        ExprKind::If { cond, then_br, else_br } => {
             free_idents(cond, out);
             free_idents(then_br, out);
             free_idents(else_br, out);
@@ -735,11 +752,7 @@ pub fn primed_refs(expr: &Expr, out: &mut HashSet<String>) {
                 primed_refs(a, out);
             }
         }
-        ExprKind::If {
-            cond,
-            then_br,
-            else_br,
-        } => {
+        ExprKind::If { cond, then_br, else_br } => {
             primed_refs(cond, out);
             primed_refs(then_br, out);
             primed_refs(else_br, out);
@@ -775,12 +788,10 @@ pub fn is_action_expr(expr: &Expr, env: &TypeEnv) -> bool {
         ExprKind::Apply { callee, .. } => {
             matches!(&callee.kind, ExprKind::Ident(n) if env.ops.get(n).is_some_and(|s| s.is_action))
         }
-        ExprKind::Quant {
-            kind: QuantKind::Exists,
-            body,
-            ..
-        } => is_action_expr(body, env),
-        ExprKind::DisjList(xs) | ExprKind::ConjList(xs) => xs.iter().any(|x| is_action_expr(x, env)),
+        ExprKind::Quant { kind: QuantKind::Exists, body, .. } => is_action_expr(body, env),
+        ExprKind::DisjList(xs) | ExprKind::ConjList(xs) => {
+            xs.iter().any(|x| is_action_expr(x, env))
+        }
         ExprKind::Infix(InfixOp::Or | InfixOp::And, a, b) => {
             is_action_expr(a, env) || is_action_expr(b, env)
         }

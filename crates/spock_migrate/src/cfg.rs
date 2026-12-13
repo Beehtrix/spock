@@ -94,9 +94,7 @@ fn strip_comments(src: &str) -> String {
                 chars.next();
                 depth -= 1;
             }
-            ('\\', Some('*')) if depth == 0 => {
-                while chars.next_if(|&ch| ch != '\n').is_some() {}
-            }
+            ('\\', Some('*')) if depth == 0 => while chars.next_if(|&ch| ch != '\n').is_some() {},
             _ if depth > 0 => {}
             _ => out.push(c),
         }
@@ -303,7 +301,11 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                     cfg.check_deadlock = Some(match v.to_uppercase().as_str() {
                         "TRUE" => true,
                         "FALSE" => false,
-                        _ => return Err(format!("expected TRUE/FALSE after CHECK_DEADLOCK, got {v}")),
+                        _ => {
+                            return Err(format!(
+                                "expected TRUE/FALSE after CHECK_DEADLOCK, got {v}"
+                            ));
+                        }
                     });
                     i += 1;
                 }
@@ -354,10 +356,26 @@ pub fn parse_cfg(src: &str) -> Result<TlcConfig, String> {
                     match toks.get(i) {
                         Some(Tok::Eq) => {
                             i += 1;
+                            let module = if matches!(toks.get(i), Some(Tok::LBracket)) {
+                                i += 1;
+                                let m = match toks.get(i) {
+                                    Some(Tok::Ident(ms)) => {
+                                        i += 1;
+                                        Some(ms.clone())
+                                    }
+                                    _ => None,
+                                };
+                                if matches!(toks.get(i), Some(Tok::RBracket)) {
+                                    i += 1;
+                                }
+                                m
+                            } else {
+                                None
+                            };
                             let val = parse_val(&toks, &mut i)?;
                             cfg.constants.push(ConstAssignment {
                                 name: cname,
-                                module: None,
+                                module,
                                 kind: AssignKind::Value(val),
                             });
                         }
