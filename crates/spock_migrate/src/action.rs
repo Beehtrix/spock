@@ -326,7 +326,67 @@ pub fn expr_has_prime(expr: &Expr) -> bool {
 }
 
 /// Substitute parameter bindings in an expression (used for inlining sub-actions like `Send(m)`).
+/// Capture-avoiding substitution of identifier bindings into an expression.
+/// If an inner binder (`Quant`, `SetFilter`, `SetMap`, `FuncLit`, `Choose`) binds a name that
+/// occurs free in any replacement expression, that binder is alpha-renamed before recursing so
+/// inlining an operator like `ReplicateCheckpointRequest(n)` into `[n \in Node |-> ...]` never
+/// captures the outer `n`!
 pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
+    if bindings.is_empty() {
+        return expr.clone();
+    }
+    let mut rhs_frees = HashSet::new();
+    for v in bindings.values() {
+        free_idents(v, &mut rhs_frees);
+    }
+    subst_expr_inner(expr, bindings, &rhs_frees)
+}
+
+fn alpha_rename_pat(
+    pat: &BoundPat,
+    inner: &mut HashMap<String, Expr>,
+    rhs_frees: &HashSet<String>,
+    sp: Span,
+) -> BoundPat {
+    match pat {
+        BoundPat::Ident(n) => {
+            if rhs_frees.contains(n) {
+                let mut fresh = format!("{n}_a");
+                while rhs_frees.contains(&fresh) || inner.contains_key(&fresh) {
+                    fresh.push('_');
+                }
+                inner.insert(n.clone(), Expr::new(ExprKind::Ident(fresh.clone()), sp));
+                BoundPat::Ident(fresh)
+            } else {
+                inner.remove(n);
+                BoundPat::Ident(n.clone())
+            }
+        }
+        BoundPat::Tuple(ps) => BoundPat::Tuple(
+            ps.iter()
+                .map(|n| {
+                    if rhs_frees.contains(n) {
+                        let mut fresh = format!("{n}_a");
+                        while rhs_frees.contains(&fresh) || inner.contains_key(&fresh) {
+                            fresh.push('_');
+                        }
+                        inner.insert(n.clone(), Expr::new(ExprKind::Ident(fresh.clone()), sp));
+                        fresh
+                    } else {
+                        inner.remove(n);
+                        n.clone()
+                    }
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn subst_expr_inner(
+    expr: &Expr,
+    bindings: &HashMap<String, Expr>,
+    rhs_frees: &HashSet<String>,
+) -> Expr {
     let sp = expr.span;
     let kind = match &expr.kind {
         ExprKind::Ident(n) => {
@@ -335,41 +395,47 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
             }
             ExprKind::Ident(n.clone())
         }
-        ExprKind::Prefix(op, e) => ExprKind::Prefix(*op, Box::new(subst_expr(e, bindings))),
-        ExprKind::Postfix(op, e) => ExprKind::Postfix(*op, Box::new(subst_expr(e, bindings))),
+        ExprKind::Prefix(op, e) => {
+            ExprKind::Prefix(*op, Box::new(subst_expr_inner(e, bindings, rhs_frees)))
+        }
+        ExprKind::Postfix(op, e) => {
+            ExprKind::Postfix(*op, Box::new(subst_expr_inner(e, bindings, rhs_frees)))
+        }
         ExprKind::Infix(op, a, b) => ExprKind::Infix(
             op.clone(),
-            Box::new(subst_expr(a, bindings)),
-            Box::new(subst_expr(b, bindings)),
+            Box::new(subst_expr_inner(a, bindings, rhs_frees)),
+            Box::new(subst_expr_inner(b, bindings, rhs_frees)),
         ),
-        ExprKind::ConjList(xs) => {
-            ExprKind::ConjList(xs.iter().map(|x| subst_expr(x, bindings)).collect())
-        }
-        ExprKind::DisjList(xs) => {
-            ExprKind::DisjList(xs.iter().map(|x| subst_expr(x, bindings)).collect())
-        }
+        ExprKind::ConjList(xs) => ExprKind::ConjList(
+            xs.iter().map(|x| subst_expr_inner(x, bindings, rhs_frees)).collect(),
+        ),
+        ExprKind::DisjList(xs) => ExprKind::DisjList(
+            xs.iter().map(|x| subst_expr_inner(x, bindings, rhs_frees)).collect(),
+        ),
         ExprKind::Apply { callee, args } => ExprKind::Apply {
-            callee: Box::new(subst_expr(callee, bindings)),
-            args: args.iter().map(|a| subst_expr(a, bindings)).collect(),
+            callee: Box::new(subst_expr_inner(callee, bindings, rhs_frees)),
+            args: args.iter().map(|a| subst_expr_inner(a, bindings, rhs_frees)).collect(),
         },
         ExprKind::SetLit(xs) => {
-            ExprKind::SetLit(xs.iter().map(|x| subst_expr(x, bindings)).collect())
+            ExprKind::SetLit(xs.iter().map(|x| subst_expr_inner(x, bindings, rhs_frees)).collect())
         }
-        ExprKind::TupleLit(xs) => {
-            ExprKind::TupleLit(xs.iter().map(|x| subst_expr(x, bindings)).collect())
-        }
+        ExprKind::TupleLit(xs) => ExprKind::TupleLit(
+            xs.iter().map(|x| subst_expr_inner(x, bindings, rhs_frees)).collect(),
+        ),
         ExprKind::RecordLit(fs) => ExprKind::RecordLit(
-            fs.iter().map(|(k, v)| (k.clone(), subst_expr(v, bindings))).collect(),
+            fs.iter()
+                .map(|(k, v)| (k.clone(), subst_expr_inner(v, bindings, rhs_frees)))
+                .collect(),
         ),
         ExprKind::FieldAccess(b, f) => {
-            ExprKind::FieldAccess(Box::new(subst_expr(b, bindings)), f.clone())
+            ExprKind::FieldAccess(Box::new(subst_expr_inner(b, bindings, rhs_frees)), f.clone())
         }
         ExprKind::FuncApply { base, args } => ExprKind::FuncApply {
-            base: Box::new(subst_expr(base, bindings)),
-            args: args.iter().map(|a| subst_expr(a, bindings)).collect(),
+            base: Box::new(subst_expr_inner(base, bindings, rhs_frees)),
+            args: args.iter().map(|a| subst_expr_inner(a, bindings, rhs_frees)).collect(),
         },
         ExprKind::Except { base, updates } => ExprKind::Except {
-            base: Box::new(subst_expr(base, bindings)),
+            base: Box::new(subst_expr_inner(base, bindings, rhs_frees)),
             updates: updates
                 .iter()
                 .map(|u| ExceptUpdate {
@@ -378,39 +444,44 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
                         .iter()
                         .map(|s| match s {
                             ExceptStep::Index(args) => ExceptStep::Index(
-                                args.iter().map(|a| subst_expr(a, bindings)).collect(),
+                                args.iter()
+                                    .map(|a| subst_expr_inner(a, bindings, rhs_frees))
+                                    .collect(),
                             ),
                             ExceptStep::Field(f) => ExceptStep::Field(f.clone()),
                         })
                         .collect(),
-                    value: subst_expr(&u.value, bindings),
+                    value: subst_expr_inner(&u.value, bindings, rhs_frees),
                 })
                 .collect(),
         },
         ExprKind::If { cond, then_br, else_br } => ExprKind::If {
-            cond: Box::new(subst_expr(cond, bindings)),
-            then_br: Box::new(subst_expr(then_br, bindings)),
-            else_br: Box::new(subst_expr(else_br, bindings)),
+            cond: Box::new(subst_expr_inner(cond, bindings, rhs_frees)),
+            then_br: Box::new(subst_expr_inner(then_br, bindings, rhs_frees)),
+            else_br: Box::new(subst_expr_inner(else_br, bindings, rhs_frees)),
         },
         ExprKind::Quant { kind, bounds, body } => {
             let mut inner = bindings.clone();
+            let mut inner_frees = rhs_frees.clone();
             let new_bounds = bounds
                 .iter()
                 .map(|b| {
-                    let nb =
-                        QuantBound { pats: b.pats.clone(), domain: subst_expr(&b.domain, &inner) };
-                    for p in &b.pats {
-                        for n in p.names() {
-                            inner.remove(n);
-                        }
+                    let dom = subst_expr_inner(&b.domain, &inner, &inner_frees);
+                    let pats = b
+                        .pats
+                        .iter()
+                        .map(|p| alpha_rename_pat(p, &mut inner, &inner_frees, sp))
+                        .collect();
+                    for v in inner.values() {
+                        free_idents(v, &mut inner_frees);
                     }
-                    nb
+                    QuantBound { pats, domain: dom }
                 })
                 .collect();
             ExprKind::Quant {
                 kind: *kind,
                 bounds: new_bounds,
-                body: Box::new(subst_expr(body, &inner)),
+                body: Box::new(subst_expr_inner(body, &inner, &inner_frees)),
             }
         }
         ExprKind::Let { defs, body } => {
@@ -419,85 +490,110 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
                 .iter()
                 .map(|d| {
                     let mut nd = d.clone();
-                    nd.body = subst_expr(&d.body, &inner);
+                    nd.body = subst_expr_inner(&d.body, &inner, rhs_frees);
                     inner.remove(&d.name);
                     nd
                 })
                 .collect();
-            ExprKind::Let { defs: new_defs, body: Box::new(subst_expr(body, &inner)) }
+            ExprKind::Let {
+                defs: new_defs,
+                body: Box::new(subst_expr_inner(body, &inner, rhs_frees)),
+            }
         }
         ExprKind::SetFilter { bound, filter } => {
             let mut inner = bindings.clone();
-            let nb =
-                QuantBound { pats: bound.pats.clone(), domain: subst_expr(&bound.domain, &inner) };
-            for p in &bound.pats {
-                for n in p.names() {
-                    inner.remove(n);
-                }
+            let mut inner_frees = rhs_frees.clone();
+            let dom = subst_expr_inner(&bound.domain, &inner, &inner_frees);
+            let pats = bound
+                .pats
+                .iter()
+                .map(|p| alpha_rename_pat(p, &mut inner, &inner_frees, sp))
+                .collect();
+            for v in inner.values() {
+                free_idents(v, &mut inner_frees);
             }
             ExprKind::SetFilter {
-                bound: Box::new(nb),
-                filter: Box::new(subst_expr(filter, &inner)),
+                bound: Box::new(QuantBound { pats, domain: dom }),
+                filter: Box::new(subst_expr_inner(filter, &inner, &inner_frees)),
             }
         }
         ExprKind::SetMap { expr: e, bounds } => {
             let mut inner = bindings.clone();
+            let mut inner_frees = rhs_frees.clone();
             let new_bounds = bounds
                 .iter()
                 .map(|b| {
-                    let nb =
-                        QuantBound { pats: b.pats.clone(), domain: subst_expr(&b.domain, &inner) };
-                    for p in &b.pats {
-                        for n in p.names() {
-                            inner.remove(n);
-                        }
+                    let dom = subst_expr_inner(&b.domain, &inner, &inner_frees);
+                    let pats = b
+                        .pats
+                        .iter()
+                        .map(|p| alpha_rename_pat(p, &mut inner, &inner_frees, sp))
+                        .collect();
+                    for v in inner.values() {
+                        free_idents(v, &mut inner_frees);
                     }
-                    nb
+                    QuantBound { pats, domain: dom }
                 })
                 .collect();
-            ExprKind::SetMap { expr: Box::new(subst_expr(e, &inner)), bounds: new_bounds }
+            ExprKind::SetMap {
+                expr: Box::new(subst_expr_inner(e, &inner, &inner_frees)),
+                bounds: new_bounds,
+            }
         }
         ExprKind::FuncLit { bounds, body } => {
             let mut inner = bindings.clone();
+            let mut inner_frees = rhs_frees.clone();
             let new_bounds = bounds
                 .iter()
                 .map(|b| {
-                    let nb =
-                        QuantBound { pats: b.pats.clone(), domain: subst_expr(&b.domain, &inner) };
-                    for p in &b.pats {
-                        for n in p.names() {
-                            inner.remove(n);
-                        }
+                    let dom = subst_expr_inner(&b.domain, &inner, &inner_frees);
+                    let pats = b
+                        .pats
+                        .iter()
+                        .map(|p| alpha_rename_pat(p, &mut inner, &inner_frees, sp))
+                        .collect();
+                    for v in inner.values() {
+                        free_idents(v, &mut inner_frees);
                     }
-                    nb
+                    QuantBound { pats, domain: dom }
                 })
                 .collect();
-            ExprKind::FuncLit { bounds: new_bounds, body: Box::new(subst_expr(body, &inner)) }
+            ExprKind::FuncLit {
+                bounds: new_bounds,
+                body: Box::new(subst_expr_inner(body, &inner, &inner_frees)),
+            }
         }
         ExprKind::FuncSet { domain, codomain } => ExprKind::FuncSet {
-            domain: Box::new(subst_expr(domain, bindings)),
-            codomain: Box::new(subst_expr(codomain, bindings)),
+            domain: Box::new(subst_expr_inner(domain, bindings, rhs_frees)),
+            codomain: Box::new(subst_expr_inner(codomain, bindings, rhs_frees)),
         },
         ExprKind::RecordSet(fs) => ExprKind::RecordSet(
-            fs.iter().map(|(k, v)| (k.clone(), subst_expr(v, bindings))).collect(),
+            fs.iter()
+                .map(|(k, v)| (k.clone(), subst_expr_inner(v, bindings, rhs_frees)))
+                .collect(),
         ),
         ExprKind::Case { arms, other } => ExprKind::Case {
             arms: arms
                 .iter()
-                .map(|(g, v)| (subst_expr(g, bindings), subst_expr(v, bindings)))
+                .map(|(g, v)| {
+                    (subst_expr_inner(g, bindings, rhs_frees), subst_expr_inner(v, bindings, rhs_frees))
+                })
                 .collect(),
-            other: other.as_ref().map(|o| Box::new(subst_expr(o, bindings))),
+            other: other.as_ref().map(|o| Box::new(subst_expr_inner(o, bindings, rhs_frees))),
         },
         ExprKind::Choose { pat, domain, body } => {
             let mut inner = bindings.clone();
-            let new_dom = domain.as_ref().map(|d| Box::new(subst_expr(d, &inner)));
-            for n in pat.names() {
-                inner.remove(n);
+            let mut inner_frees = rhs_frees.clone();
+            let new_dom =
+                domain.as_ref().map(|d| Box::new(subst_expr_inner(d, &inner, &inner_frees)));
+            let new_pat = alpha_rename_pat(pat, &mut inner, &inner_frees, sp);
+            for v in inner.values() {
+                free_idents(v, &mut inner_frees);
             }
             ExprKind::Choose {
-                pat: pat.clone(),
+                pat: new_pat,
                 domain: new_dom,
-                body: Box::new(subst_expr(body, &inner)),
+                body: Box::new(subst_expr_inner(body, &inner, &inner_frees)),
             }
         }
         ExprKind::UnboundedQuant { kind, vars, body } => {
@@ -508,18 +604,18 @@ pub fn subst_expr(expr: &Expr, bindings: &HashMap<String, Expr>) -> Expr {
             ExprKind::UnboundedQuant {
                 kind: *kind,
                 vars: vars.clone(),
-                body: Box::new(subst_expr(body, &inner)),
+                body: Box::new(subst_expr_inner(body, &inner, rhs_frees)),
             }
         }
         ExprKind::Stutter { no_stutter, action, vars } => ExprKind::Stutter {
             no_stutter: *no_stutter,
-            action: Box::new(subst_expr(action, bindings)),
-            vars: Box::new(subst_expr(vars, bindings)),
+            action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
+            vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
         },
         ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
             strong: *strong,
-            vars: Box::new(subst_expr(vars, bindings)),
-            action: Box::new(subst_expr(action, bindings)),
+            vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
+            action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
         },
         other => other.clone(),
     };

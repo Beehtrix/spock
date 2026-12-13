@@ -455,6 +455,17 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             );
         }
     }
+    // Empty-tuple sentinels like `NotAnEdge == <<>>` unioned with tuple sets (`Edges \cup {NotAnEdge}`).
+    for def in &module.defs {
+        if def.params.is_empty()
+            && matches!(&def.body.kind, ExprKind::TupleLit(xs) if xs.is_empty())
+            && (def.name.starts_with("NotA") || def.name.starts_with("NoEdge"))
+        {
+            env.sentinels
+                .entry(def.name.clone())
+                .or_insert(SentinelInfo { tla_name: def.name.clone(), base_ty: solver.fresh() });
+        }
+    }
     for assign in &cfg.constants {
         if let AssignKind::Value(CfgVal::ModelValue(mv)) = &assign.kind
             && mv.eq_ignore_ascii_case(&assign.name)
@@ -468,6 +479,13 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
                     | "NoVal"
                     | "NoValue"
                     | "NoNode"
+                    | "NoPrnt"
+                    | "NoParent"
+                    | "NoColor"
+                    | "NoMessage"
+                    | "NoLeader"
+                    | "defaultInitValue"
+                    | "DefaultInitValue"
                     | "NULL"
                     | "Null"
                     | "UNDEFINED"
@@ -477,6 +495,16 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             env.sentinels
                 .entry(assign.name.clone())
                 .or_insert(SentinelInfo { tla_name: assign.name.clone(), base_ty: solver.fresh() });
+        }
+    }
+    // PlusCal declares `CONSTANT defaultInitValue` without listing it in `.cfg` (TLC synthesizes a model value).
+    for c in &module.constants {
+        if c.name == "defaultInitValue"
+            && !cfg.constants.iter().any(|a| a.name == "defaultInitValue")
+        {
+            env.sentinels
+                .entry(c.name.clone())
+                .or_insert(SentinelInfo { tla_name: c.name.clone(), base_ty: solver.fresh() });
         }
     }
 
@@ -489,7 +517,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
 
     // 3b. Merge disjoint atom sets that are unioned in the spec (e.g., `Cannibals \cup Missionaries`
     //     -> unified `type Person;` + `const CANNIBALS: Set<Person>`, `const MISSIONARIES: Set<Person>`).
-    merge_unioned_atom_types(module, &mut env);
+    merge_unioned_atom_types(module, cfg, &mut env);
 
     // 4. Discover named set definitions (`Node == 0..N-1`, `Color == {"white","black"}`,
     //    `Message == [type: ...] \cup ...`, `Ballot == Nat` overridden by `0..MCMaxBallot`).
@@ -506,16 +534,31 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     }
 
     // 7. Seed from `TypeOK` / `TypeInv` / `TypeInvariant` (and `Init` if used as an INVARIANT like HourClock's HCini).
+    //    Run `.cfg`-listed invariants FIRST so extended type invariants (like `ACP_NB`'s `TypeInvNB`
+    //    adding a `forward` field to `Participant`) define the struct before any inherited base `TypeInv`,
+    //    while still letting `INSTANCE`d module `TypeOK`s (like `VoucherLifeCycle`'s `VLC!TypeOK`) contribute.
+    let mut type_inv_defs: Vec<&OpDef> = Vec::new();
     for def in &module.defs {
         if def.params.is_empty()
+            && cfg.invariants.contains(&def.name)
             && (is_type_invariant_name(&def.name)
-                || (cfg.invariants.contains(&def.name)
-                    && (cfg.init.as_deref() == Some(&def.name)
-                        || def.name.ends_with("ini")
-                        || def.name.ends_with("Init"))))
+                || cfg.init.as_deref() == Some(&def.name)
+                || def.name.ends_with("ini")
+                || def.name.ends_with("Init"))
         {
-            extract_typeok_constraints(&def.body, &defs_by_name, &var_set, &mut env, &mut solver);
+            type_inv_defs.push(def);
         }
+    }
+    for def in module.defs.iter().rev() {
+        if def.params.is_empty()
+            && !cfg.invariants.contains(&def.name)
+            && is_type_invariant_name(&def.name)
+        {
+            type_inv_defs.push(def);
+        }
+    }
+    for def in type_inv_defs {
+        extract_typeok_constraints(&def.body, &defs_by_name, &var_set, &mut env, &mut solver);
     }
 
     // 8. Initialize operator signatures and detect action/temporal/state-usage classification.
@@ -732,6 +775,8 @@ pub fn is_type_invariant_name(name: &str) -> bool {
     low == "typeok"
         || low == "typeinv"
         || low == "typeinvariant"
+        || low.starts_with("typeinv")
+        || low.starts_with("typeok")
         || low.ends_with("typeok")
         || low.ends_with("typeinv")
         || low.ends_with("typeinvariant")
@@ -858,7 +903,7 @@ fn classify_constants(
                         handled.insert(a.name.clone());
                         continue;
                     }
-                    if let Some(strs) = extract_string_set(&def.body) {
+                    if let Some(strs) = extract_string_set(&def.body, defs_by_name) {
                         let ename = to_pascal(&a.name);
                         let variants: Vec<(String, String)> = strs
                             .into_iter()
@@ -1025,7 +1070,11 @@ fn render_simple_tla_const(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &Ty
         ExprKind::TupleLit(items) => {
             let inner: Vec<_> =
                 items.iter().map(|e| render_simple_tla_const(e, defs, env)).collect();
-            format!("[{}]", inner.join(", "))
+            if items.len() >= 2 {
+                format!("({})", inner.join(", "))
+            } else {
+                format!("[{}]", inner.join(", "))
+            }
         }
         ExprKind::Infix(InfixOp::MapTo, _, _) | ExprKind::Infix(InfixOp::FuncOverride, _, _) => {
             let mut entries = Vec::new();
@@ -1201,7 +1250,11 @@ fn discover_named_types(
     env: &mut TypeEnv,
     solver: &mut Solver,
 ) {
-    // First pass: ranges and closed string sets (enums).
+    // First pass: ranges and closed string sets (enums), merging overlapping string sets into a
+    // single unified unit Enum (e.g. `Direction = {"Up","Down"}` and
+    // `ElevatorDirectionState = {"Up","Down","Stationary"}` -> one enum `ElevatorDirectionState`,
+    // with strict-subset defs remaining normal `fn`s returning `Set<ElevatorDirectionState>`!).
+    let mut string_set_defs: Vec<(String, Vec<String>)> = Vec::new();
     for def in &module.defs {
         if !def.params.is_empty()
             || def.name.starts_with("MC")
@@ -1210,23 +1263,8 @@ fn discover_named_types(
         {
             continue;
         }
-        // Closed set of string literals -> unit Enum (reusing an existing identical enum if present)!
-        if let Some(strs) = extract_string_set(&def.body) {
-            let key_set: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
-            let existing_enum = env.enums.iter().find_map(|(ename, edef)| {
-                let existing: BTreeSet<&str> =
-                    edef.variants.iter().map(|(s, _)| s.as_str()).collect();
-                (existing == key_set).then(|| ename.clone())
-            });
-            let ename = if let Some(ex) = existing_enum {
-                ex
-            } else {
-                let en = to_pascal(&def.name);
-                let variants = strs.into_iter().map(|s| (s.clone(), to_variant_name(&s))).collect();
-                env.enums.insert(en.clone(), EnumDef { name: en.clone(), variants });
-                en
-            };
-            env.set_def_types.insert(def.name.clone(), Ty::Enum(ename));
+        if let Some(strs) = extract_string_set(&def.body, defs_by_name) {
+            string_set_defs.push((def.name.clone(), strs));
             continue;
         }
         // Range expression: `0 .. N - 1` -> `type Node = 0..N;`, `1..2` -> `type ProcSet = 1..=2;`
@@ -1236,16 +1274,75 @@ fn discover_named_types(
             env.set_def_types.insert(def.name.clone(), Ty::Alias(alias));
             continue;
         }
-        // `Ballot == Nat` (if not overridden by cfg) -> `type Ballot = Nat;`
-        if matches!(def.body.kind, ExprKind::NatSet) {
+        // `Ballot == Nat` (if not overridden by cfg — e.g. `Ballot = {0, 1, 2}` in VoteProof) -> `type Ballot = Nat;`
+        if matches!(def.body.kind, ExprKind::NatSet)
+            && !env.consts.contains_key(&def.name)
+            && !env.cfg_overrides.contains_key(&def.name)
+        {
             let alias = to_pascal(&def.name);
             env.aliases.insert(alias.clone(), Ty::Nat);
             env.set_def_types.insert(def.name.clone(), Ty::Alias(alias));
             continue;
         }
     }
+    // Union-find overlapping string-set definitions.
+    let mut ss_groups: Vec<Vec<usize>> = Vec::new();
+    for (idx, (_, strs)) in string_set_defs.iter().enumerate() {
+        let sset: HashSet<&str> = strs.iter().map(String::as_str).collect();
+        let mut overlapping = Vec::new();
+        for (gi, g) in ss_groups.iter().enumerate() {
+            if g.iter().any(|&j| string_set_defs[j].1.iter().any(|x| sset.contains(x.as_str()))) {
+                overlapping.push(gi);
+            }
+        }
+        if overlapping.is_empty() {
+            ss_groups.push(vec![idx]);
+        } else {
+            let first = overlapping[0];
+            ss_groups[first].push(idx);
+            for &gi in overlapping.iter().skip(1).rev() {
+                let other = ss_groups.remove(gi);
+                ss_groups[first].extend(other);
+            }
+        }
+    }
+    for group in ss_groups {
+        // Pick the largest string set in the component to name the unified Enum.
+        let rep = *group.iter().max_by_key(|&&i| string_set_defs[i].1.len()).unwrap();
+        let mut all_strs: Vec<String> = Vec::new();
+        for &i in &group {
+            for s in &string_set_defs[i].1 {
+                if !all_strs.contains(s) {
+                    all_strs.push(s.clone());
+                }
+            }
+        }
+        let full_set: BTreeSet<&str> = all_strs.iter().map(String::as_str).collect();
+        let existing_enum = env.enums.iter().find_map(|(ename, edef)| {
+            let existing: BTreeSet<&str> = edef.variants.iter().map(|(s, _)| s.as_str()).collect();
+            (existing == full_set).then(|| ename.clone())
+        });
+        let ename = if let Some(ex) = existing_enum {
+            ex
+        } else {
+            let en = to_pascal(&string_set_defs[rep].0);
+            let variants =
+                all_strs.iter().map(|s| (s.clone(), to_variant_name(s))).collect();
+            env.enums.insert(en.clone(), EnumDef { name: en.clone(), variants });
+            en
+        };
+        for &i in &group {
+            let dset: BTreeSet<&str> =
+                string_set_defs[i].1.iter().map(String::as_str).collect();
+            if dset == full_set {
+                env.set_def_types.insert(string_set_defs[i].0.clone(), Ty::Enum(ename.clone()));
+            }
+        }
+    }
 
-    // Second pass: record sets (`Struct`) and unions of record sets (`TaggedEnum`).
+    // Second pass (2a): unions of record sets (`TaggedEnum`), including named `RecordSet` arms
+    // (like `Messages == P1aMessage \cup P1bMessage \cup ...`).
+    let mut tagged_arm_defs: HashSet<String> = HashSet::new();
     for def in &module.defs {
         if !def.params.is_empty()
             || def.name.starts_with("MC")
@@ -1253,18 +1350,48 @@ fn discover_named_types(
         {
             continue;
         }
-        // Union of record sets with shared discriminant field -> TaggedEnum!
-        let arms = flatten_cup(&def.body);
-        if arms.len() >= 2
-            && arms.iter().all(|e| matches!(e.kind, ExprKind::RecordSet(_)))
-            && let Some(te) = try_build_tagged_enum(&def.name, &arms, defs_by_name, env, solver)
+        let raw_arms = flatten_cup(&def.body);
+        if raw_arms.len() < 2 {
+            continue;
+        }
+        let mut arm_names = Vec::new();
+        let resolved_arms: Vec<&Expr> = raw_arms
+            .iter()
+            .map(|e| match &e.kind {
+                ExprKind::Ident(n) => {
+                    if let Some(d) = defs_by_name.get(n.as_str())
+                        && d.params.is_empty()
+                        && matches!(d.body.kind, ExprKind::RecordSet(_))
+                    {
+                        arm_names.push(n.clone());
+                        &d.body
+                    } else {
+                        *e
+                    }
+                }
+                _ => *e,
+            })
+            .collect();
+        if resolved_arms.iter().all(|e| matches!(e.kind, ExprKind::RecordSet(_)))
+            && let Some(te) =
+                try_build_tagged_enum(&def.name, &resolved_arms, defs_by_name, env, solver)
         {
             let name = te.name.clone();
             env.tagged_enums.insert(name.clone(), te);
             env.set_def_types.insert(def.name.clone(), Ty::TaggedEnum(name));
+            tagged_arm_defs.extend(arm_names);
+        }
+    }
+
+    // Second pass (2b): standalone single RecordSet -> Struct (skipping defs that became TaggedEnum arms).
+    for def in &module.defs {
+        if !def.params.is_empty()
+            || def.name.starts_with("MC")
+            || env.set_def_types.contains_key(&def.name)
+            || tagged_arm_defs.contains(&def.name)
+        {
             continue;
         }
-        // Single RecordSet -> Struct!
         if let ExprKind::RecordSet(fields) = &def.body.kind {
             let sname = to_pascal(&def.name);
             let mut sfields = Vec::new();
@@ -1294,26 +1421,45 @@ fn try_range_type(expr: &Expr, defs: &HashMap<String, &OpDef>, env: &TypeEnv) ->
     None
 }
 
-fn extract_string_set(expr: &Expr) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for arm in flatten_cup(expr) {
-        let ExprKind::SetLit(items) = &arm.kind else {
-            return None;
-        };
-        if items.is_empty() {
-            return None;
-        }
-        for it in items {
-            if let ExprKind::Str(s) = &it.kind {
-                if !out.contains(s) {
-                    out.push(s.clone());
+fn extract_string_set(expr: &Expr, defs: &HashMap<String, &OpDef>) -> Option<Vec<String>> {
+    fn rec(
+        expr: &Expr,
+        defs: &HashMap<String, &OpDef>,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) -> bool {
+        for arm in flatten_cup(expr) {
+            match &arm.kind {
+                ExprKind::SetLit(items) if !items.is_empty() => {
+                    for it in items {
+                        if let ExprKind::Str(s) = &it.kind {
+                            if !out.contains(s) {
+                                out.push(s.clone());
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
                 }
-            } else {
-                return None;
+                ExprKind::Ident(n) => {
+                    if !seen.insert(n.clone()) {
+                        return false;
+                    }
+                    let Some(d) = defs.get(n.as_str()) else {
+                        return false;
+                    };
+                    if !d.params.is_empty() || !rec(&d.body, defs, seen, out) {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
         }
+        !out.is_empty()
     }
-    if out.is_empty() { None } else { Some(out) }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if rec(expr, defs, &mut seen, &mut out) { Some(out) } else { None }
 }
 
 fn flatten_cup(expr: &Expr) -> Vec<&Expr> {
@@ -1348,7 +1494,7 @@ fn try_build_tagged_enum(
                 return None;
             };
             let (_, fset) = fs.iter().find(|(k, _)| k == fname)?;
-            let tags = extract_string_set(fset)?;
+            let tags = extract_string_set(fset, defs)?;
             let mut payload_keys: Vec<String> =
                 fs.iter().filter(|(k, _)| k != fname).map(|(k, _)| k.clone()).collect();
             payload_keys.sort();
@@ -1366,7 +1512,7 @@ fn try_build_tagged_enum(
     for arm in arms {
         if let ExprKind::RecordSet(fs) = &arm.kind
             && let Some((_, tag_set)) = fs.iter().find(|(k, _)| k == &candidate_tag)
-            && let Some(tags) = extract_string_set(tag_set)
+            && let Some(tags) = extract_string_set(tag_set, defs)
         {
             for t in tags {
                 *tag_arm_counts.entry(t).or_default() += 1;
@@ -1381,7 +1527,7 @@ fn try_build_tagged_enum(
             continue;
         };
         let (_, tag_set) = fs.iter().find(|(k, _)| k == &candidate_tag)?;
-        let tags = extract_string_set(tag_set)?;
+        let tags = extract_string_set(tag_set, defs)?;
         let mut payload = Vec::new();
         for (fname, fset) in fs {
             if fname == &candidate_tag {
@@ -1493,7 +1639,7 @@ fn type_from_set_expr(
             solver.fresh()
         }
         ExprKind::SetLit(items) => {
-            if let Some(strs) = extract_string_set(expr) {
+            if let Some(strs) = extract_string_set(expr, defs) {
                 // Reuse existing enum with identical or smallest-superset string set if one exists!
                 let key_set: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
                 let mut best_sup: Option<(String, usize)> = None;
@@ -1511,6 +1657,25 @@ fn type_from_set_expr(
                     }
                 }
                 if let Some((ename, _)) = best_sup {
+                    return Ty::Enum(ename);
+                }
+                // If an existing enum is a strict subset of `strs` (e.g. `Direction = {"Up","Down"}`
+                // followed by `{"Up","Down","Stationary"}`), expand it in-place rather than creating
+                // a conflicting second enum!
+                let sub_enum = env.enums.iter().find_map(|(ename, edef)| {
+                    (!edef.variants.is_empty()
+                        && edef.variants.iter().all(|(s, _)| strs.contains(s)))
+                    .then(|| ename.clone())
+                });
+                if let Some(ename) = sub_enum {
+                    if let Some(edef) = env.enums.get_mut(&ename) {
+                        for s in strs {
+                            if !edef.variants.iter().any(|(existing, _)| existing == &s) {
+                                let v = to_variant_name(&s);
+                                edef.variants.push((s, v));
+                            }
+                        }
+                    }
                     return Ty::Enum(ename);
                 }
                 let ename = to_pascal(hint_name);
@@ -1939,6 +2104,55 @@ fn infer_expr(
                             solver.unify(&arg_tys[0], &Ty::Seq(Box::new(e)));
                         }
                         return Ty::Int;
+                    }
+                    "RandomElement" | "Max" | "Min" if arg_tys.len() == 1 => {
+                        let e = solver.fresh();
+                        let s = solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
+                        return match solver.resolve(&s) {
+                            Ty::Set(inner) => *inner,
+                            _ => solver.resolve(&e),
+                        };
+                    }
+                    "IsIrreflexive" | "IsReflexive" | "IsSymmetric" | "IsTransitive"
+                    | "IsConnected"
+                        if arg_tys.len() == 2 =>
+                    {
+                        let e = solver.fresh();
+                        let s = solver.unify(&arg_tys[1], &Ty::Set(Box::new(e.clone())));
+                        let elem = match solver.resolve(&s) {
+                            Ty::Set(inner) => *inner,
+                            _ => solver.resolve(&e),
+                        };
+                        let rel_ty = Ty::Map(
+                            Box::new(Ty::Tuple(vec![elem.clone(), elem])),
+                            Box::new(Ty::Bool),
+                        );
+                        solver.unify(&arg_tys[0], &rel_ty);
+                        return Ty::Bool;
+                    }
+                    "LongestCommonPrefix" if arg_tys.len() == 1 => {
+                        let e = solver.fresh();
+                        let s = solver.unify(
+                            &arg_tys[0],
+                            &Ty::Set(Box::new(Ty::Seq(Box::new(e.clone())))),
+                        );
+                        return match solver.resolve(&s) {
+                            Ty::Set(inner) => *inner,
+                            _ => Ty::Seq(Box::new(solver.resolve(&e))),
+                        };
+                    }
+                    "TransitiveClosure" if arg_tys.len() == 2 => {
+                        let e = solver.fresh();
+                        let s = solver.unify(&arg_tys[1], &Ty::Set(Box::new(e.clone())));
+                        let elem = match solver.resolve(&s) {
+                            Ty::Set(inner) => *inner,
+                            _ => solver.resolve(&e),
+                        };
+                        let rel_ty = Ty::Map(
+                            Box::new(Ty::Tuple(vec![elem.clone(), elem])),
+                            Box::new(Ty::Bool),
+                        );
+                        return solver.unify(&arg_tys[0], &rel_ty);
                     }
                     "Head" if arg_tys.len() == 1 => {
                         let e = solver.fresh();
@@ -2748,9 +2962,63 @@ pub fn resolve_subexpr_ref<'a>(
 /// `yes = yes, no = no, commit = commit, ...` in `ACP_*`, or `Other = other` in `NODE \cup {Other}`
 /// in `MCGermanCMPWithMutex`) into typed Spock `AtomType`s.
 fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeEnv) {
-    let mut bare_mvs: HashMap<String, String> = HashMap::new(); // tla_name -> mv_ident
+    // 0. If a `.cfg` constant is `Leader = Leader` (or `Leader = L`) and its model value is ALREADY
+    //    a member of an existing `AtomType` (e.g. `Procs <- MCProcs` where `MCProcs == {Leader, P1, P2, P3}`),
+    //    always declare a spec-visible `const LEADER: Procs = leader_atom;` (since Spock specs cannot
+    //    name model atoms directly!) and rename the atom if it clashes with the const name.
+    let mut handled_mvs: HashSet<String> = HashSet::new();
     for a in &cfg.constants {
         if a.module.is_some() || env.sentinels.contains_key(&a.name) {
+            continue;
+        }
+        if let AssignKind::Value(CfgVal::ModelValue(mv)) = &a.kind {
+            let t = mv.trim();
+            if let Some(atom_ty) = env.atom_members.get(t).cloned() {
+                handled_mvs.insert(a.name.clone());
+                let spock_const = to_const_name(&a.name);
+                let atom_ident = if spock_const == t
+                    || t.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    let fresh = format!("{}_atom", t.to_lowercase());
+                    if let Some(info) = env.atom_types.values_mut().find(|i| i.spock_name == atom_ty)
+                    {
+                        for m in &mut info.model_atoms {
+                            if m == t {
+                                *m = fresh.clone();
+                            }
+                        }
+                    }
+                    env.atom_members.remove(t);
+                    env.atom_members.insert(fresh.clone(), atom_ty.clone());
+                    for ci in env.consts.values_mut() {
+                        if let Some(cmv) = &mut ci.model_value {
+                            *cmv = replace_ident_token(cmv, t, &fresh);
+                        }
+                    }
+                    fresh
+                } else {
+                    t.to_string()
+                };
+                env.consts.insert(
+                    a.name.clone(),
+                    ConstInfo {
+                        tla_name: a.name.clone(),
+                        spock_name: spock_const,
+                        ty: Ty::Atom(atom_ty),
+                        derived_expr: None,
+                        model_value: Some(atom_ident),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut bare_mvs: HashMap<String, String> = HashMap::new(); // tla_name -> mv_ident
+    for a in &cfg.constants {
+        if a.module.is_some()
+            || env.sentinels.contains_key(&a.name)
+            || handled_mvs.contains(&a.name)
+        {
             continue;
         }
         if let AssignKind::Value(CfgVal::ModelValue(mv)) = &a.kind {
@@ -2767,7 +3035,10 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
         }
     }
     for (tla_name, ci) in &env.consts {
-        if env.sentinels.contains_key(tla_name) || bare_mvs.contains_key(tla_name) {
+        if env.sentinels.contains_key(tla_name)
+            || handled_mvs.contains(tla_name)
+            || bare_mvs.contains_key(tla_name)
+        {
             continue;
         }
         if let Some(mv) = &ci.model_value {
@@ -2946,15 +3217,26 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
         for ex in &extras {
             attached_mvs.insert(ex.clone());
             if let Some(mv) = bare_mvs.get(ex) {
-                if !all_atoms.contains(mv) {
-                    all_atoms.push(mv.clone());
+                let spock_const = to_const_name(ex);
+                let atom_ident = if spock_const == *mv {
+                    format!("{}_atom", mv.to_lowercase())
+                } else {
+                    mv.clone()
+                };
+                if !all_atoms.contains(&atom_ident) {
+                    all_atoms.push(atom_ident.clone());
                 }
-                env.atom_members.insert(mv.clone(), unified_name.clone());
-                if ex == mv {
-                    env.consts.remove(ex);
-                } else if let Some(ci) = env.consts.get_mut(ex) {
-                    ci.ty = Ty::Atom(unified_name.clone());
-                }
+                env.atom_members.insert(atom_ident.clone(), unified_name.clone());
+                env.consts.insert(
+                    ex.clone(),
+                    ConstInfo {
+                        tla_name: ex.clone(),
+                        spock_name: spock_const,
+                        ty: Ty::Atom(unified_name.clone()),
+                        derived_expr: None,
+                        model_value: Some(atom_ident),
+                    },
+                );
             }
         }
         for a in &orig_info.model_atoms {
@@ -2976,10 +3258,15 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
             unified_name.clone(),
             AtomTypeInfo {
                 tla_name: unified_name.clone(),
-                spock_name: unified_name,
+                spock_name: unified_name.clone(),
                 model_atoms: all_atoms,
             },
         );
+        for si in env.sentinels.values_mut() {
+            if matches!(&si.base_ty, Ty::Atom(n) if n == &orig_info.spock_name || n == &atom_tla) {
+                si.base_ty = Ty::Atom(unified_name.clone());
+            }
+        }
     }
 
     // 2. Union-find overlapping bare-MV sets (excluding already attached MVs).
@@ -3078,7 +3365,7 @@ fn collect_bare_model_value_atoms(module: &TlaModule, cfg: &TlcConfig, env: &mut
     }
 }
 
-fn merge_unioned_atom_types(module: &TlaModule, env: &mut TypeEnv) {
+fn merge_unioned_atom_types(module: &TlaModule, cfg: &TlcConfig, env: &mut TypeEnv) {
     if env.atom_types.len() < 2 {
         return;
     }
@@ -3088,6 +3375,32 @@ fn merge_unioned_atom_types(module: &TlaModule, env: &mut TypeEnv) {
     }
     for a in &module.assumes {
         find_atom_unions(&a.expr, env, &mut pairs);
+    }
+    // Also detect `.cfg` set literals that mix atoms from different atom types
+    // (e.g. SlushProtocol's `HostMapping = {{n1, l1, q1}, {n2, l2, q2}, {n3, l3, q3}}`).
+    fn collect_cfg_atom_mixes(v: &CfgVal, env: &TypeEnv, out: &mut Vec<(String, String)>) {
+        if let CfgVal::Set(items) = v {
+            let mut atom_tlas: Vec<String> = Vec::new();
+            for it in items {
+                if let CfgVal::ModelValue(mv) = it
+                    && let Some(spock_ty) = env.atom_members.get(mv)
+                    && let Some((tla_name, _)) =
+                        env.atom_types.iter().find(|(_, info)| info.spock_name == *spock_ty)
+                    && !atom_tlas.contains(tla_name)
+                {
+                    atom_tlas.push(tla_name.clone());
+                }
+                collect_cfg_atom_mixes(it, env, out);
+            }
+            for w in atom_tlas.windows(2) {
+                out.push((w[0].clone(), w[1].clone()));
+            }
+        }
+    }
+    for a in &cfg.constants {
+        if let AssignKind::Value(v) = &a.kind {
+            collect_cfg_atom_mixes(v, env, &mut pairs);
+        }
     }
     if pairs.is_empty() {
         return;
@@ -3160,12 +3473,19 @@ fn merge_unioned_atom_types(module: &TlaModule, env: &mut TypeEnv) {
 fn find_atom_unions(expr: &Expr, env: &TypeEnv, out: &mut Vec<(String, String)>) {
     match &expr.kind {
         ExprKind::Infix(InfixOp::Cup, lhs, rhs) => {
-            if let (ExprKind::Ident(a), ExprKind::Ident(b)) = (&lhs.kind, &rhs.kind)
-                && a != b
-                && env.atom_types.contains_key(a)
-                && env.atom_types.contains_key(b)
-            {
-                out.push((a.clone(), b.clone()));
+            // Handle n-way chained unions `A \cup B \cup C`!
+            let parts = flatten_cup(expr);
+            let mut atom_names: Vec<String> = Vec::new();
+            for p in &parts {
+                if let ExprKind::Ident(n) = &p.kind
+                    && env.atom_types.contains_key(n)
+                    && !atom_names.contains(n)
+                {
+                    atom_names.push(n.clone());
+                }
+            }
+            for w in atom_names.windows(2) {
+                out.push((w[0].clone(), w[1].clone()));
             }
             find_atom_unions(lhs, env, out);
             find_atom_unions(rhs, env, out);
@@ -3375,4 +3695,27 @@ pub fn escape_spock_keyword(s: &str) -> String {
         "init" => "init_v".into(),
         _ => s.to_string(),
     }
+}
+
+fn replace_ident_token(haystack: &str, old: &str, new: &str) -> String {
+    let bytes = haystack.as_bytes();
+    let old_b = old.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(old_b) {
+            let before_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_i = i + old_b.len();
+            let after_ok = after_i == bytes.len()
+                || !(bytes[after_i].is_ascii_alphanumeric() || bytes[after_i] == b'_');
+            if before_ok && after_ok {
+                out.push_str(new);
+                i = after_i;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
