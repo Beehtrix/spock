@@ -21,6 +21,7 @@ import TypedTLA.Structs
 import TypedTLA.COI
 import TypedTLA.POR
 import TypedTLA.Float
+import TypedTLA.Rational
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -182,3 +183,25 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.parse_small_float_scale_div_exact
 #print axioms TypedTLA.rne_round_decision_correct
 #print axioms TypedTLA.double_rounding_f8_witness
+-- v0.16-v0.17: Exact Rationals (`Rational` / `SmallRat`)
+#print axioms TypedTLA.Rat.zero_den_eq_one
+#print axioms TypedTLA.Rat.mkNorm_cross_mul
+#print axioms TypedTLA.Rat.eq_iff_cross_mul
+#print axioms TypedTLA.Rat.cmp_eq_iff
+#print axioms TypedTLA.Rat.cmp_swap
+#print axioms TypedTLA.Rat.lt_irrefl
+#print axioms TypedTLA.Rat.lt_trans
+#print axioms TypedTLA.Rat.lt_trichotomy
+#print axioms TypedTLA.Rat.add_sound
+#print axioms TypedTLA.Rat.sub_sound
+#print axioms TypedTLA.Rat.mul_sound
+#print axioms TypedTLA.Rat.div_sound
+#print axioms TypedTLA.Rat.add_comm
+#print axioms TypedTLA.Rat.add_assoc
+#print axioms TypedTLA.Rat.mul_comm
+#print axioms TypedTLA.Rat.mul_assoc
+#print axioms TypedTLA.Rat.add_neg_cancel
+#print axioms TypedTLA.Rat.mul_div_cancel
+#print axioms TypedTLA.smallRat_roundtrip
+#print axioms TypedTLA.smallRat_inj
+#print axioms TypedTLA.smallRat_cross_mul_no_i64_overflow
