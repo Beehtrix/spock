@@ -10,6 +10,28 @@ import { HEX_SHA256 } from "./protocol.ts";
 const CHUNK_BYTES = 256 * 1024; // 256 KiB raw -> ~341 KiB base64 JSON string per Keystone row.
 const MAX_TS_INVERT = 9_999_999_999_999; // Year 2286 in ms; yields lexicographic newest-first scans.
 
+function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as T;
+}
+
+function assertNoUndefinedJson(val: unknown): void {
+  if (val === undefined) throw new Error("KEYSTONE JSON value cannot be undefined");
+  if (Array.isArray(val)) {
+    for (const item of val) assertNoUndefinedJson(item);
+  } else if (val && typeof val === "object") {
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v === undefined) {
+        throw new Error(`KEYSTONE JSON object property "${k}" cannot be undefined`);
+      }
+      assertNoUndefinedJson(v);
+    }
+  }
+}
+
 export interface KeystoneTableLike {
   get(key: TupleKey): Promise<{ readonly found: boolean; readonly value?: JsonValue }>;
   put(
@@ -877,14 +899,15 @@ export class SpockStorage {
         return { finding: existing, deduplicated: true };
       }
     }
-    const inv = invertTs(record.createdAt);
-    const json = record as unknown as JsonValue;
+    const clean = stripUndefined(record as unknown as Record<string, unknown>) as unknown as FindingRecord;
+    const inv = invertTs(clean.createdAt);
+    const json = clean as unknown as JsonValue;
     await Promise.all([
-      this.findings.put(["finding", inv, record.id], json),
-      this.findings.put(["finding_by_id", record.id], { inv, record: json }),
-      this.findings.put(["dedup", record.dedupKey], record.id),
+      this.findings.put(["finding", inv, clean.id], json),
+      this.findings.put(["finding_by_id", clean.id], { inv, record: json }),
+      this.findings.put(["dedup", clean.dedupKey], clean.id),
     ]);
-    return { finding: record, deduplicated: false };
+    return { finding: clean, deduplicated: false };
   }
 
   async getFinding(id: string): Promise<FindingRecord | null> {
@@ -936,11 +959,11 @@ export class SpockStorage {
     const wrap = asRecord(res.value);
     if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
     const prev = wrap.record as unknown as FindingRecord;
-    const next: FindingRecord = {
+    const next = stripUndefined({
       ...prev,
       ...patch,
       updatedAt: Date.now(),
-    };
+    } as unknown as Record<string, unknown>) as unknown as FindingRecord;
     const json = next as unknown as JsonValue;
     await Promise.all([
       this.findings.put(["finding", wrap.inv, id], json),
@@ -1006,6 +1029,7 @@ export class MemoryKeystoneTable implements KeystoneTableLike {
     value: JsonValue,
     options?: { readonly ifAbsent?: true },
   ): Promise<{ written: boolean }> {
+    assertNoUndefinedJson(value);
     const enc = this.encodeKey(key);
     if (options?.ifAbsent && this.rows.has(enc)) {
       return { written: false };
