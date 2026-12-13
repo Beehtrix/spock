@@ -631,6 +631,16 @@ fn subst_expr_inner(
             vars: Box::new(subst_expr_inner(vars, bindings, rhs_frees)),
             action: Box::new(subst_expr_inner(action, bindings, rhs_frees)),
         },
+        ExprKind::Lambda { params, body } => {
+            let mut inner = bindings.clone();
+            for p in params {
+                inner.remove(p);
+            }
+            ExprKind::Lambda {
+                params: params.clone(),
+                body: Box::new(subst_expr_inner(body, &inner, rhs_frees)),
+            }
+        }
         other => other.clone(),
     };
     Expr::new(kind, sp)
@@ -669,9 +679,55 @@ pub fn analyze_tag_set_splitting(
         // Do not split if a helper operator returns a filtered subset of `var_name` directly
         // (e.g. `p1aMessages == {m \in messages : m.type = "P1a"}`), since its return type
         // `Set<Message>` would mismatch the split per-tag struct bucket `Set<MessageP1a>`.
+        fn has_unsplit_use(e: &Expr, var: &str) -> bool {
+            match &e.kind {
+                // Multi-element set literal union `msgs' = msgs \cup {m1, m2}`
+                ExprKind::Infix(InfixOp::Cup, a, b) => {
+                    let is_multi_add = |v_e: &Expr, s_e: &Expr| {
+                        matches!(&v_e.kind, ExprKind::Ident(n) if n == var)
+                            && matches!(&s_e.kind, ExprKind::SetLit(xs) if xs.len() >= 2)
+                    };
+                    is_multi_add(a, b)
+                        || is_multi_add(b, a)
+                        || has_unsplit_use(a, var)
+                        || has_unsplit_use(b, var)
+                }
+                ExprKind::Infix(_, a, b) => has_unsplit_use(a, var) || has_unsplit_use(b, var),
+                ExprKind::Prefix(_, a) | ExprKind::Postfix(_, a) | ExprKind::FieldAccess(a, _) => {
+                    has_unsplit_use(a, var)
+                }
+                ExprKind::ConjList(xs)
+                | ExprKind::DisjList(xs)
+                | ExprKind::SetLit(xs)
+                | ExprKind::TupleLit(xs) => xs.iter().any(|x| has_unsplit_use(x, var)),
+                ExprKind::Quant { bounds, body, .. }
+                | ExprKind::SetMap { bounds, expr: body }
+                | ExprKind::FuncLit { bounds, body } => {
+                    bounds.iter().any(|b| has_unsplit_use(&b.domain, var))
+                        || has_unsplit_use(body, var)
+                }
+                ExprKind::SetFilter { bound, filter } => {
+                    has_unsplit_use(&bound.domain, var) || has_unsplit_use(filter, var)
+                }
+                ExprKind::If { cond, then_br, else_br } => {
+                    has_unsplit_use(cond, var)
+                        || has_unsplit_use(then_br, var)
+                        || has_unsplit_use(else_br, var)
+                }
+                ExprKind::Let { defs, body } => {
+                    defs.iter().any(|d| has_unsplit_use(&d.body, var))
+                        || has_unsplit_use(body, var)
+                }
+                ExprKind::Apply { callee, args } => {
+                    has_unsplit_use(callee, var) || args.iter().any(|a| has_unsplit_use(a, var))
+                }
+                _ => false,
+            }
+        }
         let returned_by_helper = module.defs.iter().any(|d| {
             matches!(&d.body.kind, ExprKind::SetFilter { bound, .. }
                 if matches!(&bound.domain.kind, ExprKind::Ident(n) if n == var_name))
+                || has_unsplit_use(&d.body, var_name)
         });
         if returned_by_helper {
             continue;

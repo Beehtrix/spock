@@ -35,7 +35,9 @@ pub fn is_stdlib_module(name: &str) -> bool {
     STDLIB_MODULES.contains(&name)
 }
 
-pub fn parse_tla(source: &str) -> Result<TlaModule, String> {
+/// Parse all TLA+ modules contained in a single `.tla` file (supporting multi-module files
+/// such as `BufferedRandomAccessFile.tla` which embeds `RandomAccessFile` and `Common`).
+pub fn parse_tla_all(source: &str) -> Result<Vec<TlaModule>, String> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_tlaplus::LANGUAGE.into())
@@ -43,33 +45,46 @@ pub fn parse_tla(source: &str) -> Result<TlaModule, String> {
     let tree = parser.parse(source, None).ok_or_else(|| "tree-sitter parse failed".to_string())?;
     let root = tree.root_node();
 
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if child.kind() == "module" {
-            return Ok(lower_module(child, source));
+    fn collect_modules(node: Node, src: &str, out: &mut Vec<TlaModule>) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "module" {
+                out.push(lower_module(child, src));
+                collect_modules(child, src, out);
+            }
         }
     }
-    Err("no TLA+ module found in source".to_string())
+    let mut mods = Vec::new();
+    collect_modules(root, source, &mut mods);
+    if mods.is_empty() {
+        Err("no TLA+ module found in source".to_string())
+    } else {
+        Ok(mods)
+    }
+}
+
+pub fn parse_tla(source: &str) -> Result<TlaModule, String> {
+    Ok(parse_tla_all(source)?.into_iter().next().unwrap())
 }
 
 /// Load a `.tla` file and recursively load any non-stdlib `EXTENDS` modules from the same
-/// directory (in topological dependency order, base modules first, entry module last).
+/// directory or embedded in the same `.tla` file (in topological dependency order).
 pub fn load_module_graph(entry_path: &Path) -> Result<Vec<TlaModule>, String> {
     let dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
     let mut visited = HashSet::new();
     let mut ordered = Vec::new();
-    load_rec(entry_path, dir, &mut visited, &mut ordered)?;
+    let mut inline_mods: HashMap<String, TlaModule> = HashMap::new();
+    load_rec(entry_path, dir, &mut visited, &mut ordered, &mut inline_mods)?;
     Ok(ordered)
 }
 
-fn load_rec(
-    path: &Path,
+fn load_module_deps(
+    module: TlaModule,
     dir: &Path,
     visited: &mut HashSet<String>,
     ordered: &mut Vec<TlaModule>,
+    inline_mods: &mut HashMap<String, TlaModule>,
 ) -> Result<(), String> {
-    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let module = parse_tla(&src)?;
     if !visited.insert(module.name.clone()) {
         return Ok(());
     }
@@ -77,9 +92,13 @@ fn load_rec(
         if is_stdlib_module(ext) || visited.contains(ext) {
             continue;
         }
+        if let Some(inline_m) = inline_mods.remove(ext) {
+            load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
+            continue;
+        }
         let sibling = dir.join(format!("{ext}.tla"));
         if sibling.exists() {
-            load_rec(&sibling, dir, visited, ordered)?;
+            load_rec(&sibling, dir, visited, ordered, inline_mods)?;
         }
     }
     // Also follow unaliased `INSTANCE Mod` (commonly used by `MC*.tla` wrappers like `MCChangRoberts`).
@@ -89,14 +108,54 @@ fn load_rec(
             && !is_stdlib_module(&inst.module)
             && !visited.contains(&inst.module)
         {
+            if let Some(inline_m) = inline_mods.remove(&inst.module) {
+                load_module_deps(inline_m, dir, visited, ordered, inline_mods)?;
+                continue;
+            }
             let sibling = dir.join(format!("{}.tla", inst.module));
             if sibling.exists() {
-                load_rec(&sibling, dir, visited, ordered)?;
+                load_rec(&sibling, dir, visited, ordered, inline_mods)?;
             }
         }
     }
     ordered.push(module);
     Ok(())
+}
+
+fn load_rec(
+    path: &Path,
+    dir: &Path,
+    visited: &mut HashSet<String>,
+    ordered: &mut Vec<TlaModule>,
+    inline_mods: &mut HashMap<String, TlaModule>,
+) -> Result<(), String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut all_mods = parse_tla_all(&src)?;
+    let main_mod = all_mods.remove(0);
+    for m in all_mods {
+        inline_mods.entry(m.name.clone()).or_insert(m);
+    }
+    load_module_deps(main_mod, dir, visited, ordered, inline_mods)
+}
+
+fn find_inline_module_in_dir(mod_name: &str, dir: &Path) -> Option<(TlaModule, HashMap<String, TlaModule>)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("tla") {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&p) else { continue };
+        let Ok(mods) = parse_tla_all(&src) else { continue };
+        if let Some(pos) = mods.iter().position(|m| m.name == mod_name) {
+            let mut mods = mods;
+            let found = mods.remove(pos);
+            let rest: HashMap<String, TlaModule> =
+                mods.into_iter().map(|m| (m.name.clone(), m)).collect();
+            return Some((found, rest));
+        }
+    }
+    None
 }
 
 /// Merge a dependency-ordered list of modules (e.g., `[Paxos, MCPaxos]`) into a single effective
@@ -190,22 +249,38 @@ fn expand_aliased_instances_rec(
         if inst.alias.is_none() && inst.substitutions.is_empty() && inst.params.is_empty() {
             continue;
         }
-        let Some(sub_path) = find_module_file(&inst.module, dir) else {
-            continue;
-        };
-        let Ok(sub_canon) = sub_path.canonicalize() else {
-            continue;
-        };
-        if !visited.insert(sub_canon.clone()) {
-            continue;
-        }
-        let Ok(sub_graph) = load_module_graph(&sub_path) else {
+        let sub = if let Some(sub_path) = find_module_file(&inst.module, dir) {
+            let Ok(sub_canon) = sub_path.canonicalize() else {
+                continue;
+            };
+            if !visited.insert(sub_canon.clone()) {
+                continue;
+            }
+            let Ok(sub_graph) = load_module_graph(&sub_path) else {
+                visited.remove(&sub_canon);
+                continue;
+            };
+            let mut m = merge_extended_modules(sub_graph);
+            expand_aliased_instances_rec(&mut m, sub_path.parent().unwrap_or(dir), visited);
             visited.remove(&sub_canon);
+            m
+        } else if let Some((found_mod, mut rest_inline)) =
+            find_inline_module_in_dir(&inst.module, dir)
+        {
+            let marker = dir.join(format!("__inline__{}", inst.module));
+            if !visited.insert(marker.clone()) {
+                continue;
+            }
+            let mut v = HashSet::new();
+            let mut ord = Vec::new();
+            let _ = load_module_deps(found_mod, dir, &mut v, &mut ord, &mut rest_inline);
+            let mut m = merge_extended_modules(ord);
+            expand_aliased_instances_rec(&mut m, dir, visited);
+            visited.remove(&marker);
+            m
+        } else {
             continue;
         };
-        let mut sub = merge_extended_modules(sub_graph);
-        expand_aliased_instances_rec(&mut sub, sub_path.parent().unwrap_or(dir), visited);
-        visited.remove(&sub_canon);
 
         let mut sub_map: HashMap<String, Expr> = HashMap::new();
         for (lhs, rhs) in &inst.substitutions {
@@ -406,6 +481,20 @@ fn inline_let_ops_in_expr(expr: &Expr, depth: usize) -> Expr {
 fn expand_local_op_calls(expr: &Expr, local_ops: &HashMap<String, OpDef>, depth: usize) -> Expr {
     if depth > 16 {
         return expr.clone();
+    }
+    // Convert bare 1+-arg local `LET` operator references passed to higher-order builtins
+    // (e.g. `SelectSeq(pending, Filter)` where `LET Filter(e) == e # cmd`) into a `Lambda`!
+    if let ExprKind::Ident(n) = &expr.kind
+        && let Some(def) = local_ops.get(n)
+        && !def.params.is_empty()
+    {
+        return Expr::new(
+            ExprKind::Lambda {
+                params: def.params.iter().map(|p| p.name.clone()).collect(),
+                body: Box::new(expand_local_op_calls(&def.body, local_ops, depth + 1)),
+            },
+            expr.span,
+        );
     }
     if let ExprKind::Apply { callee, args } = &expr.kind
         && let ExprKind::Ident(n) = &callee.kind
