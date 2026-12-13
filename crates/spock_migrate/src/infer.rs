@@ -589,11 +589,32 @@ impl Solver {
                 Ty::Seq(Box::new(et))
             }
             (Ty::Seq(x), Ty::Tuple(ys)) | (Ty::Tuple(ys), Ty::Seq(x)) => {
-                let mut et = (**x).clone();
-                for t in ys {
-                    et = self.unify(&et, t);
+                // Never collapse a heterogeneous tuple like `(N, Int)` into `Seq<N>` when
+                // unified with an empty sequence `<<>>` (`Seq<Var>`): keep `Tuple(ys)`!
+                let is_hetero = ys.len() >= 2 && {
+                    let r0 = self.resolve(&ys[0]);
+                    ys.iter().skip(1).any(|y| {
+                        let ry = self.resolve(y);
+                        !matches!((&r0, &ry), (Ty::Var(_), _) | (_, Ty::Var(_)))
+                            && std::mem::discriminant(&r0) != std::mem::discriminant(&ry)
+                            && !matches!(
+                                (&r0, &ry),
+                                (
+                                    Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Alias(_),
+                                    Ty::Int | Ty::Nat | Ty::Range { .. } | Ty::Alias(_)
+                                )
+                            )
+                    })
+                };
+                if is_hetero {
+                    Ty::Tuple(ys.clone())
+                } else {
+                    let mut et = (**x).clone();
+                    for t in ys {
+                        et = self.unify(&et, t);
+                    }
+                    Ty::Seq(Box::new(et))
                 }
-                Ty::Seq(Box::new(et))
             }
             // Prefer concrete over Unknown
             (Ty::Unknown(_), _) => b.clone(),
@@ -2157,10 +2178,10 @@ fn type_from_set_expr(
                 env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
                 return Ty::Enum(ename);
             }
-            if let Some(opt) = try_option_cup(lhs, rhs, defs, env, solver) {
+            if let Some(opt) = try_option_cup(lhs, rhs, hint_name, defs, env, solver) {
                 return opt;
             }
-            if let Some(opt) = try_option_cup(rhs, lhs, defs, env, solver) {
+            if let Some(opt) = try_option_cup(rhs, lhs, hint_name, defs, env, solver) {
                 return opt;
             }
             if let Some(r) = try_range_extend_cup(lhs, rhs, env) {
@@ -2223,7 +2244,14 @@ fn type_from_set_expr(
                         Ty::TaggedEnum(_) | Ty::Struct(_) | Ty::Sum(_)
                     ) | (Ty::Alias(_) | Ty::Range { .. } | Ty::Int | Ty::Nat, Ty::Atom(_))
                         | (Ty::Atom(_), Ty::Alias(_) | Ty::Range { .. } | Ty::Int | Ty::Nat)
+                        | (Ty::Atom(_), Ty::Enum(_) | Ty::Str)
+                        | (Ty::Enum(_) | Ty::Str, Ty::Atom(_))
+                        | (Ty::Seq(_), Ty::Tuple(_))
+                        | (Ty::Tuple(_), Ty::Seq(_))
+                        | (Ty::Sum(_), Ty::Seq(_) | Ty::Tuple(_))
+                        | (Ty::Seq(_) | Ty::Tuple(_), Ty::Sum(_))
                 ) || matches!((a, b), (Ty::Atom(x), Ty::Atom(y)) if x != y)
+                    || matches!((a, b), (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() != ys.len())
             };
             if is_heterogeneous_pair(&lt, &rt) {
                 return find_or_create_sum_type(&lt, &rt, hint_name, env);
@@ -2424,6 +2452,45 @@ fn type_from_set_expr(
             env.structs.insert(sname.clone(), StructDef { name: sname.clone(), fields: sfields });
             Ty::Struct(sname)
         }
+        ExprKind::SetFilter { bound, .. } => {
+            type_from_set_expr(&bound.domain, hint_name, defs, env, solver)
+        }
+        ExprKind::SetMap { expr: body, bounds } => {
+            let mut bmap: HashMap<String, Ty> = HashMap::new();
+            for b in bounds {
+                let bt = type_from_set_expr(&b.domain, hint_name, defs, env, solver);
+                for p in &b.pats {
+                    for n in p.names() {
+                        bmap.insert(n.to_string(), bt.clone());
+                    }
+                }
+            }
+            match &body.kind {
+                ExprKind::TupleLit(items) if items.len() == 1 => {
+                    let et = match &items[0].kind {
+                        ExprKind::Ident(n) => {
+                            bmap.get(n).cloned().unwrap_or_else(|| solver.fresh())
+                        }
+                        _ => solver.fresh(),
+                    };
+                    Ty::Seq(Box::new(et))
+                }
+                ExprKind::TupleLit(items) if items.len() >= 2 => {
+                    let ts: Vec<Ty> = items
+                        .iter()
+                        .map(|it| match &it.kind {
+                            ExprKind::Ident(n) => {
+                                bmap.get(n).cloned().unwrap_or_else(|| solver.fresh())
+                            }
+                            _ => solver.fresh(),
+                        })
+                        .collect();
+                    Ty::Tuple(ts)
+                }
+                ExprKind::Ident(n) => bmap.get(n).cloned().unwrap_or_else(|| solver.fresh()),
+                _ => solver.fresh(),
+            }
+        }
         ExprKind::Infix(InfixOp::CartProd, a, b) => {
             let mut elems = Vec::new();
             collect_cart_prod(a, hint_name, defs, env, solver, &mut elems);
@@ -2453,6 +2520,7 @@ fn collect_cart_prod(
 fn try_option_cup(
     base: &Expr,
     singleton: &Expr,
+    hint_name: &str,
     defs: &HashMap<String, &OpDef>,
     env: &mut TypeEnv,
     solver: &mut Solver,
@@ -2481,25 +2549,72 @@ fn try_option_cup(
             non_sentinels.push(it);
         }
         if let Some(sname) = sentinel_name {
-            let mut inner = type_from_set_expr(base, &sname, defs, env, solver);
+            let mut inner = type_from_set_expr(base, hint_name, defs, env, solver);
             if !non_sentinels.is_empty() {
+                let mut extra_strs: Vec<String> = Vec::new();
                 for ns in &non_sentinels {
-                    if let ExprKind::Ident(kn) = &ns.kind
+                    if let ExprKind::Str(sv) = &ns.kind {
+                        if !extra_strs.contains(sv) {
+                            extra_strs.push(sv.clone());
+                        }
+                    } else if let ExprKind::Ident(kn) = &ns.kind
                         && let Some(ci_ty) = env.consts.get(kn).map(|c| c.ty.clone())
                     {
                         let resolved_in = solver.resolve(&inner);
-                        if matches!((&resolved_in, &ci_ty), (Ty::Atom(a), Ty::Atom(b)) if a != b) {
-                            inner = find_or_create_sum_type(&resolved_in, &ci_ty, &sname, env);
+                        let resolved_ci = solver.resolve(&ci_ty);
+                        if matches!(
+                            (&resolved_in, &resolved_ci),
+                            (Ty::Atom(a), Ty::Atom(b)) if a != b
+                        ) || matches!(
+                            (&resolved_in, &resolved_ci),
+                            (Ty::Sum(_), _)
+                                | (_, Ty::Sum(_))
+                                | (Ty::Atom(_), Ty::Str | Ty::Enum(_))
+                                | (Ty::Str | Ty::Enum(_), Ty::Atom(_))
+                        ) {
+                            inner =
+                                find_or_create_sum_type(&resolved_in, &resolved_ci, hint_name, env);
                         } else {
-                            inner = solver.unify(&inner, &ci_ty);
+                            inner = solver.unify(&inner, &resolved_ci);
                         }
                     }
                 }
+                if !extra_strs.is_empty() {
+                    let key_set: BTreeSet<&str> = extra_strs.iter().map(String::as_str).collect();
+                    let enum_ty = env
+                        .enums
+                        .iter()
+                        .find_map(|(en, ed)| {
+                            let ex: BTreeSet<&str> =
+                                ed.variants.iter().map(|(s, _)| s.as_str()).collect();
+                            (ex == key_set || key_set.is_subset(&ex)).then(|| Ty::Enum(en.clone()))
+                        })
+                        .unwrap_or_else(|| {
+                            let ename = to_pascal(&format!("{hint_name}_status"));
+                            let variants = extra_strs
+                                .iter()
+                                .map(|s| (s.clone(), to_variant_name(s)))
+                                .collect();
+                            env.enums
+                                .entry(ename.clone())
+                                .or_insert(EnumDef { name: ename.clone(), variants });
+                            Ty::Enum(ename)
+                        });
+                    let resolved_in = solver.resolve(&inner);
+                    if matches!(resolved_in, Ty::Var(_)) {
+                        inner = enum_ty;
+                    } else if resolved_in != enum_ty {
+                        inner = find_or_create_sum_type(&resolved_in, &enum_ty, hint_name, env);
+                    }
+                }
             }
+            // Only record `sinfo.base_ty` if still unresolved so polymorphic sentinels like `NIL`
+            // (shared across `op`, `args`, `ret`, `focus`) never cross-pollinate unrelated vars!
             if let Some(sinfo) = env.sentinels.get_mut(&sname) {
-                let old = sinfo.base_ty.clone();
-                let unified = solver.unify(&old, &inner);
-                sinfo.base_ty = unified;
+                let resolved_old = solver.resolve(&sinfo.base_ty);
+                if matches!(resolved_old, Ty::Var(_)) {
+                    sinfo.base_ty = solver.resolve(&inner);
+                }
             }
             return Some(Ty::Option(Box::new(inner)));
         }
@@ -2756,6 +2871,43 @@ fn infer_expr(
                         {
                             solver.unify(&lr, inner);
                         }
+                        // `v = <<>>` or `S = {<<>>}` where `v: Option<Tuple>` (or an unbound `Var`
+                        // in a spec with an empty-tuple sentinel like `Genesis == <<>>`) compares
+                        // against `<<>>`: don't eagerly unify with `Seq<Var>`!
+                        (Ty::Option(_), _)
+                            if matches!(&rhs.kind, ExprKind::TupleLit(xs) if xs.is_empty()) => {}
+                        (_, Ty::Option(_))
+                            if matches!(&lhs.kind, ExprKind::TupleLit(xs) if xs.is_empty()) => {}
+                        (Ty::Var(_), _)
+                            if matches!(&rhs.kind, ExprKind::TupleLit(xs) if xs.is_empty())
+                                && env.sentinels.keys().any(|s| {
+                                    defs.get(s).is_some_and(|d| {
+                                        matches!(&d.body.kind, ExprKind::TupleLit(ys) if ys.is_empty())
+                                    })
+                                }) => {}
+                        (_, Ty::Var(_))
+                            if matches!(&lhs.kind, ExprKind::TupleLit(xs) if xs.is_empty())
+                                && env.sentinels.keys().any(|s| {
+                                    defs.get(s).is_some_and(|d| {
+                                        matches!(&d.body.kind, ExprKind::TupleLit(ys) if ys.is_empty())
+                                    })
+                                }) => {}
+                        (Ty::Set(inner), _)
+                            if matches!(inner.as_ref(), Ty::Option(_))
+                                && matches!(
+                                    &rhs.kind,
+                                    ExprKind::SetLit(xs)
+                                        if xs.len() == 1
+                                            && matches!(&xs[0].kind, ExprKind::TupleLit(ys) if ys.is_empty())
+                                ) => {}
+                        (_, Ty::Set(inner))
+                            if matches!(inner.as_ref(), Ty::Option(_))
+                                && matches!(
+                                    &lhs.kind,
+                                    ExprKind::SetLit(xs)
+                                        if xs.len() == 1
+                                            && matches!(&xs[0].kind, ExprKind::TupleLit(ys) if ys.is_empty())
+                                ) => {}
                         _ => {
                             solver.unify(&lr, &rr);
                         }
@@ -3043,8 +3195,20 @@ fn infer_expr(
                         solver.unify(&arg_tys[0], &Ty::Set(Box::new(e.clone())));
                         return Ty::Set(Box::new(Ty::Seq(Box::new(solver.resolve(&e)))));
                     }
-                    "IsFiniteSet" | "PrintT" | "IsDyadicRational" | "JsonSerialize" | "TLCSet" => {
+                    "IsFiniteSet"
+                    | "PrintT"
+                    | "IsDyadicRational"
+                    | "JsonSerialize"
+                    | "TLCSet"
+                    | "IsInjective"
+                    | "IsStrictlyTotallyOrderedUnder" => {
                         return Ty::Bool;
+                    }
+                    "AntiFunction" if arg_tys.len() == 1 => {
+                        let k = solver.fresh();
+                        let v = solver.fresh();
+                        solver.unify(&arg_tys[0], &Ty::Map(Box::new(k.clone()), Box::new(v.clone())));
+                        return Ty::Map(Box::new(solver.resolve(&v)), Box::new(solver.resolve(&k)));
                     }
                     "Print" if arg_tys.len() == 2 => return arg_tys[1].clone(),
                     "Half" if arg_tys.len() == 1 => {
@@ -3065,7 +3229,22 @@ fn infer_expr(
                         return st;
                     }
                     "FoldFunction" if arg_tys.len() == 3 => {
-                        return arg_tys[1].clone();
+                        let acc_ty = solver.resolve(&arg_tys[1]);
+                        if let ExprKind::Lambda { params, body } = &args[0].kind
+                            && params.len() == 2
+                        {
+                            let elem_ty = match solver.resolve(&arg_tys[2]) {
+                                Ty::Seq(et) => *et,
+                                Ty::Map(_, vt) => *vt,
+                                _ => solver.fresh(),
+                            };
+                            let mut inner = locals.clone();
+                            inner.insert(params[0].clone(), elem_ty);
+                            inner.insert(params[1].clone(), acc_ty.clone());
+                            let bt = infer_expr(body, &mut inner, defs, op_sigs, var_set, env, solver);
+                            return solver.unify(&acc_ty, &bt);
+                        }
+                        return acc_ty;
                     }
                     _ => {
                         let eff_name = env.cfg_overrides.get(fname).unwrap_or(fname).clone();
@@ -3120,14 +3299,21 @@ fn infer_expr(
         ExprKind::Choose { pat, domain, body } => {
             let mut inner_locals = locals.clone();
             let elem_ty = if let Some(d) = domain {
-                let dt = type_from_set_expr(d, "choose", defs, env, solver);
-                if matches!(dt, Ty::Var(_)) {
+                if matches!(d.kind, ExprKind::FuncSet { .. }) {
                     let s = infer_expr(d, locals, defs, op_sigs, var_set, env, solver);
                     let e = solver.fresh();
                     solver.unify(&s, &Ty::Set(Box::new(e.clone())));
                     solver.resolve(&e)
                 } else {
-                    dt
+                    let dt = type_from_set_expr(d, "choose", defs, env, solver);
+                    if matches!(dt, Ty::Var(_)) {
+                        let s = infer_expr(d, locals, defs, op_sigs, var_set, env, solver);
+                        let e = solver.fresh();
+                        solver.unify(&s, &Ty::Set(Box::new(e.clone())));
+                        solver.resolve(&e)
+                    } else {
+                        dt
+                    }
                 }
             } else {
                 solver.fresh()
@@ -3144,15 +3330,26 @@ fn infer_expr(
             let r1 = solver.resolve(&tt);
             let r2 = solver.resolve(&et);
             // `IF r > 0 THEN <<Leader(r), r>> ELSE <<>>` -> `Option<(N, Int)>`!
-            if matches!(&else_br.kind, ExprKind::TupleLit(xs) if xs.is_empty())
-                && matches!(&r1, Ty::Tuple(ts) if ts.len() >= 2)
-            {
-                return Ty::Option(Box::new(r1));
+            let has_empty_tuple_sentinel = env.sentinels.keys().any(|s| {
+                defs.get(s).is_some_and(|d| {
+                    matches!(&d.body.kind, ExprKind::TupleLit(ys) if ys.is_empty())
+                })
+            });
+            if matches!(&else_br.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
+                if matches!(&r1, Ty::Tuple(ts) if ts.len() >= 2) {
+                    return Ty::Option(Box::new(r1));
+                }
+                if has_empty_tuple_sentinel && matches!(&r1, Ty::Option(_) | Ty::Var(_)) {
+                    return r1;
+                }
             }
-            if matches!(&then_br.kind, ExprKind::TupleLit(xs) if xs.is_empty())
-                && matches!(&r2, Ty::Tuple(ts) if ts.len() >= 2)
-            {
-                return Ty::Option(Box::new(r2));
+            if matches!(&then_br.kind, ExprKind::TupleLit(xs) if xs.is_empty()) {
+                if matches!(&r2, Ty::Tuple(ts) if ts.len() >= 2) {
+                    return Ty::Option(Box::new(r2));
+                }
+                if has_empty_tuple_sentinel && matches!(&r2, Ty::Option(_) | Ty::Var(_)) {
+                    return r2;
+                }
             }
             solver.unify(&tt, &et)
         }
@@ -3239,6 +3436,19 @@ fn infer_expr(
             } else {
                 type_from_set_expr(codomain, "val", defs, env, solver)
             };
+            // `[1..Cardinality(S) -> S]` / `[1..Len(s) -> S]` is a TLA+ sequence set!
+            if matches!(
+                &domain.kind,
+                ExprKind::Infix(InfixOp::Range, lo, hi)
+                    if matches!(lo.kind, ExprKind::Int(1))
+                        && matches!(
+                            &hi.kind,
+                            ExprKind::Apply { callee, .. }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if f == "Cardinality" || f == "Len")
+                        )
+            ) {
+                return Ty::Set(Box::new(Ty::Seq(Box::new(v))));
+            }
             Ty::Set(Box::new(Ty::Map(Box::new(k), Box::new(v))))
         }
         ExprKind::FuncApply { base, args } => {
@@ -3271,6 +3481,35 @@ fn infer_expr(
                     }
                     solver.fresh()
                 }
+                Ty::Option(inner) => match inner.as_ref() {
+                    Ty::Tuple(ts)
+                        if args.len() == 1
+                            && let ExprKind::Int(idx) = args[0].kind
+                            && idx >= 1
+                            && (idx as usize) <= ts.len() =>
+                    {
+                        ts[(idx - 1) as usize].clone()
+                    }
+                    Ty::Seq(et) => (**et).clone(),
+                    Ty::Sum(sn)
+                        if args.len() == 1
+                            && let ExprKind::Int(idx) = args[0].kind
+                            && idx >= 1 =>
+                    {
+                        let i = (idx - 1) as usize;
+                        env.sums
+                            .get(sn)
+                            .and_then(|sd| {
+                                sd.variants.iter().find_map(|(_, vty)| match vty {
+                                    Ty::Tuple(ts) => ts.get(i).cloned(),
+                                    Ty::Seq(et) if i == 0 => Some((**et).clone()),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or_else(|| solver.fresh())
+                    }
+                    _ => solver.fresh(),
+                },
                 // Defer assuming `Map` when `base` is an unresolved parameter indexed by a small
                 // integer literal (`p[1]`, `p[2]`) on early passes so call-site `Tuple` wins!
                 Ty::Var(_)
@@ -3507,7 +3746,13 @@ fn infer_expr(
                     }
                 }
                 let vt = infer_expr(&upd.value, locals, defs, op_sigs, var_set, env, solver);
-                solver.unify(&cur, &vt);
+                let unified_v = solver.unify(&cur, &vt);
+                if upd.path.len() == 1
+                    && matches!(upd.path[0], ExceptStep::Index(_))
+                    && let Ty::Map(mk, _) = solver.resolve(&bt)
+                {
+                    solver.unify(&bt, &Ty::Map(mk, Box::new(unified_v)));
+                }
             }
             solver.resolve(&bt)
         }
@@ -5318,7 +5563,15 @@ fn detect_polymorphic_struct_ops(
                 Ty::Enum(s) => Some(format!("E:{s}")),
                 _ => extract_struct_name(t),
             },
-            Ty::Map(_, v) => extract_struct_name(v),
+            Ty::Map(_, v) => match v.as_ref() {
+                Ty::Bool => Some("M:Bool".into()),
+                Ty::Int | Ty::Nat | Ty::Range { .. } => Some("M:Int".into()),
+                Ty::Str => Some("M:Str".into()),
+                Ty::Enum(s) => Some(format!("M:E:{s}")),
+                Ty::Atom(s) => Some(format!("M:A:{s}")),
+                Ty::Seq(_) => Some("M:Seq".into()),
+                _ => extract_struct_name(v),
+            },
             _ => None,
         }
     }

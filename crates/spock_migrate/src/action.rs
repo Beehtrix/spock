@@ -12,6 +12,8 @@ use crate::infer::{TypeEnv, split_conjuncts, split_disjuncts, to_pascal, to_snak
 pub struct SpecStructure {
     pub init_op: Option<String>,
     pub next_op: Option<String>,
+    /// Compound next-state expression when `SPECIFICATION` uses `[][Next \/ Terminate]_vars`.
+    pub next_expr: Option<Expr>,
     pub fairness: Vec<FairnessSpec>,
 }
 
@@ -50,8 +52,12 @@ pub struct SplitTagBucket {
 /// Unpack `SPECIFICATION` (or `INIT`/`NEXT`) from `.cfg` + `.tla`.
 pub fn unpack_spec(module: &TlaModule, cfg: &TlcConfig) -> SpecStructure {
     let defs: HashMap<&str, &OpDef> = module.defs.iter().map(|d| (d.name.as_str(), d)).collect();
-    let mut out =
-        SpecStructure { init_op: cfg.init.clone(), next_op: cfg.next.clone(), fairness: vec![] };
+    let mut out = SpecStructure {
+        init_op: cfg.init.clone(),
+        next_op: cfg.next.clone(),
+        next_expr: None,
+        fairness: vec![],
+    };
 
     if let Some(spec_name) = &cfg.specification
         && let Some(def) = defs.get(spec_name.as_str())
@@ -93,15 +99,19 @@ fn unpack_spec_expr(expr: &Expr, defs: &HashMap<&str, &OpDef>, out: &mut SpecStr
                 }
             }
             ExprKind::Prefix(PrefixOp::Always, inner) => {
-                if let ExprKind::Stutter { action, .. } = &inner.kind
-                    && let ExprKind::Ident(n) = &action.kind
-                {
-                    out.next_op = Some(n.clone());
+                if let ExprKind::Stutter { action, .. } = &inner.kind {
+                    if let ExprKind::Ident(n) = &action.kind {
+                        out.next_op = Some(n.clone());
+                    } else {
+                        out.next_expr = Some((**action).clone());
+                    }
                 }
             }
             ExprKind::Stutter { action, .. } => {
                 if let ExprKind::Ident(n) = &action.kind {
                     out.next_op = Some(n.clone());
+                } else {
+                    out.next_expr = Some((**action).clone());
                 }
             }
             ExprKind::Fairness { strong, action, .. } => {
@@ -948,6 +958,14 @@ pub fn free_idents(expr: &Expr, out: &mut HashSet<String>) {
             }
             free_idents(op, out);
         }
+        ExprKind::Lambda { params, body } => {
+            let mut inner = HashSet::new();
+            free_idents(body, &mut inner);
+            for p in params {
+                inner.remove(p);
+            }
+            out.extend(inner);
+        }
         ExprKind::Stutter { action, vars, .. } => {
             free_idents(action, out);
             free_idents(vars, out);
@@ -1117,36 +1135,73 @@ pub fn is_action_expr(expr: &Expr, env: &TypeEnv) -> bool {
 
 /// Extract symmetry atom type names from a TLA+ symmetry operator like
 /// `Permutations(Acceptor) \cup Permutations(Value)`.
-pub fn extract_symmetry_types(expr: &Expr, env: &TypeEnv) -> Vec<String> {
+pub fn extract_symmetry_types(
+    expr: &Expr,
+    env: &TypeEnv,
+    defs: &HashMap<&str, &OpDef>,
+) -> Vec<String> {
     let mut out = Vec::new();
-    collect_symmetry_types(expr, env, &mut out);
+    collect_symmetry_types(expr, env, defs, &mut out, 0);
     out
 }
 
-fn collect_symmetry_types(expr: &Expr, env: &TypeEnv, out: &mut Vec<String>) {
+fn collect_symmetry_types(
+    expr: &Expr,
+    env: &TypeEnv,
+    defs: &HashMap<&str, &OpDef>,
+    out: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
     match &expr.kind {
         ExprKind::Apply { callee, args } => {
-            if let ExprKind::Ident(f) = &callee.kind
-                && f == "Permutations"
-                && args.len() == 1
-                && let ExprKind::Ident(arg) = &args[0].kind
-            {
-                // Resolve `MCAcceptor` -> `Acceptor` via cfg_overrides if needed.
-                let base_name = env
-                    .cfg_overrides
-                    .iter()
-                    .find_map(|(k, v)| if v == arg { Some(k.as_str()) } else { None })
-                    .unwrap_or(arg.as_str());
-                if let Some(at) = env.atom_types.get(base_name)
-                    && !out.contains(&at.spock_name)
+            if let ExprKind::Ident(f) = &callee.kind {
+                if f == "Permutations"
+                    && args.len() == 1
+                    && let ExprKind::Ident(arg) = &args[0].kind
                 {
-                    out.push(at.spock_name.clone());
+                    // Resolve `MCAcceptor` -> `Acceptor` via cfg_overrides if needed.
+                    let base_name = env
+                        .cfg_overrides
+                        .iter()
+                        .find_map(|(k, v)| if v == arg { Some(k.as_str()) } else { None })
+                        .unwrap_or(arg.as_str());
+                    if let Some(at) = env.atom_types.get(base_name)
+                        && !out.contains(&at.spock_name)
+                    {
+                        out.push(at.spock_name.clone());
+                    }
+                } else if let Some(&d) = defs.get(f.as_str())
+                    && d.params.len() == args.len()
+                {
+                    // Follow symmetry wrappers like `ConditionalPerm(Replicas)` in MultiPaxos_MC!
+                    let bindings: HashMap<String, Expr> = d
+                        .params
+                        .iter()
+                        .zip(args.iter())
+                        .map(|(p, a)| (p.name.clone(), a.clone()))
+                        .collect();
+                    let sub = subst_expr(&d.body, &bindings);
+                    collect_symmetry_types(&sub, env, defs, out, depth + 1);
                 }
             }
         }
+        ExprKind::Ident(n) => {
+            if let Some(&d) = defs.get(n.as_str())
+                && d.params.is_empty()
+            {
+                collect_symmetry_types(&d.body, env, defs, out, depth + 1);
+            }
+        }
+        ExprKind::If { then_br, else_br, .. } => {
+            collect_symmetry_types(then_br, env, defs, out, depth + 1);
+            collect_symmetry_types(else_br, env, defs, out, depth + 1);
+        }
         ExprKind::Infix(InfixOp::Cup, a, b) => {
-            collect_symmetry_types(a, env, out);
-            collect_symmetry_types(b, env, out);
+            collect_symmetry_types(a, env, defs, out, depth + 1);
+            collect_symmetry_types(b, env, defs, out, depth + 1);
         }
         _ => {}
     }

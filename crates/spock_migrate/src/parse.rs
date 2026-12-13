@@ -582,6 +582,9 @@ fn subst_ho_expr(
             if let Some(rep) = val_map.get(n) {
                 return rep.clone();
             }
+            if let Some(rep) = fn_map.get(n) {
+                return rep.clone();
+            }
             expr.clone()
         }
         ExprKind::Apply { callee, args } => {
