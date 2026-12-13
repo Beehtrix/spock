@@ -1904,6 +1904,7 @@ dependencies = [
 name = "spock_migrate"
 version = "0.17.0"
 dependencies = [
+ "logos",
  "serde_json",
  "spock_engine",
  "spock_ir",

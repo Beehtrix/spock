@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+logos = { workspace = true }
 spock_syntax = { workspace = true }
 spock_types = { workspace = true }
 tree-sitter = "0.25"

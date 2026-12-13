@@ -1,6 +1,6 @@
-//! `spock migrate`: migrate TLA+ (`.tla` and `.cfg`) specifications into idiomatic, statically
-//! typed Spock (`.spock`) files with type inference, semantics-preserving optimizations, and
-//! optional verification (`--verify`).
+//! `spock migrate`: migrate TLA+ (`.tla` and `.cfg`) or Quint (`.qnt`) specifications into
+//! idiomatic, statically typed Spock (`.spock`) files with type inference, semantics-preserving
+//! optimizations, and optional verification (`--verify`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,9 +9,9 @@ use spock_migrate::{MigrateOptions, migrate_file};
 
 #[derive(clap::Args)]
 pub struct MigrateArgs {
-    /// Path to the input `.tla` specification file.
+    /// Path to the input `.tla` or `.qnt` specification file.
     pub tla: PathBuf,
-    /// Optional path to the `.cfg` file (defaults to `<tla>.cfg` if present next to the `.tla`).
+    /// Optional path to the `.cfg` file (for `.tla` inputs; defaults to `<tla>.cfg` if present).
     pub cfg: Option<PathBuf>,
     /// Write migrated `.spock` output to this file instead of stdout.
     #[arg(short, long, value_name = "FILE")]
@@ -62,11 +62,8 @@ pub fn run(args: MigrateArgs) -> ExitCode {
     let mut exit_ok = res.typecheck_errors.is_empty();
 
     if args.verify && res.typecheck_errors.is_empty() {
-        let path_label = args
-            .output
-            .as_deref()
-            .and_then(|p| p.to_str())
-            .unwrap_or("migrated.spock");
+        let path_label =
+            args.output.as_deref().and_then(|p| p.to_str()).unwrap_or("migrated.spock");
         match spock_types::load_all(path_label, &res.code, None) {
             Ok(program) => {
                 let report = spock_engine::check(&program, &spock_engine::Options::exact());
@@ -128,9 +125,5 @@ pub fn run(args: MigrateArgs) -> ExitCode {
         }
     }
 
-    if exit_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    if exit_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
