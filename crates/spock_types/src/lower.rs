@@ -5208,7 +5208,13 @@ impl<'a> Lowerer<'a> {
         let span = set.span;
         let set = self.expr(b, set, set_want)?;
         let Type::Set(elem) = *self.program.ty(set.ty) else {
-            return err(span, format!("`in` takes a set, not a {}", self.show(set.ty)));
+            let mut msg = format!("`in` takes a set, not a {}", self.show(set.ty));
+            if matches!(self.program.ty(set.ty), Type::Seq(_)) {
+                msg.push_str(
+                    "; to quantify over a Seq, bind an index with `i in 0..seq.len()` and index `seq[i]`",
+                );
+            }
+            return err(span, msg);
         };
         Ok((ir::Domain::Set(set), elem))
     }

@@ -1461,3 +1461,19 @@ fn actions_can_return_arbitrary_values_and_tuples() {
     let err = spock_types::load("bad_fair.spock", bad_fair, Some("m")).unwrap_err();
     assert!(err.message.contains("isn't an action"), "got: {}", err.message);
 }
+
+#[test]
+fn quantifying_over_seq_suggests_index_binder() {
+    let src = "
+        struct State { answers: Seq<Int> }
+        impl State {
+            action init() -> State { State { answers: [] } }
+            action next(self) -> State { self }
+            fn has_one(self) -> Bool { exists a in self.answers { a == 1 } }
+        }
+        model m { init = State::init; next = State::next; invariants = [State::has_one]; }
+    ";
+    let err = spock_types::load("seq.spock", src, Some("m")).unwrap_err();
+    assert!(err.message.contains("`in` takes a set"), "got: {}", err.message);
+    assert!(err.message.contains("0..seq.len()"), "got: {}", err.message);
+}
