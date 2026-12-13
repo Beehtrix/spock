@@ -1,6 +1,8 @@
 // Cloudflare CLI (`cf`) typed configuration for spock cloud:
 // - Cloudflare Containers (durable-object scheduling policy)
-// - KeystoneDB (self-splitting SQLite Durable Object storage)
+// - KeystoneDB (self-splitting SQLite Durable Object storage + live runner config)
+// - EventHub (Hibernatable WebSocket Durable Object for real-time UI updates)
+// - Static Assets (React + @cloudflare/kumo SPA)
 // - Custom domain via `SPOCK_DOMAIN` env var (workersDev: false, previewUrls: false)
 import { bindings, defineConfig, defineContainer, exports } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
@@ -35,11 +37,9 @@ export default defineConfig(({ mode }) => {
       workersDev: false,
       previewUrls: false,
       domains: !local && domain ? [domain] : [],
-      access: {
-        dev: {
-          aud: "spock-cloud-dev",
-          identity: { email: "dev@localhost" },
-        },
+      assets: {
+        notFoundHandling: "single-page-application",
+        runWorkerFirst: ["/health", "/ws", "/v1/*", "/api/*", "/admin/api/*", "/mcp"],
       },
       observability: {
         enabled: true,
@@ -47,11 +47,16 @@ export default defineConfig(({ mode }) => {
         logs: { enabled: true, headSamplingRate: 0.01, invocationLogs: true, persist: true },
       },
       env: {
+        ASSETS: bindings.assets(),
         SPOCK_CLOUD_VERSION: bindings.text("0.17.0"),
         SNAPSHOTS: bindings.r2({ name: "spock-cloud-snapshots" }),
         SPOCK_RUNNER: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "SpockRunner",
+        }),
+        EVENT_HUB: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "EventHub",
         }),
         KEYSTONE_SHARD: bindings.durableObject({
           worker: WORKER_NAME,
@@ -71,6 +76,7 @@ export default defineConfig(({ mode }) => {
           storage: "sqlite",
           container: spockRunnerContainer,
         }),
+        EventHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneOutboxDrainerDO: exports.durableObject({ storage: "sqlite" }),

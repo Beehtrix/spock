@@ -1,12 +1,13 @@
-// Cloudflare Worker + Cloudflare Containers + KeystoneDB entrypoint for spock cloud.
+// Cloudflare Worker + Cloudflare Containers + KeystoneDB + Hono + WebSockets entrypoint.
 //
+// - Routing: Hono (`/health`, `/ws`, `/api/*`, `/v1/*`, `/mcp`, SPA static assets fallback).
+// - Real-time: `EventHub` Hibernatable WebSocket Durable Object pushing live job/log/config/snapshot events.
 // - Compute: Cloudflare Containers via native Durable Object API (`ctx.container`, durable-object policy).
-// - Storage: KeystoneDB (`keystonedb`, self-splitting SQLite Durable Object shards) for
-//   content-addressed artifacts, live job state & log streams, and device tokens.
-// - Auth: Cloudflare Access RS256 JWKS verification + minted device tokens + optional static bearer.
-// - Surfaces: `/v1/*` CLI API, `/admin` live dashboard + SSE log tailer, `/mcp` remote MCP server.
+// - Storage: KeystoneDB (artifacts, jobs/logs, device tokens, snapshots metadata, live runner config) + R2 snapshots.
+// - Auth: Default Cloudflare Access (`ctx.access` + auto-discovered JWKS JWT verification) + KeystoneDB device tokens.
 
 import { DurableObject } from "cloudflare:workers";
+import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { KeystoneReadCache, WorkersCacheStore } from "keystonedb/client";
 import {
   Keystone,
@@ -17,7 +18,6 @@ import {
   type KeystoneServiceEnv,
 } from "keystonedb/server";
 import { TableName, type JsonValue } from "keystonedb/shared";
-import { handleAdminRequest } from "./admin.ts";
 import {
   AuthError,
   type AuthEnv,
@@ -26,6 +26,7 @@ import {
   generateDeviceToken,
   isAuthRequired,
 } from "./auth.ts";
+import { type CloudEvent, EventHub } from "./events.ts";
 import { handleMcpRequest } from "./mcp.ts";
 import {
   type ArtifactRef,
@@ -49,7 +50,7 @@ import {
   VALID_INSTANCE_TYPES,
 } from "./storage.ts";
 
-export { Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO };
+export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO };
 
 const CONTAINER_PORT = 8080;
 const DEFAULT_RUNTIMES = ["wasm", "check", "prove", "js", "python"];
@@ -65,18 +66,22 @@ function resolveInstanceType(
 }
 
 export interface Env extends KeystoneServiceEnv, AuthEnv {
+  ASSETS?: Fetcher;
   SNAPSHOTS?: R2Bucket;
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
+  EVENT_HUB: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8" },
-  });
-}
+type AppVariables = {
+  identity: AuthIdentity;
+  storage: SpockStorage;
+  publish: (event: CloudEvent) => void;
+};
+
+type AppEnv = { Bindings: Env; Variables: AppVariables };
+type AppContext = Context<AppEnv>;
 
 function decodeBase64(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -89,8 +94,10 @@ function decodeBase64(b64: string): Uint8Array {
 
 function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): SpockStorage {
   const rawArtifacts = new KeystoneTable(env, TableName.parse("artifacts"));
-  // Wrap immutable content-addressed artifact reads with KeystoneReadCache (L1 isolate LRU + L2 Cache API).
-  const cacheApi = typeof caches !== "undefined" ? caches.default : undefined;
+  const cacheApi =
+    typeof caches !== "undefined"
+      ? (caches as unknown as { default?: Cache }).default
+      : undefined;
   const cachedArtifacts = new KeystoneReadCache(rawArtifacts, {
     ...(cacheApi
       ? {
@@ -120,6 +127,24 @@ function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): Spock
     snapshots: new KeystoneTable(env, TableName.parse("snapshots")),
     config: new KeystoneTable(env, TableName.parse("config")),
   });
+}
+
+function makePublisher(
+  env: Env,
+  waitUntil?: (p: Promise<unknown>) => void,
+): (event: CloudEvent) => void {
+  return (event: CloudEvent) => {
+    if (!env.EVENT_HUB) return;
+    const p = env.EVENT_HUB
+      .getByName("global")
+      .fetch("http://hub/broadcast", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(event),
+      })
+      .catch(() => undefined);
+    if (waitUntil) waitUntil(p);
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -245,28 +270,26 @@ export class SpockRunner extends DurableObject<Env> {
     const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
     await Promise.all(
       missing.map(async (hash) => {
-        const blob = await storage.getArtifact(hash);
-        if (!blob) {
-          throw new Error(`artifact ${hash} not found in KeystoneDB`);
+        const bytes = await storage.getArtifact(hash);
+        if (!bytes) {
+          throw new Error(`artifact ${hash} missing from KeystoneDB`);
         }
         const putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
           method: "PUT",
           headers: { "content-type": "application/octet-stream" },
-          body: blob,
+          body: bytes,
         });
         if (!putRes.ok) {
           const text = await putRes.text();
-          throw new Error(
-            `failed syncing artifact ${hash} to container: ${putRes.status} ${text}`,
-          );
+          throw new Error(`failed pushing artifact ${hash} to container: ${putRes.status} ${text}`);
         }
         this.syncedHashes.add(hash);
       }),
     );
   }
 
-  private async syncSnapshots(port: Fetcher, ids: readonly string[]): Promise<void> {
-    const unique = Array.from(new Set(ids.filter(Boolean)));
+  private async syncSnapshots(port: Fetcher, snapshotIds: string[]): Promise<void> {
+    const unique = Array.from(new Set(snapshotIds.filter(Boolean)));
     const unchecked = unique.filter((id) => !this.syncedSnapshots.has(id));
     if (unchecked.length === 0) return;
 
@@ -286,22 +309,26 @@ export class SpockRunner extends DurableObject<Env> {
     if (missing.length === 0) return;
 
     if (!this.env.SNAPSHOTS) {
-      throw new Error("SNAPSHOTS R2 bucket is not bound");
+      throw new Error("SNAPSHOTS R2 bucket binding is not configured");
     }
     const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
     await Promise.all(
       missing.map(async (id) => {
         const meta = await storage.getSnapshotMeta(id);
-        if (!meta) throw new Error(`snapshot ${id} not found in KeystoneDB`);
-        const obj = await this.env.SNAPSHOTS!.get(meta.r2Key);
-        if (!obj) throw new Error(`snapshot blob ${meta.r2Key} not found in R2`);
+        const r2Key = meta?.r2Key ?? `snapshots/${id}`;
+        const obj = await this.env.SNAPSHOTS!.get(r2Key);
+        if (!obj) {
+          throw new Error(`snapshot ${id} missing from R2 (${r2Key})`);
+        }
+        const buf = await obj.arrayBuffer();
         const putRes = await port.fetch(`http://container/internal/snapshots/${id}`, {
           method: "PUT",
           headers: { "content-type": "application/octet-stream" },
-          body: await obj.arrayBuffer(),
+          body: buf,
         });
         if (!putRes.ok) {
-          throw new Error(`failed syncing snapshot ${id} to container: ${putRes.status}`);
+          const text = await putRes.text();
+          throw new Error(`failed pushing snapshot ${id} to container: ${putRes.status} ${text}`);
         }
         this.syncedSnapshots.add(id);
       }),
@@ -311,318 +338,94 @@ export class SpockRunner extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     try {
-      if (request.method === "GET" && url.pathname === "/health") {
+      if (url.pathname === "/internal/health") {
         const port = await this.ensureReady();
-        return await port.fetch("http://container/health");
-      }
-
-      if (request.method === "POST" && url.pathname === "/internal/snapshots/capture") {
-        const body = (await request.json()) as SnapshotCaptureRequest;
-        const port = await this.ensureReady(body.instance_type);
-        await this.syncArtifacts(port, body.files);
-        return await port.fetch("http://container/internal/snapshots/capture", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-          signal: request.signal,
-        });
+        return port.fetch("http://container/health");
       }
 
       if (request.method === "POST" && url.pathname === "/internal/test") {
-        const body = (await request.json()) as TestShardRequest;
-        const port = await this.ensureReady(body.instance_type);
-        await this.syncArtifacts(port, body.files);
-        const snapIds = [body.snapshot_id, body.cwasm_snapshot_id].filter(
-          (s): s is string => typeof s === "string" && s.length > 0,
+        const payload = (await request.json()) as TestShardRequest & { instance_type?: string };
+        const port = await this.ensureReady(payload.instance_type);
+        await this.syncArtifacts(port, payload.files);
+        const snapIds = [payload.snapshot_id, payload.cwasm_snapshot_id].filter(
+          (v): v is string => typeof v === "string" && v.length > 0,
         );
         if (snapIds.length > 0) {
           await this.syncSnapshots(port, snapIds);
         }
-        return await port.fetch("http://container/internal/test", {
+        return port.fetch("http://container/internal/test", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-          signal: request.signal,
+          body: JSON.stringify(payload),
         });
       }
 
-      if (request.method === "POST" && url.pathname === "/internal/check") {
-        const body = (await request.json()) as CloudCheckRequest;
-        const port = await this.ensureReady(body.instance_type);
-        await this.syncArtifacts(port, body.files);
-        return await port.fetch("http://container/internal/check", {
+      if (request.method === "POST" && url.pathname === "/internal/snapshots/capture") {
+        const payload = (await request.json()) as SnapshotCaptureRequest & {
+          instance_type?: string;
+        };
+        const port = await this.ensureReady(payload.instance_type);
+        await this.syncArtifacts(port, [{ path: "module.wasm", hash: payload.wasm_hash }]);
+        return port.fetch("http://container/internal/snapshots/capture", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-          signal: request.signal,
+          body: JSON.stringify(payload),
         });
       }
 
-      if (request.method === "POST" && url.pathname === "/internal/prove") {
-        const body = (await request.json()) as CloudProveRequest;
-        const port = await this.ensureReady(body.instance_type);
-        await this.syncArtifacts(port, body.files);
-        return await port.fetch("http://container/internal/prove", {
+      if (
+        request.method === "POST" &&
+        (url.pathname === "/internal/check" || url.pathname === "/internal/prove")
+      ) {
+        const payload = (await request.json()) as (CloudCheckRequest | CloudProveRequest) & {
+          instance_type?: string;
+        };
+        const port = await this.ensureReady(payload.instance_type);
+        await this.syncArtifacts(port, payload.files);
+        return port.fetch(`http://container${url.pathname}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-          signal: request.signal,
+          body: JSON.stringify(payload),
         });
       }
 
-      return jsonResponse({ error: `unknown runner route: ${url.pathname}` }, 404);
+      return new Response(JSON.stringify({ error: "not found" }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return jsonResponse({ error: msg }, 502);
+      return new Response(
+        JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+        { status: 500, headers: { "content-type": "application/json" } },
+      );
     }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Main Worker HTTP router
+// Job orchestration helpers (with real-time EventHub broadcasts)
 // ---------------------------------------------------------------------------
 
-async function handleArtifactsUpload(request: Request, storage: SpockStorage): Promise<Response> {
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-
-  // Raw binary upload (fast path for .wasm modules).
-  if (contentType.startsWith("application/octet-stream")) {
-    const bytes = await request.arrayBuffer();
-    const actualHash = await sha256Hex(bytes);
-    const claimedHash = request.headers.get("x-spock-hash")?.trim().toLowerCase();
-    if (claimedHash && claimedHash !== actualHash) {
-      return jsonResponse(
-        { error: `sha256 mismatch: header=${claimedHash} actual=${actualHash}` },
-        400,
-      );
-    }
-    const kind = request.headers.get("x-spock-kind") ?? "file";
-    const name = request.headers.get("x-spock-name") ?? actualHash;
-    const saved = await storage.putArtifact(actualHash, kind, name, bytes);
-    return jsonResponse(saved, 200);
-  }
-
-  // JSON check or batch upload.
-  const body = (await request.json()) as {
-    check?: string[];
-    hashes?: string[];
-    artifacts?: Array<{
-      hash?: string;
-      name?: string;
-      kind?: string;
-      content_base64: string;
-    }>;
-  };
-
-  if (Array.isArray(body.check) || Array.isArray(body.hashes)) {
-    const hashes = body.check ?? body.hashes ?? [];
-    const status = await storage.checkArtifacts(hashes);
-    return jsonResponse(status, 200);
-  }
-
-  if (Array.isArray(body.artifacts)) {
-    const stored = [];
-    for (const item of body.artifacts) {
-      const bytes = decodeBase64(item.content_base64);
-      const actualHash = await sha256Hex(bytes);
-      if (item.hash && item.hash.toLowerCase() !== actualHash) {
-        return jsonResponse(
-          {
-            error: `sha256 mismatch for ${item.name ?? "artifact"}: claimed=${item.hash} actual=${actualHash}`,
-          },
-          400,
-        );
-      }
-      const saved = await storage.putArtifact(
-        actualHash,
-        item.kind ?? "file",
-        item.name ?? actualHash,
-        bytes,
-      );
-      stored.push(saved);
-    }
-    return jsonResponse({ stored }, 200);
-  }
-
-  return jsonResponse(
-    { error: "expected application/octet-stream or JSON { check } / { artifacts }" },
-    400,
-  );
-}
-
-async function handleTestFanout(
-  request: Request,
-  env: Env,
+async function appendAndBroadcastLog(
   storage: SpockStorage,
-  identity: AuthIdentity,
-): Promise<Response> {
-  const started = Date.now();
-  const body = (await request.json()) as CloudTestRequest;
-
-  if (!Array.isArray(body.files) || body.files.length === 0) {
-    return jsonResponse({ error: "files must be a non-empty array" }, 400);
-  }
-  if (!body.spec || !body.test_name) {
-    return jsonResponse({ error: "spec and test_name are required" }, 400);
-  }
-
-  const seedStart = body.seed_start ?? 0;
-  const seedEnd = body.seed_end;
-  if (
-    !Number.isInteger(seedStart) ||
-    !Number.isInteger(seedEnd) ||
-    seedStart < 0 ||
-    seedEnd <= seedStart
-  ) {
-    return jsonResponse({ error: `invalid seed range [${seedStart}, ${seedEnd})` }, 400);
-  }
-
-  const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
-  if (missing.length > 0) {
-    return jsonResponse({ error: "missing artifacts", missing }, 422);
-  }
-
-  const runnerCfg = await storage.getRunnerConfig();
-  const requestedShards = body.shards ?? runnerCfg.defaultShards;
-  const shards = partitionSeeds(seedStart, seedEnd, requestedShards, runnerCfg.maxInstances);
-  const stopOnFail = body.stop_on_fail !== false;
-
-  // Auto-attach cached precompiled .cwasm snapshot from R2 when running a .wasm target.
-  const wasmFile = body.files.find((f) => f.path.endsWith(".wasm"));
-  const cwasmSnap = wasmFile ? await storage.findCwasmSnapshot(wasmFile.hash) : null;
-
-  const jobId = crypto.randomUUID();
-  await storage.createJob({
-    id: jobId,
-    kind: "test",
-    spec: body.spec,
-    testName: body.test_name,
-    user: identity.user,
-    shardsRequested: shards.length,
-  });
-
-  const controller = new AbortController();
-  let stoppedEarly = false;
-  const completed: ShardResponse[] = [];
-  const errors: string[] = [];
-
-  await Promise.all(
-    shards.map(async (shard) => {
-      const runnerName = `runner-${shard.index}`;
-      const stub = env.SPOCK_RUNNER.getByName(runnerName);
-      const shardReq: TestShardRequest = {
-        files: body.files,
-        spec: body.spec,
-        test_name: body.test_name,
-        seed_start: shard.seed_start,
-        seed_end: shard.seed_end,
-        steps: body.steps,
-        root: body.root,
-        single_seed: body.single_seed,
-        instance_type: body.instance_type,
-        snapshot_id: body.snapshot_id ?? null,
-        cwasm_snapshot_id: cwasmSnap?.id ?? null,
-      };
-      await storage.appendLog(
-        jobId,
-        "info",
-        runnerName,
-        `dispatching seeds [${shard.seed_start}..${shard.seed_end})`,
-      );
-      try {
-        const res = await stub.fetch("http://runner/internal/test", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(shardReq),
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          const text = await res.text();
-          const msg = `shard ${shard.index} [${shard.seed_start}..${shard.seed_end}): HTTP ${res.status}: ${text}`;
-          errors.push(msg);
-          await storage.appendLog(jobId, "error", runnerName, msg);
-          return;
-        }
-        const data = (await res.json()) as ShardResponse;
-        completed.push(data);
-        await storage.appendLog(
-          jobId,
-          data.result.passed ? "info" : "warn",
-          runnerName,
-          `finished [${shard.seed_start}..${shard.seed_end}) in ${data.elapsed_ms}ms: actual=${data.result.actual}${data.result.failed_seed !== null ? ` failed_seed=${data.result.failed_seed}` : ""}`,
-        );
-        await storage.updateJobProgress(jobId, {
-          shardsCompleted: completed.length,
-          runnerIds: completed.map((c) => c.runner_id),
-        });
-        if (stopOnFail && isSemanticFailure(data.result)) {
-          stoppedEarly = true;
-          controller.abort();
-        }
-      } catch (err) {
-        if (controller.signal.aborted && stoppedEarly) {
-          await storage.appendLog(
-            jobId,
-            "info",
-            runnerName,
-            `aborted early after failing seed found on another shard`,
-          );
-          return;
-        }
-        const msg = `shard ${shard.index}: ${err instanceof Error ? err.message : String(err)}`;
-        errors.push(msg);
-        await storage.appendLog(jobId, "error", runnerName, msg);
-      }
-    }),
-  );
-
-  const wallMs = Date.now() - started;
-  if (completed.length === 0) {
-    const errText = errors.join("; ") || "all test shards failed";
-    await storage.finishJob(jobId, {
-      status: "error",
-      shardsCompleted: 0,
-      wallMs,
-      runnerIds: [],
-      summary: errText,
-    });
-    return jsonResponse({ error: errText, job_id: jobId }, 502);
-  }
-
-  const hasSemantic = completed.some((s) => isSemanticFailure(s.result));
-  if (!hasSemantic && errors.length > 0) {
-    const errText = errors.join("; ");
-    await storage.finishJob(jobId, {
-      status: "error",
-      shardsCompleted: completed.length,
-      wallMs,
-      runnerIds: completed.map((c) => c.runner_id),
-      summary: errText,
-    });
-    return jsonResponse({ error: errText, job_id: jobId }, 502);
-  }
-
-  const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);
-  await storage.finishJob(jobId, {
-    status: aggregated.result.passed ? "passed" : "failed",
-    shardsCompleted: completed.length,
-    wallMs,
-    runnerIds: aggregated.cloud.runner_ids,
-    failedSeed: aggregated.result.failed_seed,
-    summary: `${aggregated.result.actual} (${aggregated.result.seeds_run} seeds, actions ${aggregated.result.actions_covered}/${aggregated.result.actions_total})`,
-    output: aggregated.result as unknown as JsonValue,
-  });
-
-  return jsonResponse({ ...aggregated, job_id: jobId }, 200);
+  publish: (ev: CloudEvent) => void,
+  jobId: string,
+  level: "info" | "warn" | "error",
+  runnerId: string,
+  message: string,
+): Promise<void> {
+  const entry = await storage.appendLog(jobId, level, runnerId, message);
+  publish({ type: "job:log", jobId, entry });
 }
 
-async function runSingleRunnerCommand(
+async function runCommandInContainer(
+  kind: "check" | "prove",
   body: CloudCheckRequest | CloudProveRequest,
   env: Env,
   storage: SpockStorage,
   identity: AuthIdentity,
-  kind: "check" | "prove",
-): Promise<{ status: number; jobId?: string; body: unknown }> {
+  publish: (ev: CloudEvent) => void,
+): Promise<{ status: number; jobId?: string; body: Record<string, unknown> }> {
   if (!Array.isArray(body.files) || body.files.length === 0) {
     return { status: 400, body: { error: "files must be a non-empty array" } };
   }
@@ -640,14 +443,22 @@ async function runSingleRunnerCommand(
   const specLabel = (body.paths && body.paths[0]) || body.files[0].path;
 
   const jobId = crypto.randomUUID();
-  await storage.createJob({
+  const created = await storage.createJob({
     id: jobId,
     kind,
     spec: specLabel,
     user: identity.user,
     shardsRequested: 1,
   });
-  await storage.appendLog(jobId, "info", runnerName, `running spock ${kind} on ${specLabel}`);
+  publish({ type: "job:created", job: created });
+  await appendAndBroadcastLog(
+    storage,
+    publish,
+    jobId,
+    "info",
+    runnerName,
+    `running spock ${kind} on ${specLabel}`,
+  );
 
   const stub = env.SPOCK_RUNNER.getByName(runnerName);
   const res = await stub.fetch(`http://runner/internal/${kind}`, {
@@ -660,24 +471,39 @@ async function runSingleRunnerCommand(
   if (!res.ok) {
     const text = await res.text();
     const msg = `runner ${kind} failed (${res.status}): ${text}`;
-    await storage.finishJob(jobId, {
+    const finished = await storage.finishJob(jobId, {
       status: "error",
       shardsCompleted: 0,
       wallMs,
       runnerIds: [runnerName],
       summary: msg,
     });
+    if (finished) publish({ type: "job:finished", job: finished });
     return { status: 502, jobId, body: { error: msg, job_id: jobId } };
   }
 
   const result = (await res.json()) as CommandRunResponse;
   if (result.stdout.trim()) {
-    await storage.appendLog(jobId, "info", result.runner_id, result.stdout.trim().slice(0, 4000));
+    await appendAndBroadcastLog(
+      storage,
+      publish,
+      jobId,
+      "info",
+      result.runner_id,
+      result.stdout.trim().slice(0, 4000),
+    );
   }
   if (result.stderr.trim()) {
-    await storage.appendLog(jobId, "warn", result.runner_id, result.stderr.trim().slice(0, 4000));
+    await appendAndBroadcastLog(
+      storage,
+      publish,
+      jobId,
+      "warn",
+      result.runner_id,
+      result.stderr.trim().slice(0, 4000),
+    );
   }
-  await storage.finishJob(jobId, {
+  const finished = await storage.finishJob(jobId, {
     status: result.exit_code === 0 ? "passed" : "failed",
     shardsCompleted: 1,
     wallMs,
@@ -685,6 +511,7 @@ async function runSingleRunnerCommand(
     summary: `exit_code=${result.exit_code}`,
     output: result as unknown as JsonValue,
   });
+  if (finished) publish({ type: "job:finished", job: finished });
 
   return { status: 200, jobId, body: { ...result, job_id: jobId } };
 }
@@ -705,8 +532,9 @@ function buildHealthPayload(
     auth_required: authRequired,
     authenticated: identity !== null,
     ...(identity ? { auth_mode: identity.authMode, user: identity.user } : {}),
-    admin_url: "/admin",
+    admin_url: "/",
     mcp_url: "/mcp",
+    ws_url: "/ws",
     container_pool: {
       max_instances: runnerCfg.maxInstances,
       default_instance_type: runnerCfg.defaultInstanceType,
@@ -717,284 +545,661 @@ function buildHealthPayload(
   };
 }
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname } = url;
-    const method = request.method;
-    const storage = openStorage(env, (p) => ctx.waitUntil(p));
-    const authRequired = isAuthRequired(env, url);
+// ---------------------------------------------------------------------------
+// Hono Application
+// ---------------------------------------------------------------------------
 
-    // Public health probe (still validates credentials if supplied).
-    if (method === "GET" && pathname === "/health") {
-      const runnerCfg = await storage.getRunnerConfig();
-      const hasAnyCred =
-        Boolean(ctx.access) ||
-        request.headers.has("authorization") ||
-        request.headers.has("cf-access-jwt-assertion") ||
-        request.headers.has("cf-access-token");
-      try {
-        const identity = await authenticateRequest(request, env, url, storage, ctx.access);
-        return jsonResponse(buildHealthPayload(env, authRequired, identity, runnerCfg), 200);
-      } catch (err) {
-        if (hasAnyCred && err instanceof AuthError) {
-          return jsonResponse({ ok: false, error: err.message }, err.status);
-        }
-        return jsonResponse(buildHealthPayload(env, authRequired, null, runnerCfg), 200);
-      }
-    }
+const app = new Hono<AppEnv>();
 
-    // All remaining routes (/v1/*, /admin*, /, /mcp) require valid authentication.
-    let identity: AuthIdentity;
-    try {
-      identity = await authenticateRequest(request, env, url, storage, ctx.access);
-    } catch (err) {
-      if (err instanceof AuthError) {
-        return jsonResponse({ error: err.message }, err.status);
-      }
-      return jsonResponse({ error: "authentication failed" }, 401);
-    }
-
-    // Device login: exchanges Cloudflare Access JWT (or bearer/local-dev) for a scoped device token.
-    if (method === "POST" && pathname === "/v1/auth/login") {
-      let deviceName = "cli";
-      try {
-        const parsed = (await request.json()) as { device_name?: string };
-        if (typeof parsed.device_name === "string" && parsed.device_name.trim()) {
-          deviceName = parsed.device_name.trim().slice(0, 64);
-        }
-      } catch {
-        // optional body
-      }
-      const token = generateDeviceToken();
-      const tokenHash = await sha256Hex(new TextEncoder().encode(token));
-      await storage.saveDeviceToken(tokenHash, {
-        id: crypto.randomUUID(),
-        user: identity.user,
-        ...(identity.email ? { email: identity.email } : {}),
-        deviceName,
-        createdAt: Date.now(),
-        revoked: false,
-      });
-      const runnerCfg = await storage.getRunnerConfig();
-      return jsonResponse({
-        token,
-        user: identity.user,
-        ...(identity.email ? { email: identity.email } : {}),
-        auth_mode: identity.authMode,
-        health: buildHealthPayload(env, authRequired, identity, runnerCfg),
-      });
-    }
-
-    // Live KeystoneDB-backed runner configuration (limits, shards, instance type, inactivity timeout).
-    if (method === "GET" && pathname === "/v1/config") {
-      const config = await storage.getRunnerConfig();
-      return jsonResponse({ config });
-    }
-    if (method === "PUT" && pathname === "/v1/config") {
-      let body: {
-        maxInstances?: number | null;
-        defaultShards?: number;
-        defaultInstanceType?: string;
-        inactivityTimeoutMs?: number;
-      };
-      try {
-        body = (await request.json()) as typeof body;
-      } catch {
-        return jsonResponse({ error: "invalid JSON body" }, 400);
-      }
-      try {
-        const config = await storage.updateRunnerConfig(body, identity.user);
-        return jsonResponse({ config });
-      } catch (err) {
-        return jsonResponse(
-          { error: err instanceof Error ? err.message : String(err) },
-          400,
-        );
-      }
-    }
-
-    // Admin panel UI + JSON/SSE log tailing API.
-    const adminRes = await handleAdminRequest(request, url, {
+// Public health probe (validates credentials when present).
+app.get("/health", async (c) => {
+  const url = new URL(c.req.url);
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const authRequired = isAuthRequired(c.env, url);
+  const runnerCfg = await storage.getRunnerConfig();
+  const hasAnyCred =
+    Boolean(c.executionCtx.access) ||
+    Boolean(c.req.header("authorization")) ||
+    Boolean(c.req.header("cf-access-jwt-assertion")) ||
+    Boolean(c.req.header("cf-access-token"));
+  try {
+    const identity = await authenticateRequest(
+      c.req.raw,
+      c.env,
+      url,
       storage,
-      version: env.SPOCK_CLOUD_VERSION ?? "0.17.0",
-      runtimes: DEFAULT_RUNTIMES,
-      user: identity.user,
-    });
-    if (adminRes) return adminRes;
-
-    // Remote Streamable HTTP MCP server.
-    if (pathname === "/mcp" || pathname === "/mcp/") {
-      return handleMcpRequest(request, {
-        storage,
-        version: env.SPOCK_CLOUD_VERSION ?? "0.17.0",
-        runtimes: DEFAULT_RUNTIMES,
-        user: identity.user,
-        runInlineCommand: async (kind, input) => {
-          const reqBody =
-            kind === "check"
-              ? ({
-                  files: [{ path: input.filename, hash: input.hash }],
-                  paths: [input.filename],
-                  model: input.model,
-                  symbolic: input.symbolic,
-                  json: input.json,
-                } satisfies CloudCheckRequest)
-              : ({
-                  files: [{ path: input.filename, hash: input.hash }],
-                  paths: [input.filename],
-                  model: input.model,
-                  solver: input.solver,
-                  timeout: input.timeout,
-                  json: input.json,
-                } satisfies CloudProveRequest);
-          const out = await runSingleRunnerCommand(reqBody, env, storage, identity, kind);
-          if (out.status !== 200) {
-            throw new Error(JSON.stringify(out.body));
-          }
-          return {
-            jobId: out.jobId ?? "unknown",
-            response: out.body as CommandRunResponse,
-          };
-        },
-      });
+      c.executionCtx.access,
+    );
+    return c.json(buildHealthPayload(c.env, authRequired, identity, runnerCfg), 200);
+  } catch (err) {
+    if (hasAnyCred && err instanceof AuthError) {
+      return c.json({ ok: false, error: err.message }, err.status as 401);
     }
+    return c.json(buildHealthPayload(c.env, authRequired, null, runnerCfg), 200);
+  }
+});
 
-    // Core /v1/* API.
-    if (method === "POST" && pathname === "/v1/artifacts/check") {
-      const body = (await request.json()) as { hashes?: string[] };
-      const status = await storage.checkArtifacts(Array.isArray(body.hashes) ? body.hashes : []);
-      return jsonResponse(status, 200);
+// Shared authentication + KeystoneDB + EventHub middleware for all API / WS / MCP routes.
+const requireAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const url = new URL(c.req.url);
+  const storage = openStorage(c.env, (p) => c.executionCtx.waitUntil(p));
+  const publish = makePublisher(c.env, (p) => c.executionCtx.waitUntil(p));
+  try {
+    const identity = await authenticateRequest(
+      c.req.raw,
+      c.env,
+      url,
+      storage,
+      c.executionCtx.access,
+    );
+    c.set("identity", identity);
+    c.set("storage", storage);
+    c.set("publish", publish);
+    await next();
+  } catch (err) {
+    if (err instanceof AuthError) {
+      return c.json({ error: err.message }, err.status as 401);
     }
+    return c.json({ error: "authentication failed" }, 401);
+  }
+};
 
-    if (method === "POST" && pathname === "/v1/artifacts") {
-      return handleArtifactsUpload(request, storage);
+app.use("/ws", requireAuth);
+app.use("/v1/*", requireAuth);
+app.use("/api/*", requireAuth);
+app.use("/admin/api/*", requireAuth);
+app.use("/mcp", requireAuth);
+app.use("/mcp/*", requireAuth);
+
+// Real-time WebSocket stream (Hibernatable Durable Object `EventHub`).
+app.get("/ws", async (c) => {
+  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+    return c.json({ error: "expected WebSocket upgrade" }, 426);
+  }
+  return c.env.EVENT_HUB.getByName("global").fetch(c.req.raw);
+});
+
+// Device login: exchanges Cloudflare Access identity for a KeystoneDB device token.
+app.post("/v1/auth/login", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const url = new URL(c.req.url);
+  let deviceName = "cli";
+  try {
+    const parsed = (await c.req.json()) as { device_name?: string };
+    if (typeof parsed.device_name === "string" && parsed.device_name.trim()) {
+      deviceName = parsed.device_name.trim().slice(0, 64);
     }
+  } catch {
+    // optional body
+  }
+  const token = generateDeviceToken();
+  const tokenHash = await sha256Hex(new TextEncoder().encode(token));
+  await storage.saveDeviceToken(tokenHash, {
+    id: crypto.randomUUID(),
+    user: identity.user,
+    ...(identity.email ? { email: identity.email } : {}),
+    deviceName,
+    createdAt: Date.now(),
+    revoked: false,
+  });
+  const runnerCfg = await storage.getRunnerConfig();
+  return c.json({
+    token,
+    user: identity.user,
+    ...(identity.email ? { email: identity.email } : {}),
+    auth_mode: identity.authMode,
+    health: buildHealthPayload(c.env, isAuthRequired(c.env, url), identity, runnerCfg),
+  });
+});
 
-    const headMatch = /^\/v1\/artifacts\/([0-9a-f]{64})$/.exec(pathname);
-    if (headMatch && method === "HEAD") {
-      const exists = await storage.hasArtifact(headMatch[1]);
-      return new Response(null, { status: exists ? 200 : 404 });
-    }
+// Live KeystoneDB runner config (shared by CLI `/v1/config`, SPA `/api/config`, legacy `/admin/api/config`).
+async function handleGetConfig(c: AppContext) {
+  const config = await c.get("storage").getRunnerConfig();
+  return c.json({ config });
+}
+async function handlePutConfig(c: AppContext) {
+  let body: {
+    maxInstances?: number | null;
+    defaultShards?: number;
+    defaultInstanceType?: string;
+    inactivityTimeoutMs?: number;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  try {
+    const config = await c.get("storage").updateRunnerConfig(body, c.get("identity").user);
+    c.get("publish")({ type: "config:updated", config });
+    return c.json({ config });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+}
 
-    // DST WASI snapshots backed by R2 blobs + KeystoneDB metadata index.
-    if (method === "GET" && pathname === "/v1/snapshots") {
-      const wasmHash = url.searchParams.get("wasm_hash") ?? undefined;
-      const kindRaw = url.searchParams.get("kind");
-      const kind = kindRaw === "cwasm" || kindRaw === "wasi-state" ? kindRaw : undefined;
-      const snapshots = await storage.listSnapshots({ wasmHash, kind, limit: 100 });
-      return jsonResponse({ snapshots }, 200);
-    }
+app.get("/v1/config", handleGetConfig);
+app.put("/v1/config", handlePutConfig);
+app.get("/api/config", handleGetConfig);
+app.put("/api/config", handlePutConfig);
+app.get("/admin/api/config", handleGetConfig);
+app.put("/admin/api/config", handlePutConfig);
 
-    if (method === "POST" && pathname === "/v1/snapshots") {
-      if (!env.SNAPSHOTS) {
-        return jsonResponse({ error: "SNAPSHOTS R2 bucket not configured" }, 503);
-      }
-      const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-      if (contentType.startsWith("application/octet-stream")) {
-        const bytes = await request.arrayBuffer();
-        const id = request.headers.get("x-spock-snapshot-id")?.trim() || crypto.randomUUID();
-        const kind =
-          request.headers.get("x-spock-snapshot-kind") === "cwasm" ? "cwasm" : "wasi-state";
-        const wasmHash = request.headers.get("x-spock-wasm-hash")?.trim() || (await sha256Hex(bytes));
-        const r2Key = `snapshots/${kind}/${id}`;
-        await env.SNAPSHOTS.put(r2Key, bytes);
-        const rec = {
-          id,
-          kind: kind as "cwasm" | "wasi-state",
-          wasmHash,
-          r2Key,
-          size: bytes.byteLength,
-          ...(request.headers.get("x-spock-label")
-            ? { label: request.headers.get("x-spock-label")! }
-            : {}),
-          user: identity.user,
-          createdAt: Date.now(),
+// Dashboard APIs (`/api/*` + backwards-compatible `/admin/api/*`).
+async function handleOverview(c: AppContext) {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const [active, recent, stats, config, snapshots] = await Promise.all([
+    storage.listActiveJobs(50),
+    storage.listRecentJobs(50),
+    storage.storageStats(),
+    storage.getRunnerConfig(),
+    storage.listSnapshots({ limit: 50 }),
+  ]);
+  return c.json({
+    service: "spock-cloud",
+    version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
+    user: identity.user,
+    auth_mode: identity.authMode,
+    runtimes: DEFAULT_RUNTIMES,
+    mcp_endpoint: "/mcp",
+    ws_endpoint: "/ws",
+    container_pool: {
+      max_instances: config.maxInstances,
+      default_instance_type: config.defaultInstanceType,
+      default_shards: config.defaultShards,
+      inactivity_timeout_ms: config.inactivityTimeoutMs,
+      scheduling_policy: "durable-object",
+    },
+    config,
+    storage: stats,
+    active_jobs: active,
+    recent_jobs: recent,
+    snapshots,
+  });
+}
+
+async function handleListJobs(c: AppContext) {
+  const status = c.req.query("status") ?? "all";
+  const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? "50") || 50));
+  const jobs =
+    status === "running"
+      ? await c.get("storage").listActiveJobs(limit)
+      : await c.get("storage").listRecentJobs(limit);
+  return c.json({ jobs });
+}
+
+async function handleGetJob(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const [job, logs] = await Promise.all([
+    c.get("storage").getJob(id),
+    c.get("storage").getJobLogs(id, 0, 500),
+  ]);
+  if (!job) return c.json({ error: "job not found" }, 404);
+  return c.json({ job, logs });
+}
+
+async function handleGetJobLogs(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const after = Math.max(0, Number(c.req.query("after") ?? "0") || 0);
+  const [job, logs] = await Promise.all([
+    c.get("storage").getJob(id),
+    c.get("storage").getJobLogs(id, after, 500),
+  ]);
+  if (!job) return c.json({ error: "job not found" }, 404);
+  return c.json({ job_id: id, status: job.status, logs });
+}
+
+app.get("/api/overview", handleOverview);
+app.get("/admin/api/overview", handleOverview);
+app.get("/api/jobs", handleListJobs);
+app.get("/admin/api/jobs", handleListJobs);
+app.get("/api/jobs/:id", handleGetJob);
+app.get("/admin/api/jobs/:id", handleGetJob);
+app.get("/api/jobs/:id/logs", handleGetJobLogs);
+app.get("/admin/api/jobs/:id/logs", handleGetJobLogs);
+
+app.get("/api/snapshots", async (c) => {
+  const wasmHash = c.req.query("wasm_hash") ?? undefined;
+  const rawKind = c.req.query("kind");
+  const kind = rawKind === "cwasm" || rawKind === "wasi-state" ? rawKind : undefined;
+  const snapshots = await c.get("storage").listSnapshots({ wasmHash, kind, limit: 100 });
+  return c.json({ snapshots });
+});
+
+// Interactive inline run from the web playground (`spock check` or `spock prove`).
+app.post("/api/run", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const publish = c.get("publish");
+  let body: {
+    kind?: "check" | "prove";
+    source?: string;
+    filename?: string;
+    model?: string;
+    symbolic?: boolean;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const source = typeof body.source === "string" ? body.source : "";
+  if (!source.trim()) return c.json({ error: "source is required" }, 400);
+  const kind = body.kind === "prove" ? "prove" : "check";
+  const filename =
+    typeof body.filename === "string" && body.filename.trim()
+      ? body.filename.trim()
+      : "spec/playground.spock";
+  const bytes = new TextEncoder().encode(source);
+  const hash = await sha256Hex(bytes);
+  await storage.putArtifact(hash, "spock", filename, bytes);
+  const reqPayload: CloudCheckRequest | CloudProveRequest =
+    kind === "check"
+      ? {
+          files: [{ path: filename, hash }],
+          paths: [filename],
+          model: body.model || undefined,
+          symbolic: body.symbolic === true,
+          json: true,
+        }
+      : {
+          files: [{ path: filename, hash }],
+          paths: [filename],
+          model: body.model || undefined,
+          json: true,
         };
-        await storage.saveSnapshotMeta(rec);
-        return jsonResponse({ snapshot: rec }, 200);
-      }
+  const out = await runCommandInContainer(kind, reqPayload, c.env, storage, identity, publish);
+  return c.json(out.body, out.status as 200);
+});
 
-      // Capture a WASI snapshot or .cwasm precompile inside a container and persist to R2.
-      const body = (await request.json()) as SnapshotCaptureRequest;
-      if (!Array.isArray(body.files) || body.files.length === 0 || !body.wasm_path || !body.wasm_hash) {
-        return jsonResponse({ error: "files, wasm_path, and wasm_hash are required" }, 400);
+// Remote Streamable HTTP MCP server.
+app.all("/mcp", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const publish = c.get("publish");
+  return handleMcpRequest(c.req.raw, {
+    storage,
+    version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
+    runtimes: DEFAULT_RUNTIMES,
+    user: identity.user,
+    runInlineCommand: async (kind, input) => {
+      const reqBody =
+        kind === "check"
+          ? ({
+              files: [{ path: input.filename, hash: input.hash }],
+              paths: [input.filename],
+              model: input.model,
+              symbolic: input.symbolic,
+              json: input.json,
+            } satisfies CloudCheckRequest)
+          : ({
+              files: [{ path: input.filename, hash: input.hash }],
+              paths: [input.filename],
+              model: input.model,
+              solver: input.solver,
+              timeout: input.timeout,
+              json: input.json,
+            } satisfies CloudProveRequest);
+      const out = await runCommandInContainer(kind, reqBody, c.env, storage, identity, publish);
+      if (out.status !== 200) {
+        throw new Error(String(out.body.error ?? `command failed (${out.status})`));
       }
-      const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
-      if (missing.length > 0) {
-        return jsonResponse({ error: "missing artifacts", missing }, 422);
-      }
-      const kind = body.kind === "cwasm" ? "cwasm" : "wasi-state";
-      const stub = env.SPOCK_RUNNER.getByName("snapshot-0");
-      const capRes = await stub.fetch("http://runner/internal/snapshots/capture", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!capRes.ok) {
-        return jsonResponse({ error: await capRes.text() }, 502);
-      }
-      const metaHeader = capRes.headers.get("x-spock-snapshot-meta");
-      const capMeta = metaHeader ? (JSON.parse(metaHeader) as Record<string, unknown>) : {};
-      const bytes = await capRes.arrayBuffer();
-      const id = kind === "cwasm" ? `cwasm-${body.wasm_hash.slice(0, 16)}` : crypto.randomUUID();
-      const r2Key = `snapshots/${kind}/${id}`;
-      await env.SNAPSHOTS.put(r2Key, bytes);
-      const rec = {
-        id,
-        kind: kind as "cwasm" | "wasi-state",
-        wasmHash: body.wasm_hash,
-        r2Key,
-        size: bytes.byteLength,
-        ...(typeof capMeta.seed === "number" ? { seed: capMeta.seed } : {}),
-        ...(typeof capMeta.steps === "number" ? { steps: capMeta.steps } : {}),
-        ...(typeof capMeta.virtual_ns === "number" ? { virtualNs: capMeta.virtual_ns } : {}),
-        ...(typeof capMeta.memory_bytes === "number" ? { memoryBytes: capMeta.memory_bytes } : {}),
-        ...(body.label ? { label: body.label } : {}),
-        user: identity.user,
-        createdAt: Date.now(),
+      return {
+        jobId: out.jobId ?? "",
+        response: out.body as unknown as CommandRunResponse,
       };
-      await storage.saveSnapshotMeta(rec);
-      return jsonResponse({ snapshot: rec }, 200);
-    }
+    },
+  });
+});
 
-    const snapGetMatch = /^\/v1\/snapshots\/([A-Za-z0-9._-]{1,128})$/.exec(pathname);
-    if (snapGetMatch && method === "GET") {
-      const meta = await storage.getSnapshotMeta(snapGetMatch[1]);
-      if (!meta) return jsonResponse({ error: "snapshot not found" }, 404);
-      if (url.searchParams.get("meta") === "1") {
-        return jsonResponse({ snapshot: meta }, 200);
+// Content-addressed artifacts (KeystoneDB).
+app.post("/v1/artifacts/check", async (c) => {
+  let body: { hashes?: unknown };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  if (!Array.isArray(body.hashes) || !body.hashes.every((h) => typeof h === "string")) {
+    return c.json({ error: "hashes must be an array of sha256 strings" }, 400);
+  }
+  const checked = await c.get("storage").checkArtifacts(body.hashes as string[]);
+  return c.json(checked);
+});
+
+app.post("/v1/artifacts", async (c) => {
+  const raw = await c.req.arrayBuffer();
+  const actualHash = await sha256Hex(raw);
+  const declaredHash = c.req.header("x-spock-sha256")?.trim().toLowerCase();
+  if (declaredHash && declaredHash !== actualHash) {
+    return c.json({ error: `sha256 mismatch: declared ${declaredHash}, actual ${actualHash}` }, 400);
+  }
+  const kind = c.req.header("x-spock-kind") ?? "blob";
+  const name = c.req.header("x-spock-name") ?? actualHash;
+  const saved = await c.get("storage").putArtifact(actualHash, kind, name, raw);
+  return c.json(saved);
+});
+
+// R2-backed DST WASI state & `.cwasm` snapshots.
+app.get("/v1/snapshots", async (c) => {
+  const wasmHash = c.req.query("wasm_hash") ?? undefined;
+  const rawKind = c.req.query("kind");
+  const kind = rawKind === "cwasm" || rawKind === "wasi-state" ? rawKind : undefined;
+  const snapshots = await c.get("storage").listSnapshots({ wasmHash, kind, limit: 100 });
+  return c.json({ snapshots });
+});
+
+app.get("/v1/snapshots/:id", async (c) => {
+  const id = c.req.param("id");
+  const meta = await c.get("storage").getSnapshotMeta(id);
+  if (!meta) return c.json({ error: "snapshot not found" }, 404);
+  if (c.req.query("download") === "1" && c.env.SNAPSHOTS) {
+    const obj = await c.env.SNAPSHOTS.get(meta.r2Key);
+    if (!obj) return c.json({ error: "snapshot blob missing in R2" }, 404);
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-spock-snapshot-id": meta.id,
+        "x-spock-snapshot-kind": meta.kind,
+      },
+    });
+  }
+  return c.json({ snapshot: meta });
+});
+
+app.post("/v1/snapshots", async (c) => {
+  if (!c.env.SNAPSHOTS) {
+    return c.json({ error: "SNAPSHOTS R2 bucket is not bound" }, 500);
+  }
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const publish = c.get("publish");
+  const ct = (c.req.header("content-type") ?? "").toLowerCase();
+
+  if (ct.includes("application/json")) {
+    let body: SnapshotCaptureRequest;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+    if (!body.wasm_hash || !(await storage.hasArtifact(body.wasm_hash))) {
+      return c.json({ error: "wasm_hash artifact missing; upload it via /v1/artifacts first" }, 422);
+    }
+    const kind = body.kind === "cwasm" ? "cwasm" : "wasi-state";
+    if (kind === "cwasm") {
+      const existing = await storage.findCwasmSnapshot(body.wasm_hash);
+      if (existing) return c.json({ snapshot: existing, cached: true });
+    }
+    const stub = c.env.SPOCK_RUNNER.getByName(`snapshot-${body.wasm_hash.slice(0, 8)}`);
+    const res = await stub.fetch("http://runner/internal/snapshots/capture", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      return c.json({ error: `snapshot capture failed: ${await res.text()}` }, 502);
+    }
+    const captured = (await res.json()) as {
+      snapshot_id: string;
+      kind: "cwasm" | "wasi-state";
+      wasm_hash: string;
+      size: number;
+      data_base64: string;
+      meta?: { seed?: number; steps?: number; virtual_ns?: number; memory_bytes?: number };
+    };
+    const bytes = decodeBase64(captured.data_base64);
+    const r2Key = `snapshots/${captured.snapshot_id}`;
+    await c.env.SNAPSHOTS.put(r2Key, bytes, {
+      customMetadata: { kind: captured.kind, wasmHash: captured.wasm_hash, user: identity.user },
+    });
+    const rec = {
+      id: captured.snapshot_id,
+      kind: captured.kind,
+      wasmHash: captured.wasm_hash,
+      r2Key,
+      size: bytes.byteLength,
+      ...(captured.meta?.seed !== undefined ? { seed: captured.meta.seed } : {}),
+      ...(captured.meta?.steps !== undefined ? { steps: captured.meta.steps } : {}),
+      ...(captured.meta?.virtual_ns !== undefined ? { virtualNs: captured.meta.virtual_ns } : {}),
+      ...(captured.meta?.memory_bytes !== undefined
+        ? { memoryBytes: captured.meta.memory_bytes }
+        : {}),
+      ...(body.label ? { label: body.label } : {}),
+      user: identity.user,
+      createdAt: Date.now(),
+    };
+    await storage.saveSnapshotMeta(rec);
+    publish({ type: "snapshot:created", snapshot: rec });
+    return c.json({ snapshot: rec, cached: false });
+  }
+
+  const raw = await c.req.arrayBuffer();
+  const id = await sha256Hex(raw);
+  const rawKind = c.req.header("x-spock-snapshot-kind");
+  const kind = rawKind === "cwasm" ? "cwasm" : "wasi-state";
+  const wasmHash = c.req.header("x-spock-wasm-hash") ?? "";
+  const label = c.req.header("x-spock-label") ?? undefined;
+  const r2Key = `snapshots/${id}`;
+  await c.env.SNAPSHOTS.put(r2Key, raw, {
+    customMetadata: { kind, wasmHash, user: identity.user },
+  });
+  const rec = {
+    id,
+    kind,
+    wasmHash,
+    r2Key,
+    size: raw.byteLength,
+    ...(label ? { label } : {}),
+    user: identity.user,
+    createdAt: Date.now(),
+  } as const;
+  await storage.saveSnapshotMeta(rec);
+  publish({ type: "snapshot:created", snapshot: rec });
+  return c.json({ snapshot: rec });
+});
+
+// Sharded `spock test` fan-out across Cloudflare Containers.
+app.post("/v1/test", async (c) => {
+  const storage = c.get("storage");
+  const identity = c.get("identity");
+  const publish = c.get("publish");
+  const started = Date.now();
+  let body: CloudTestRequest;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  if (!Array.isArray(body.files) || body.files.length === 0) {
+    return c.json({ error: "files must be a non-empty array" }, 400);
+  }
+  if (!body.spec || !body.test_name) {
+    return c.json({ error: "spec and test_name are required" }, 400);
+  }
+  const seedStart = Number(body.seed_start ?? 0);
+  const seedEnd = Number(body.seed_end ?? seedStart + 1);
+  if (!Number.isInteger(seedStart) || !Number.isInteger(seedEnd) || seedEnd <= seedStart) {
+    return c.json({ error: `invalid seed range [${seedStart}, ${seedEnd})` }, 400);
+  }
+
+  const { missing } = await storage.checkArtifacts(body.files.map((f) => f.hash));
+  if (missing.length > 0) {
+    return c.json({ error: "missing artifacts", missing }, 422);
+  }
+
+  const runnerCfg = await storage.getRunnerConfig();
+  const requestedShards = body.shards ?? runnerCfg.defaultShards;
+  const shards = partitionSeeds(seedStart, seedEnd, requestedShards, runnerCfg.maxInstances);
+  const stopOnFail = body.stop_on_fail !== false;
+
+  const wasmFile = body.files.find((f) => f.path.endsWith(".wasm"));
+  const cwasmSnap = wasmFile ? await storage.findCwasmSnapshot(wasmFile.hash) : null;
+
+  const jobId = crypto.randomUUID();
+  const created = await storage.createJob({
+    id: jobId,
+    kind: "test",
+    spec: body.spec,
+    testName: body.test_name,
+    user: identity.user,
+    shardsRequested: shards.length,
+  });
+  publish({ type: "job:created", job: created });
+
+  const controller = new AbortController();
+  let stoppedEarly = false;
+  const completed: ShardResponse[] = [];
+  const errors: string[] = [];
+
+  await Promise.all(
+    shards.map(async (shard) => {
+      if (controller.signal.aborted) return;
+      const runnerName = `shard-${shard.index}`;
+      const stub = c.env.SPOCK_RUNNER.getByName(runnerName);
+      const shardReq: TestShardRequest = {
+        files: body.files,
+        spec: body.spec,
+        test_name: body.test_name,
+        seed_start: shard.seed_start,
+        seed_end: shard.seed_end,
+        steps: body.steps,
+        root: body.root,
+        single_seed: body.single_seed && shards.length === 1,
+        ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
+        ...(cwasmSnap ? { cwasm_snapshot_id: cwasmSnap.id } : {}),
+      };
+      await appendAndBroadcastLog(
+        storage,
+        publish,
+        jobId,
+        "info",
+        runnerName,
+        `dispatching seeds [${shard.seed_start}, ${shard.seed_end})${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnap ? ` cwasm=${cwasmSnap.id.slice(0, 12)}` : ""}`,
+      );
+      try {
+        const res = await stub.fetch("http://runner/internal/test", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(shardReq),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const text = await res.text();
+          errors.push(`shard ${shard.index}: runner HTTP ${res.status}: ${text}`);
+          await appendAndBroadcastLog(
+            storage,
+            publish,
+            jobId,
+            "error",
+            runnerName,
+            `HTTP ${res.status}: ${text}`,
+          );
+          return;
+        }
+        const data = (await res.json()) as ShardResponse;
+        completed.push(data);
+        await storage.updateJobProgress(jobId, {
+          shardsCompleted: completed.length,
+          runnerIds: completed.map((s) => s.runner_id),
+        });
+        const updatedJob = await storage.getJob(jobId);
+        if (updatedJob) publish({ type: "job:updated", job: updatedJob });
+        await appendAndBroadcastLog(
+          storage,
+          publish,
+          jobId,
+          isSemanticFailure(data.result) ? "warn" : "info",
+          data.runner_id,
+          `shard [${shard.seed_start}, ${shard.seed_end}) -> ${data.result.actual} (${data.result.seeds_run} seeds in ${data.elapsed_ms}ms${data.result.failed_seed !== null ? `, failed_seed=${data.result.failed_seed}` : ""})`,
+        );
+        if (stopOnFail && isSemanticFailure(data.result)) {
+          stoppedEarly = true;
+          controller.abort();
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`shard ${shard.index}: ${msg}`);
+          await appendAndBroadcastLog(storage, publish, jobId, "error", runnerName, msg);
+        }
       }
-      if (!env.SNAPSHOTS) {
-        return jsonResponse({ error: "SNAPSHOTS R2 bucket not configured" }, 503);
-      }
-      const obj = await env.SNAPSHOTS.get(meta.r2Key);
-      if (!obj) return jsonResponse({ error: "snapshot blob missing in R2" }, 404);
-      return new Response(obj.body, {
-        status: 200,
-        headers: {
-          "content-type": "application/octet-stream",
-          "x-spock-snapshot-meta": JSON.stringify(meta),
-        },
-      });
-    }
+    }),
+  );
 
-    if (method === "POST" && pathname === "/v1/test") {
-      return handleTestFanout(request, env, storage, identity);
-    }
+  const wallMs = Date.now() - started;
+  if (completed.length === 0) {
+    const msg = errors.join("; ") || "all shards failed";
+    const finished = await storage.finishJob(jobId, {
+      status: "error",
+      shardsCompleted: 0,
+      wallMs,
+      runnerIds: [],
+      summary: msg,
+    });
+    if (finished) publish({ type: "job:finished", job: finished });
+    return c.json({ error: msg, job_id: jobId }, 502);
+  }
 
-    if (method === "POST" && pathname === "/v1/check") {
-      const body = (await request.json()) as CloudCheckRequest;
-      const out = await runSingleRunnerCommand(body, env, storage, identity, "check");
-      return jsonResponse(out.body, out.status);
-    }
+  const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);
+  const finished = await storage.finishJob(jobId, {
+    status: aggregated.result.passed ? "passed" : "failed",
+    shardsCompleted: completed.length,
+    wallMs,
+    runnerIds: completed.map((s) => s.runner_id),
+    failedSeed: aggregated.result.failed_seed,
+    summary: `${aggregated.result.actual} (${aggregated.result.seeds_run} seeds, ${aggregated.result.actions_covered}/${aggregated.result.actions_total} actions)`,
+    output: aggregated.result as unknown as JsonValue,
+  });
+  if (finished) publish({ type: "job:finished", job: finished });
+  return c.json({ ...aggregated, job_id: jobId });
+});
 
-    if (method === "POST" && pathname === "/v1/prove") {
-      const body = (await request.json()) as CloudProveRequest;
-      const out = await runSingleRunnerCommand(body, env, storage, identity, "prove");
-      return jsonResponse(out.body, out.status);
-    }
+app.post("/v1/check", async (c) => {
+  let body: CloudCheckRequest;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const out = await runCommandInContainer(
+    "check",
+    body,
+    c.env,
+    c.get("storage"),
+    c.get("identity"),
+    c.get("publish"),
+  );
+  return c.json(out.body, out.status as 200);
+});
 
-    return jsonResponse({ error: `not found: ${method} ${pathname}` }, 404);
-  },
-} satisfies ExportedHandler<Env>;
+app.post("/v1/prove", async (c) => {
+  let body: CloudProveRequest;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const out = await runCommandInContainer(
+    "prove",
+    body,
+    c.env,
+    c.get("storage"),
+    c.get("identity"),
+    c.get("publish"),
+  );
+  return c.json(out.body, out.status as 200);
+});
+
+// Fallback: serve the React + @cloudflare/kumo SPA from Static Assets.
+app.all("*", async (c) => {
+  if (c.env.ASSETS) {
+    return c.env.ASSETS.fetch(c.req.raw);
+  }
+  return c.json({ error: "not found" }, 404);
+});
+
+export default app;

@@ -188,7 +188,7 @@ export function verifyBearerAuth(
 
 export async function sha256Hex(data: ArrayBuffer | Uint8Array): Promise<string> {
   const view = data instanceof Uint8Array ? data : new Uint8Array(data);
-  const digest = await crypto.subtle.digest("SHA-256", view);
+  const digest = await crypto.subtle.digest("SHA-256", view as BufferSource);
   const bytes = new Uint8Array(digest);
   let out = "";
   for (let i = 0; i < bytes.length; i++) {

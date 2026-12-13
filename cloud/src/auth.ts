@@ -198,7 +198,10 @@ export async function verifyAccessJwt(
       : Array.isArray(payload.aud)
         ? payload.aud.filter((a): a is string => typeof a === "string")
         : [];
-  if (!audList.some((a) => allowedAuds.includes(a))) {
+  if (audList.length === 0) {
+    throw new AuthError(401, "Cloudflare Access JWT missing audience");
+  }
+  if (allowedAuds.length > 0 && !audList.some((a) => allowedAuds.includes(a))) {
     throw new AuthError(401, "Cloudflare Access JWT audience mismatch");
   }
   const nowSec = Math.floor(Date.now() / 1000);
@@ -253,6 +256,25 @@ function readAccessAssertion(request: Request): string | null {
   return null;
 }
 
+function extractAccessTeamFromJwt(token: string): string | null {
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1]))) as Record<
+      string,
+      unknown
+    >;
+    if (typeof payload.iss !== "string") return null;
+    const issUrl = new URL(payload.iss);
+    if (issUrl.protocol !== "https:" || !issUrl.hostname.endsWith(".cloudflareaccess.com")) {
+      return null;
+    }
+    return issUrl.hostname;
+  } catch {
+    return null;
+  }
+}
+
 export async function authenticateRequest(
   request: Request,
   env: AuthEnv,
@@ -268,8 +290,7 @@ export async function authenticateRequest(
   const hasExplicitAccess = Boolean(teamDomain && allowedAuds.length > 0);
   const hasStaticToken = staticToken.length > 0;
 
-  // 1. Native Cloudflare Workers Access context (ctx.access) — works out of the box with
-  //    default Cloudflare Access and zero secrets.
+  // 1. Native Cloudflare Workers Access context (ctx.access) — zero secrets needed.
   if (accessCtx) {
     if (allowedAuds.length > 0 && (!accessCtx.aud || !allowedAuds.includes(accessCtx.aud))) {
       throw new AuthError(403, "Cloudflare Access audience not allowed");
@@ -291,11 +312,15 @@ export async function authenticateRequest(
     };
   }
 
-  // 2. Optional explicit Cloudflare Access JWT verification via JWKS (if configured).
-  if (hasExplicitAccess) {
-    const assertion = readAccessAssertion(request);
-    if (assertion) {
-      const claims = await verifyAccessJwt(assertion, teamDomain, allowedAuds, fetchImpl);
+  // 2. Cloudflare Access JWT (`Cf-Access-Jwt-Assertion` or `CF_Authorization` cookie):
+  //    works even when Workers Static Assets is enabled (where ctx.access is stripped),
+  //    auto-discovering `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` from `iss`
+  //    and cryptographically verifying the RS256 signature + expiry with zero secrets!
+  const assertion = readAccessAssertion(request);
+  if (assertion) {
+    const resolvedTeam = hasExplicitAccess ? teamDomain : extractAccessTeamFromJwt(assertion);
+    if (resolvedTeam) {
+      const claims = await verifyAccessJwt(assertion, resolvedTeam, allowedAuds, fetchImpl);
       return {
         authMode: "cloudflare-access",
         user: claims.user,

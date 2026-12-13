@@ -16,7 +16,6 @@ import {
 } from "../src/protocol.ts";
 import { MemoryKeystoneTable, SpockStorage } from "../src/storage.ts";
 import { authenticateRequest } from "../src/auth.ts";
-import { handleAdminRequest } from "../src/admin.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
 
 describe("protocol: auth and hashing", () => {
@@ -583,71 +582,54 @@ describe("auth, admin panel, and remote MCP server", () => {
     assert.equal(tokAuth.user, "leo@cloudflare.com");
   });
 
-  it("serves admin HTML, JSON APIs, and SSE log stream", async () => {
+  it("reads and updates live runner config via MCP spock_cloud_config_{get,set}", async () => {
     const storage = makeMemoryStorage();
-    await storage.createJob({
-      id: "job-admin-1",
-      kind: "check",
-      user: "leo@example.com",
-      spec: "spec/a.spock",
-      shardsRequested: 1,
-    });
-    await storage.appendLog("job-admin-1", "info", "runner-0", "model ok");
-    await storage.finishJob("job-admin-1", {
-      status: "passed",
-      shardsCompleted: 1,
-      wallMs: 12,
-      runnerIds: ["runner-0"],
-      summary: "ok",
-    });
-
-    const adminCtx = {
+    const deps = {
       storage,
-      user: "leo@example.com",
+      user: "alice@example.com",
       version: "0.2.0",
       runtimes: ["wasm", "js"],
+      runInlineCommand: async () => ({
+        jobId: "j0",
+        response: { exit_code: 0, stdout: '{"ok":true}', stderr: "", elapsed_ms: 5, runner_id: "r0" },
+      }),
     };
 
-    const htmlRes = await handleAdminRequest(
-      new Request("http://127.0.0.1/admin"),
-      new URL("http://127.0.0.1/admin"),
-      adminCtx,
-    );
-    assert.equal(htmlRes.status, 200);
-    assert.match(await htmlRes.text(), /spock cloud/);
-
-    const overview = await handleAdminRequest(
-      new Request("http://127.0.0.1/admin/api/overview"),
-      new URL("http://127.0.0.1/admin/api/overview"),
-      adminCtx,
-    ).then((r) => r.json());
-    assert.equal(overview.service, "spock-cloud");
-    assert.equal(overview.recent_jobs.length, 1);
-    assert.equal(overview.container_pool.max_instances, null);
-
-    // PUT /admin/api/config persists live runner settings to KeystoneDB
-    const putCfg = await handleAdminRequest(
-      new Request("http://127.0.0.1/admin/api/config", {
-        method: "PUT",
+    const setRes = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ maxInstances: 32, inactivityTimeoutMs: 120_000 }),
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "spock_cloud_config_set",
+            arguments: { maxInstances: 32, inactivityTimeoutMs: 120_000 },
+          },
+        }),
       }),
-      new URL("http://127.0.0.1/admin/api/config"),
-      adminCtx,
+      deps,
     ).then((r) => r.json());
-    assert.equal(putCfg.config.maxInstances, 32);
-    assert.equal(putCfg.config.inactivityTimeoutMs, 120_000);
+    const setParsed = JSON.parse(setRes.result.content[0].text);
+    assert.equal(setParsed.config.maxInstances, 32);
+    assert.equal(setParsed.config.inactivityTimeoutMs, 120_000);
 
-    const sseRes = await handleAdminRequest(
-      new Request("http://127.0.0.1/admin/api/jobs/job-admin-1/stream"),
-      new URL("http://127.0.0.1/admin/api/jobs/job-admin-1/stream"),
-      adminCtx,
-    );
-    assert.equal(sseRes.headers.get("content-type"), "text/event-stream; charset=utf-8");
-    const sseText = await sseRes.text();
-    assert.match(sseText, /event: log/);
-    assert.match(sseText, /model ok/);
-    assert.match(sseText, /event: done/);
+    const getRes = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: { name: "spock_cloud_config_get", arguments: {} },
+        }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    const getParsed = JSON.parse(getRes.result.content[0].text);
+    assert.equal(getParsed.config.maxInstances, 32);
   });
 
   it("handles Streamable HTTP MCP initialize, tools/list, and tools/call", async () => {

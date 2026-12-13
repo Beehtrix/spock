@@ -18,14 +18,20 @@ RUN if [ -f /usr/local/share/ca-certificates/.docker-build-ca.crt ]; then \
 
 WORKDIR /src
 
-# Copy workspace manifests and crates to compile `spock`.
+# Copy workspace manifests and crates to compile `spock` and `spock-dst-wasm`.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY dst/spock-dst-wasm ./dst/spock-dst-wasm
 
-RUN cargo build --release --locked -p spock-cli --bin spock \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    --mount=type=cache,target=/src/dst/spock-dst-wasm/target \
+    cargo build --release --locked -p spock-cli --bin spock \
  && cargo build --release --locked --manifest-path dst/spock-dst-wasm/Cargo.toml \
- && strip target/release/spock dst/spock-dst-wasm/target/release/spock-dst-wasm
+ && cp target/release/spock /usr/local/bin/spock \
+ && cp dst/spock-dst-wasm/target/release/spock-dst-wasm /usr/local/bin/spock-dst-wasm \
+ && strip /usr/local/bin/spock /usr/local/bin/spock-dst-wasm
 
 FROM node:22-bookworm-slim AS runtime
 
@@ -40,8 +46,8 @@ RUN useradd --system --uid 10001 --create-home spock \
  && mkdir -p /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs \
  && chown -R spock:spock /opt/spock-runner /var/cache/spock-artifacts /var/cache/spock-snapshots /tmp/spock-jobs
 
-COPY --from=builder /src/target/release/spock /usr/local/bin/spock
-COPY --from=builder /src/dst/spock-dst-wasm/target/release/spock-dst-wasm /usr/local/bin/spock-dst-wasm
+COPY --from=builder /usr/local/bin/spock /usr/local/bin/spock
+COPY --from=builder /usr/local/bin/spock-dst-wasm /usr/local/bin/spock-dst-wasm
 COPY cloud/runner/server.mjs /opt/spock-runner/server.mjs
 
 USER spock

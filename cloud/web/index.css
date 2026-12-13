@@ -1,0 +1,19 @@
+@import "tailwindcss";
+@import "@cloudflare/kumo/styles";
+@source "../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  [data-mode="dark"] {
+    color-scheme: dark;
+  }
+
+  [data-mode="light"] {
+    color-scheme: light;
+  }
+}
