@@ -26,6 +26,12 @@ import {
   generateDeviceToken,
   isAuthRequired,
 } from "./auth.ts";
+import {
+  type CoordinatedJobInput,
+  JobCoordinatorCore,
+  type R2ListableBucket,
+  sweepExpiredR2Artifacts,
+} from "./coordinator.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
 import { handleMcpRequest } from "./mcp.ts";
 import {
@@ -34,11 +40,9 @@ import {
   type CloudProveRequest,
   type CloudTestRequest,
   type CommandRunResponse,
-  type ShardResponse,
   type SnapshotCaptureRequest,
   type TestShardRequest,
-  aggregateTestShards,
-  isSemanticFailure,
+  findPrimaryWasmArtifact,
   parseInstanceTypeOrThrow,
   partitionSeeds,
   resolveShardPoolTag,
@@ -64,13 +68,11 @@ const MAX_SHARD_TIMEOUT_MS = 60 * 60 * 1000; // 60-minute max per-shard timeout.
 const MAX_SEEDS_PER_REQUEST = 1_000_000;
 const MAX_SHARDS_PER_REQUEST = 64;
 
-// In-isolate active job AbortControllers so POST /v1/jobs/:id/cancel aborts in-flight shard fetches immediately.
-const activeJobControllers = new Map<string, AbortController>();
-
 export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
   SNAPSHOTS?: R2Bucket;
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
+  JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
   EVENT_HUB: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
@@ -128,6 +130,94 @@ function makePublisher(
       .catch(() => undefined);
     if (waitUntil) waitUntil(p);
   };
+}
+
+// ---------------------------------------------------------------------------
+// Stateful SpockJobCoordinator (Durable Object keyed by jobId)
+// Owns multi-minute/hour async campaign lifetime, cross-isolate cancellation,
+// and a Durable Object watchdog alarm so jobs never get stuck "running".
+// ---------------------------------------------------------------------------
+
+export class SpockJobCoordinator extends DurableObject<Env> {
+  private readonly core: JobCoordinatorCore;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.core = new JobCoordinatorCore({
+      storage: openStorage(env, (p) => ctx.waitUntil(p)),
+      publish: makePublisher(env, (p) => ctx.waitUntil(p)),
+      alarmStorage: {
+        put: (k, v) => ctx.storage.put(k, v),
+        get: <T>(k: string) => ctx.storage.get<T>(k),
+        delete: (k) => ctx.storage.delete(k),
+        setAlarm: (t) => ctx.storage.setAlarm(t),
+        deleteAlarm: () => ctx.storage.deleteAlarm(),
+      },
+      dispatchShard: (runnerName, shardReq, signal) => {
+        const stub = env.SPOCK_RUNNER.getByName(runnerName);
+        return stub.fetch("http://runner/internal/test", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(shardReq),
+          signal,
+        });
+      },
+    });
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/start") {
+      const input = (await request.json()) as CoordinatedJobInput & { async?: boolean };
+      const runPromise = this.core.run(input);
+      if (input.async) {
+        // Active shard fetches + DO watchdog alarm keep this DO alive for the full campaign.
+        this.ctx.waitUntil(
+          runPromise.catch((err) => {
+            console.error(`[SpockJobCoordinator] job ${input.jobId} crashed:`, err);
+          }),
+        );
+        return Response.json(
+          {
+            job_id: input.jobId,
+            status: "running",
+            shards: input.shards.length,
+            instance_type: input.effectiveInstanceType,
+            poll_url: `/v1/jobs/${input.jobId}`,
+            cancel_url: `/v1/jobs/${input.jobId}/cancel`,
+          },
+          { status: 202 },
+        );
+      }
+      const outcome = await runPromise;
+      return Response.json(outcome.payload, { status: outcome.ok ? 200 : outcome.status });
+    }
+
+    if (request.method === "POST" && url.pathname === "/cancel") {
+      let jobId = "";
+      let reason = "cancelled by user";
+      try {
+        const body = (await request.json()) as { jobId?: string; reason?: string };
+        if (typeof body?.jobId === "string") jobId = body.jobId;
+        if (typeof body?.reason === "string" && body.reason.trim()) {
+          reason = body.reason.trim().slice(0, 200);
+        }
+      } catch {
+        // optional body
+      }
+      const updated = await this.core.cancel(jobId, reason);
+      if (!updated) {
+        return Response.json({ error: "job not found" }, { status: 404 });
+      }
+      return Response.json({ job: updated, cancelled: updated.status === "cancelled" });
+    }
+
+    return Response.json({ error: "not found" }, { status: 404 });
+  }
+
+  override async alarm(): Promise<void> {
+    await this.core.onAlarm();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -848,10 +938,19 @@ async function handleCancelJob(c: AppContext) {
   } catch {
     // optional JSON body
   }
-  const ac = activeJobControllers.get(id);
-  if (ac) {
-    ac.abort(new Error(reason));
-    activeJobControllers.delete(id);
+  // Route cancel directly to the job's SpockJobCoordinator DO so in-flight shard fetches abort across isolates.
+  if (c.env.JOB_COORDINATOR) {
+    const stub = c.env.JOB_COORDINATOR.getByName(id);
+    const res = await stub.fetch("http://coordinator/cancel", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jobId: id, reason }),
+    });
+    const text = await res.text();
+    return new Response(text, {
+      status: res.status,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    });
   }
   const updated = await c.get("storage").cancelJob(id, reason);
   if (!updated) return c.json({ error: "job not found" }, 404);
@@ -963,6 +1062,18 @@ app.all("/mcp", async (c) => {
 });
 
 // Content-addressed artifacts (KeystoneDB).
+app.post("/v1/artifacts/gc", async (c) => {
+  if (!c.env.SNAPSHOTS) {
+    return c.json({ error: "SNAPSHOTS R2 bucket is not bound" }, 500);
+  }
+  const summary = await sweepExpiredR2Artifacts(
+    c.env.SNAPSHOTS as unknown as R2ListableBucket,
+    Date.now(),
+    DEFAULT_ARTIFACT_TTL_MS,
+  );
+  return c.json(summary);
+});
+
 app.post("/v1/artifacts/check", async (c) => {
   let body: { hashes?: unknown };
   try {
@@ -1246,6 +1357,15 @@ app.post("/v1/test", async (c) => {
   if (!body.spec || !body.test_name) {
     return c.json({ error: "spec and test_name are required" }, 400);
   }
+  if (Array.isArray(body.runtime_cmds) && body.runtime_cmds.length > 0) {
+    return c.json(
+      {
+        error:
+          "runtime_cmds overrides are disabled on spock cloud for security; use built-in container runtimes",
+      },
+      400,
+    );
+  }
   const seedStart = Number(body.seed_start ?? 0);
   const seedEnd = Number(body.seed_end ?? seedStart + 1);
   if (!Number.isInteger(seedStart) || !Number.isInteger(seedEnd) || seedEnd <= seedStart) {
@@ -1291,7 +1411,18 @@ app.post("/v1/test", async (c) => {
       ? Math.min(MAX_SHARD_TIMEOUT_MS, Math.max(10_000, Math.floor(body.shard_timeout_ms)))
       : DEFAULT_SHARD_TIMEOUT_MS;
 
-  const wasmFile = body.files.find((f) => !f.extract && f.path.endsWith(".wasm"));
+  // Match both `.wasm` paths and non-`.wasm` WASM binaries (e.g., Ruby's `usr/local/bin/ruby` with kind="wasm").
+  let wasmFile = findPrimaryWasmArtifact(body.files);
+  if (!wasmFile) {
+    for (const f of body.files) {
+      if (f.extract) continue;
+      const meta = await storage.getArtifactMeta(f.hash);
+      if (meta?.kind === "wasm") {
+        wasmFile = f;
+        break;
+      }
+    }
+  }
   const cwasmSnap = wasmFile ? await storage.findCwasmSnapshot(wasmFile.hash) : null;
 
   const jobId = crypto.randomUUID();
@@ -1305,179 +1436,30 @@ app.post("/v1/test", async (c) => {
   });
   publish({ type: "job:created", job: created });
 
-  const execute = async (): Promise<
-    | { ok: true; payload: Record<string, unknown> }
-    | { ok: false; status: number; payload: Record<string, unknown> }
-  > => {
-    const controller = new AbortController();
-    activeJobControllers.set(jobId, controller);
-    let stoppedEarly = false;
-    const completed: ShardResponse[] = [];
-    const errors: string[] = [];
-
-    try {
-    await Promise.all(
-      shards.map(async (shard) => {
-        if (controller.signal.aborted) return;
-        const curJob = await storage.getJob(jobId);
-        if (curJob?.status === "cancelled") {
-          controller.abort();
-          return;
-        }
-        const runnerName = `shard-${effectiveInstanceType}-${poolTag}${shard.index}`;
-        const stub = c.env.SPOCK_RUNNER.getByName(runnerName);
-        const shardReq: TestShardRequest = {
-          files: body.files,
-          spec: body.spec,
-          test_name: body.test_name,
-          seed_start: shard.seed_start,
-          seed_end: shard.seed_end,
-          steps: body.steps,
-          root: body.root,
-          single_seed: body.single_seed && shards.length === 1,
-          instance_type: effectiveInstanceType,
-          shard_timeout_ms: shardTimeoutMs,
-          ...(body.snapshot_id ? { snapshot_id: body.snapshot_id } : {}),
-          ...(cwasmSnap ? { cwasm_snapshot_id: cwasmSnap.id } : {}),
-          ...(Array.isArray(body.entry_bins) && body.entry_bins.length > 0
-            ? { entry_bins: body.entry_bins }
-            : {}),
-          ...(Array.isArray(body.runtime_cmds) && body.runtime_cmds.length > 0
-            ? { runtime_cmds: body.runtime_cmds }
-            : {}),
-        };
-        await appendAndBroadcastLog(
-          storage,
-          publish,
-          jobId,
-          "info",
-          runnerName,
-          `dispatching seeds [${shard.seed_start}, ${shard.seed_end}) on ${effectiveInstanceType}${body.snapshot_id ? ` snapshot=${body.snapshot_id.slice(0, 12)}` : ""}${cwasmSnap ? ` cwasm=${cwasmSnap.id.slice(0, 12)}` : ""}`,
-        );
-        const shardSignal =
-          typeof AbortSignal.any === "function"
-            ? AbortSignal.any([controller.signal, AbortSignal.timeout(shardTimeoutMs)])
-            : controller.signal;
-        try {
-          const res = await stub.fetch("http://runner/internal/test", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(shardReq),
-            signal: shardSignal,
-          });
-          if (!res.ok) {
-            const text = await res.text();
-            errors.push(`shard ${shard.index}: runner HTTP ${res.status}: ${text}`);
-            await appendAndBroadcastLog(
-              storage,
-              publish,
-              jobId,
-              "error",
-              runnerName,
-              `HTTP ${res.status}: ${text}`,
-            );
-            return;
-          }
-          const data = (await res.json()) as ShardResponse;
-          completed.push(data);
-          await storage.updateJobProgress(jobId, {
-            shardsCompleted: completed.length,
-            runnerIds: completed.map((s) => s.runner_id),
-          });
-          const updatedJob = await storage.getJob(jobId);
-          if (updatedJob) publish({ type: "job:updated", job: updatedJob });
-          await appendAndBroadcastLog(
-            storage,
-            publish,
-            jobId,
-            isSemanticFailure(data.result) ? "warn" : "info",
-            data.runner_id,
-            `shard [${shard.seed_start}, ${shard.seed_end}) -> ${data.result.actual} (${data.result.seeds_run} seeds in ${data.elapsed_ms}ms${data.result.failed_seed !== null ? `, failed_seed=${data.result.failed_seed}` : ""})`,
-          );
-          if (stopOnFail && isSemanticFailure(data.result)) {
-            stoppedEarly = true;
-            controller.abort();
-          }
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            const msg = err instanceof Error ? err.message : String(err);
-            errors.push(`shard ${shard.index}: ${msg}`);
-            await appendAndBroadcastLog(storage, publish, jobId, "error", runnerName, msg);
-          }
-        }
-      }),
-    );
-
-    const wallMs = Date.now() - started;
-    const latestJob = await storage.getJob(jobId);
-    if (latestJob?.status === "cancelled") {
-      return { ok: false, status: 499, payload: { error: latestJob.summary ?? "cancelled", job_id: jobId, status: "cancelled" } };
-    }
-    if (completed.length === 0) {
-      const msg = errors.join("; ") || "all shards failed";
-      const finished = await storage.finishJob(jobId, {
-        status: "error",
-        shardsCompleted: 0,
-        wallMs,
-        runnerIds: [],
-        summary: msg,
-        output: { error: msg } as unknown as JsonValue,
-      });
-      if (finished) publish({ type: "job:finished", job: finished });
-      return { ok: false, status: 502, payload: { error: msg, job_id: jobId } };
-    }
-
-    const aggregated = aggregateTestShards(body, completed, shards.length, stoppedEarly, wallMs);
-    const fullPayload = { ...aggregated, job_id: jobId };
-    const finished = await storage.finishJob(jobId, {
-      status: aggregated.result.passed ? "passed" : "failed",
-      shardsCompleted: completed.length,
-      wallMs,
-      runnerIds: completed.map((s) => s.runner_id),
-      failedSeed: aggregated.result.failed_seed,
-      summary: `${aggregated.result.actual} (${aggregated.result.seeds_run} seeds, ${aggregated.result.actions_covered}/${aggregated.result.actions_total} actions)`,
-      output: fullPayload as unknown as JsonValue,
-    });
-    if (finished) publish({ type: "job:finished", job: finished });
-    return { ok: true, payload: fullPayload };
-    } finally {
-      activeJobControllers.delete(jobId);
-    }
-  };
-
-  if (isAsync) {
-    c.executionCtx.waitUntil(
-      execute().catch(async (err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        const finished = await storage.finishJob(jobId, {
-          status: "error",
-          shardsCompleted: 0,
-          wallMs: Date.now() - started,
-          runnerIds: [],
-          summary: msg,
-          output: { error: msg } as unknown as JsonValue,
-        });
-        if (finished) publish({ type: "job:finished", job: finished });
-      }),
-    );
-    return c.json(
-      {
-        job_id: jobId,
-        status: "running",
-        shards: shards.length,
-        instance_type: effectiveInstanceType,
-        poll_url: `/v1/jobs/${jobId}`,
-        cancel_url: `/v1/jobs/${jobId}/cancel`,
-      },
-      202,
-    );
-  }
-
-  const outcome = await execute();
-  if (!outcome.ok) {
-    return c.json(outcome.payload, outcome.status as 502);
-  }
-  return c.json(outcome.payload);
+  // Delegate execution to the job's dedicated SpockJobCoordinator Durable Object so async campaigns
+  // outlive stateless Worker waitUntil (~30s) and cross-isolate cancels hit the exact AbortController.
+  const coordStub = c.env.JOB_COORDINATOR.getByName(jobId);
+  const coordRes = await coordStub.fetch("http://coordinator/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jobId,
+      body,
+      shards,
+      effectiveInstanceType,
+      poolTag,
+      cwasmSnapId: cwasmSnap?.id ?? null,
+      shardTimeoutMs,
+      stopOnFail,
+      started,
+      async: isAsync,
+    }),
+  });
+  const text = await coordRes.text();
+  return new Response(text, {
+    status: coordRes.status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
 });
 
 app.post("/v1/check", async (c) => {
@@ -1524,4 +1506,22 @@ app.all("*", async (c) => {
   return c.json({ error: "not found" }, 404);
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (!env.SNAPSHOTS) return;
+    ctx.waitUntil(
+      sweepExpiredR2Artifacts(
+        env.SNAPSHOTS as unknown as R2ListableBucket,
+        Date.now(),
+        DEFAULT_ARTIFACT_TTL_MS,
+      ).then((res) => {
+        if (res.deleted > 0) {
+          console.log(
+            `[spock-cloud] R2 artifact GC swept ${res.deleted}/${res.scanned} expired object(s)`,
+          );
+        }
+      }),
+    );
+  },
+};

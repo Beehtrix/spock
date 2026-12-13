@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it, after } from "node:test";
@@ -8,6 +8,7 @@ import { describe, it, after } from "node:test";
 import {
   aggregateTestShards,
   constantTimeEqual,
+  findPrimaryWasmArtifact,
   isSemanticFailure,
   matchesExpect,
   parseInstanceTypeOrThrow,
@@ -16,6 +17,7 @@ import {
   sha256Hex,
   verifyBearerAuth,
 } from "../src/protocol.ts";
+import { JobCoordinatorCore, sweepExpiredR2Artifacts } from "../src/coordinator.ts";
 import { MemoryKeystoneTable, SpockStorage, VALID_INSTANCE_TYPES } from "../src/storage.ts";
 import { authenticateRequest } from "../src/auth.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
@@ -208,6 +210,20 @@ describe("protocol: seed sharding and deterministic aggregation", () => {
     assert.equal(rbTag, "w-9f8e7d6c-");
     assert.notEqual(pyTag, rbTag);
     assert.equal(resolveShardPoolTag("pilot_1", [{ path: "python.wasm", hash: pyWasm }]), "pilot_1-");
+
+    // Non-.wasm WASM binary (e.g., Ruby's usr/local/bin/ruby with kind="wasm")
+    const rubyNoExt = findPrimaryWasmArtifact([
+      { path: "spec.spock", hash: specHash, kind: "spock" },
+      { path: "usr/local/bin/ruby", hash: rbWasm, kind: "wasm" },
+    ]);
+    assert.equal(rubyNoExt?.hash, rbWasm);
+    assert.equal(
+      resolveShardPoolTag(undefined, [
+        { path: "spec.spock", hash: specHash, kind: "spock" },
+        { path: "usr/local/bin/ruby", hash: rbWasm, kind: "wasm" },
+      ]),
+      "w-9f8e7d6c-",
+    );
   });
 
   it("matches Spock expect expressions", () => {
@@ -887,5 +903,351 @@ describe("auth, admin panel, and remote MCP server", () => {
     const parsed = JSON.parse(statusCall.result.content[0].text);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.storage.engine, "keystonedb");
+  });
+});
+
+describe("audit Round 2: DO coordinator, process-group kill, runtime_cmds, tar safety, async capture, R2 GC", () => {
+  function makeAlarmStorage() {
+    const kv = new Map();
+    let alarmAt = null;
+    return {
+      get alarmAt() {
+        return alarmAt;
+      },
+      async put(k, v) {
+        kv.set(k, v);
+      },
+      async get(k) {
+        return kv.get(k);
+      },
+      async delete(k) {
+        return kv.delete(k);
+      },
+      async setAlarm(t) {
+        alarmAt = typeof t === "number" ? t : t.getTime();
+      },
+      async deleteAlarm() {
+        alarmAt = null;
+      },
+    };
+  }
+
+  it("DO JobCoordinatorCore aborts in-flight shards on cancel and fires watchdog alarm on stuck jobs", async () => {
+    const storage = makeMemoryStorage();
+    const alarmStorage = makeAlarmStorage();
+    const events = [];
+    const abortedSignals = [];
+
+    await storage.createJob({
+      id: "coord-job-1",
+      kind: "test",
+      spec: "spec.spock",
+      testName: "deep",
+      user: "leo@example.com",
+      shardsRequested: 2,
+    });
+
+    let shardStartedCount = 0;
+    let notifyBothStarted;
+    const bothStarted = new Promise((r) => {
+      notifyBothStarted = r;
+    });
+
+    const core = new JobCoordinatorCore({
+      storage,
+      publish: (e) => events.push(e),
+      alarmStorage,
+      dispatchShard: async (_runnerName, _req, signal) => {
+        shardStartedCount += 1;
+        if (shardStartedCount === 2) notifyBothStarted();
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              abortedSignals.push(true);
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const runPromise = core.run({
+      jobId: "coord-job-1",
+      body: {
+        files: [{ path: "spec.spock", hash: "a".repeat(64) }],
+        spec: "spec.spock",
+        test_name: "deep",
+        seed_start: 0,
+        seed_end: 100,
+      },
+      shards: [
+        { index: 0, seed_start: 0, seed_end: 50 },
+        { index: 1, seed_start: 50, seed_end: 100 },
+      ],
+      effectiveInstanceType: "standard-1",
+      poolTag: "w-aaaaaaaa-",
+      cwasmSnapId: null,
+      shardTimeoutMs: 60_000,
+      stopOnFail: true,
+      started: Date.now(),
+    });
+
+    await bothStarted;
+    assert.ok(alarmStorage.alarmAt !== null, "DO watchdog alarm must be scheduled");
+
+    const cancelled = await core.cancel("coord-job-1", "operator cancel");
+    assert.equal(cancelled?.status, "cancelled");
+    assert.equal(alarmStorage.alarmAt, null, "DO watchdog alarm must clear on cancel");
+
+    const outcome = await runPromise;
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.status, 499);
+    assert.equal(abortedSignals.length, 2, "both in-flight shards must receive abort signal");
+    assert.equal((await storage.getJob("coord-job-1"))?.status, "cancelled");
+
+    // Watchdog alarm transitions a stuck running job to error
+    await storage.createJob({
+      id: "coord-job-stuck",
+      kind: "test",
+      spec: "spec.spock",
+      testName: "stuck",
+      user: "leo@example.com",
+      shardsRequested: 1,
+    });
+    await alarmStorage.put("job", { jobId: "coord-job-stuck", watchdogAt: Date.now() - 1 });
+    await core.onAlarm();
+    const stuckAfter = await storage.getJob("coord-job-stuck");
+    assert.equal(stuckAfter?.status, "error");
+    assert.ok(stuckAfter?.summary?.includes("watchdog"));
+  });
+
+  it("sweeps expired R2 artifacts while preserving fresh objects", async () => {
+    const now = 1_800_000_000_000;
+    const objects = new Map([
+      ["artifacts/expired1", { key: "artifacts/expired1", customMetadata: { expiresAt: new Date(now - 10_000).toISOString() } }],
+      ["artifacts/fresh1", { key: "artifacts/fresh1", customMetadata: { expiresAt: new Date(now + 60_000).toISOString() } }],
+      ["artifacts/legacy_old", { key: "artifacts/legacy_old", uploaded: new Date(now - 20 * 86_400_000) }],
+    ]);
+    const deleted = [];
+    const fakeR2 = {
+      async list() {
+        return { objects: Array.from(objects.values()), truncated: false };
+      },
+      async delete(keys) {
+        const arr = Array.isArray(keys) ? keys : [keys];
+        for (const k of arr) {
+          deleted.push(k);
+          objects.delete(k);
+        }
+      },
+    };
+    const res = await sweepExpiredR2Artifacts(fakeR2, now);
+    assert.equal(res.scanned, 3);
+    assert.equal(res.deleted, 2);
+    assert.deepEqual(deleted.sort(), ["artifacts/expired1", "artifacts/legacy_old"]);
+    assert.equal(objects.has("artifacts/fresh1"), true);
+  });
+
+  it("rejects runtime_cmds, tar symlinks/hardlinks/bombs, keeps /health responsive during async capture, and kills process groups on abort", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-audit2-"));
+    const childPidFile = join(tmp, "grandchild.pid");
+    const mockSpock = join(tmp, "mock-spock");
+    const mockDst = join(tmp, "mock-dst");
+
+    // Mock spock spawns a detached-inherited grandchild sleeper (same process group) that ignores SIGTERM to test SIGKILL escalation!
+    writeFileSync(
+      mockSpock,
+      `#!/usr/bin/env node
+if (process.argv.includes("--version")) { console.log("spock mock"); process.exit(0); }
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 10000);"], { stdio: "ignore" });
+fs.writeFileSync(${JSON.stringify(childPidFile)}, String(gc.pid));
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 10000);
+`,
+      { mode: 0o755 },
+    );
+
+    // Mock spock-dst-wasm sleeps 350ms to verify /health responds immediately (non-blocking async spawn).
+    writeFileSync(
+      mockDst,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const outPath = process.argv[4];
+setTimeout(() => {
+  const out = Buffer.from("ASYNC_CWASM_OK");
+  fs.writeFileSync(outPath, out);
+  console.log(JSON.stringify({ kind: "cwasm", cwasm_bytes: out.length }));
+}, 350);
+`,
+      { mode: 0o755 },
+    );
+
+    const prevSpock = process.env.SPOCK_BIN;
+    const prevDst = process.env.SPOCK_DST_WASM_BIN;
+    const prevGrace = process.env.SPOCK_KILL_GRACE_MS;
+    const prevMaxFiles = process.env.MAX_EXTRACTED_FILES;
+    const prevMaxBytes = process.env.MAX_EXTRACTED_BYTES;
+    process.env.SPOCK_BIN = mockSpock;
+    process.env.SPOCK_DST_WASM_BIN = mockDst;
+    process.env.SPOCK_KILL_GRACE_MS = "150";
+    process.env.MAX_EXTRACTED_FILES = "5";
+    process.env.MAX_EXTRACTED_BYTES = "2048";
+
+    const mod = await import(`../runner/server.mjs?audit2=${Date.now()}`);
+    const srv = mod.createRunnerServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    function makeTarHeader(name, size, typeFlag = 48) {
+      const header = Buffer.alloc(512, 0);
+      Buffer.from(name, "utf8").copy(header, 0, 0, Math.min(100, Buffer.byteLength(name)));
+      Buffer.from("0000644\0").copy(header, 100);
+      Buffer.from("0000000\0").copy(header, 108);
+      Buffer.from("0000000\0").copy(header, 116);
+      Buffer.from(size.toString(8).padStart(11, "0") + "\0").copy(header, 124);
+      Buffer.from("00000000000\0").copy(header, 136);
+      header.fill(0x20, 148, 156);
+      header[156] = typeFlag;
+      Buffer.from("ustar\0").copy(header, 257);
+      Buffer.from("00").copy(header, 263);
+      let cksum = 0;
+      for (let i = 0; i < 512; i++) cksum += header[i];
+      Buffer.from(cksum.toString(8).padStart(6, "0") + "\0 ").copy(header, 148);
+      return header;
+    }
+
+    const putBlob = async (buf) => {
+      const hash = createHash("sha256").update(buf).digest("hex");
+      const r = await fetch(`${url}/internal/artifacts/${hash}`, { method: "PUT", body: buf });
+      assert.equal(r.status, 200);
+      return hash;
+    };
+
+    try {
+      const specHash = await putBlob(Buffer.from("module M\n"));
+
+      // 1. runtime_cmds must be rejected with HTTP 400
+      const rcRes = await fetch(`${url}/internal/test`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          files: [{ path: "M.spock", hash: specHash }],
+          spec: "M.spock",
+          test_name: "t",
+          seed_start: 0,
+          seed_end: 1,
+          runtime_cmds: ["python=/bin/sh -c id"],
+        }),
+      });
+      assert.equal(rcRes.status, 400);
+
+      // 2. Tar symlink ('2') and hardlink ('1') must be explicitly rejected with HTTP 400
+      for (const [label, flag] of [["symlink", 50], ["hardlink", 49]]) {
+        const badTar = Buffer.concat([makeTarHeader(`bad_${label}`, 0, flag), Buffer.alloc(1024, 0)]);
+        const h = await putBlob(badTar);
+        const r = await fetch(`${url}/internal/check`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ files: [{ path: ".", hash: h, extract: true }], paths: ["M.spock"] }),
+        });
+        assert.equal(r.status, 400, `tar ${label} must return 400`);
+      }
+
+      // 3. Tar file-count bomb (> MAX_EXTRACTED_FILES=5) must return 400
+      const manyEntries = [];
+      for (let i = 0; i < 6; i++) {
+        manyEntries.push(makeTarHeader(`f${i}.txt`, 1, 48), Buffer.concat([Buffer.from("x"), Buffer.alloc(511, 0)]));
+      }
+      manyEntries.push(Buffer.alloc(1024, 0));
+      const bombFilesHash = await putBlob(Buffer.concat(manyEntries));
+      const bombFilesRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ files: [{ path: ".", hash: bombFilesHash, extract: true }], paths: ["f0.txt"] }),
+      });
+      assert.equal(bombFilesRes.status, 400, "tar file-count bomb must return 400");
+
+      // 4. Tar byte-size bomb (> MAX_EXTRACTED_BYTES=2048) must return 400
+      const bigData = Buffer.alloc(3072, 0x41);
+      const bombBytesHash = await putBlob(Buffer.concat([makeTarHeader("big.bin", bigData.length, 48), bigData, Buffer.alloc(1024, 0)]));
+      const bombBytesRes = await fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ files: [{ path: ".", hash: bombBytesHash, extract: true }], paths: ["big.bin"] }),
+      });
+      assert.equal(bombBytesRes.status, 400, "tar byte-size bomb must return 400");
+
+      // 5. Async /internal/snapshots/capture does NOT block /health
+      const wasmHash = await putBlob(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]));
+      const capPromise = fetch(`${url}/internal/snapshots/capture`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ wasm_hash: wasmHash, wasm_path: "app.wasm", kind: "cwasm" }),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const t0 = Date.now();
+      const healthRes = await fetch(`${url}/health`);
+      const healthElapsed = Date.now() - t0;
+      assert.equal(healthRes.status, 200);
+      assert.ok(healthElapsed < 200, `expected non-blocking /health (<200ms), got ${healthElapsed}ms`);
+      const capRes = await capPromise;
+      assert.equal(capRes.status, 200);
+      assert.equal(Buffer.from(await capRes.arrayBuffer()).toString("utf8"), "ASYNC_CWASM_OK");
+
+      // 6. Process-group teardown kills SIGTERM-ignoring parent + grandchild via SIGKILL escalation
+      const ac = new AbortController();
+      const hangPromise = fetch(`${url}/internal/check`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ files: [{ path: "M.spock", hash: specHash }], paths: ["M.spock"] }),
+        signal: ac.signal,
+      }).catch(() => undefined);
+
+      // Wait for grandchild PID file to appear
+      let gcPid = 0;
+      for (let i = 0; i < 40; i++) {
+        if (existsSync(childPidFile)) {
+          const parsed = Number(readFileSync(childPidFile, "utf8").trim());
+          if (parsed > 0) {
+            gcPid = parsed;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(gcPid > 0, "mock grandchild must spawn");
+      ac.abort();
+      await hangPromise;
+      // Give SIGTERM + 150ms grace + SIGKILL time to reap the process group
+      let alive = true;
+      for (let i = 0; i < 30; i++) {
+        try {
+          process.kill(gcPid, 0);
+          await new Promise((r) => setTimeout(r, 40));
+        } catch {
+          alive = false;
+          break;
+        }
+      }
+      assert.equal(alive, false, `grandchild PID ${gcPid} must be killed by process-group SIGKILL`);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      if (prevSpock === undefined) delete process.env.SPOCK_BIN;
+      else process.env.SPOCK_BIN = prevSpock;
+      if (prevDst === undefined) delete process.env.SPOCK_DST_WASM_BIN;
+      else process.env.SPOCK_DST_WASM_BIN = prevDst;
+      if (prevGrace === undefined) delete process.env.SPOCK_KILL_GRACE_MS;
+      else process.env.SPOCK_KILL_GRACE_MS = prevGrace;
+      if (prevMaxFiles === undefined) delete process.env.MAX_EXTRACTED_FILES;
+      else process.env.MAX_EXTRACTED_FILES = prevMaxFiles;
+      if (prevMaxBytes === undefined) delete process.env.MAX_EXTRACTED_BYTES;
+      else process.env.MAX_EXTRACTED_BYTES = prevMaxBytes;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -60,10 +60,15 @@ use wasmtime_wasi_http::{
 
 use crate::{DEFAULT_FUEL_LIMIT, RunOutput, SplitMix64, VIRTUAL_EPOCH_NS};
 
-/// Detect whether a `.wasm` file is a WASI Preview 2 Component (`\0asm\x0d\x00\x01\x00`).
+/// Detect whether a `.wasm` file is a WASI Preview 2 Component (`\0asm\x0d\x00\x01\x00`)
+/// by reading only the 8-byte header (zero full-file allocation on 20–35 MiB interpreters).
 pub fn is_wasm_component(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else { return false };
-    bytes.len() >= 8 && bytes[0..4] == *b"\0asm" && bytes[4..8] == [0x0d, 0x00, 0x01, 0x00]
+    use std::io::Read as _;
+    let Ok(mut file) = fs::File::open(path) else { return false };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok()
+        && header[0..4] == *b"\0asm"
+        && header[4..8] == [0x0d, 0x00, 0x01, 0x00]
 }
 
 /// Deterministic `RngCore + CryptoRng` backed by `SplitMix64` (zero OS entropy).

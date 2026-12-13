@@ -19,6 +19,9 @@ const SNAPSHOT_DIR = resolve(process.env.SPOCK_SNAPSHOT_DIR ?? join(ARTIFACT_DIR
 const WORK_DIR = resolve(process.env.SPOCK_WORK_DIR ?? "/tmp/spock-jobs");
 const RUNNER_ID = process.env.RUNNER_ID ?? `local-${process.pid}`;
 const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? String(128 * 1024 * 1024));
+const MAX_EXTRACTED_BYTES = Number(process.env.MAX_EXTRACTED_BYTES ?? String(256 * 1024 * 1024));
+const MAX_EXTRACTED_FILES = Number(process.env.MAX_EXTRACTED_FILES ?? "10000");
+const KILL_GRACE_MS = Number(process.env.SPOCK_KILL_GRACE_MS ?? "2000");
 
 mkdirSync(ARTIFACT_DIR, { recursive: true });
 mkdirSync(SNAPSHOT_DIR, { recursive: true });
@@ -68,7 +71,7 @@ function hasExecutable(bin) {
 }
 
 function detectVersion() {
-  const res = spawnSync(SPOCK_BIN, ["--version"], { encoding: "utf8" });
+  const res = spawnSync(SPOCK_BIN, ["--version"], { encoding: "utf8", timeout: 5000 });
   if (res.status === 0) {
     return res.stdout.trim();
   }
@@ -150,11 +153,15 @@ function parseTarOctal(buf, start, len) {
   return parseInt(slice, 8) || 0;
 }
 
-/** Safe zero-dep POSIX ustar tar extractor (regular files + directories only; rejects symlinks/traversal). */
-function extractTarArchive(tarPath, targetDir) {
+/** Safe zero-dep POSIX ustar tar extractor: regular files + dirs only, explicit 400 on links/devices, bounded size & file count. */
+function extractTarArchive(tarPath, targetDir, limits = {}) {
+  const maxBytes = limits.maxBytes ?? MAX_EXTRACTED_BYTES;
+  const maxFiles = limits.maxFiles ?? MAX_EXTRACTED_FILES;
   const buf = readFileSync(tarPath);
   let offset = 0;
   let paxPath = null;
+  let totalBytes = 0;
+  let totalFiles = 0;
   while (offset + 512 <= buf.length) {
     const header = buf.subarray(offset, offset + 512);
     // Two consecutive zero blocks mark end-of-archive.
@@ -179,16 +186,18 @@ function extractTarArchive(tarPath, targetDir) {
       throw new HttpError(400, "truncated tar archive");
     }
 
-    // PAX extended header ('x') for long filenames > 255 bytes
-    if (typeFlag === 120) {
-      const paxText = buf.subarray(dataStart, dataEnd).toString("utf8");
-      for (const line of paxText.split("\n")) {
-        const eq = line.indexOf(" path=");
-        if (eq !== -1) paxPath = line.slice(eq + 6);
+    // PAX extended header ('x' = 120) or PAX global header ('g' = 103)
+    if (typeFlag === 120 || typeFlag === 103) {
+      if (typeFlag === 120) {
+        const paxText = buf.subarray(dataStart, dataEnd).toString("utf8");
+        for (const line of paxText.split("\n")) {
+          const eq = line.indexOf(" path=");
+          if (eq !== -1) paxPath = line.slice(eq + 6);
+        }
       }
       continue;
     }
-    // GNU LongLink ('L')
+    // GNU LongLink ('L' = 76)
     if (typeFlag === 76) {
       paxPath = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
       continue;
@@ -197,10 +206,20 @@ function extractTarArchive(tarPath, targetDir) {
     const entryName = paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
     paxPath = null;
 
-    // Only allow regular files ('0' or 0) and directories ('5'); ignore symlinks/devices.
+    // Explicitly reject symlinks ('2'), hardlinks ('1'), devices ('3','4'), FIFOs ('6'), and any other non-regular/non-dir entry.
     if (typeFlag !== 0 && typeFlag !== 48 && typeFlag !== 53) {
-      continue;
+      const label = typeFlag >= 32 && typeFlag < 127 ? String.fromCharCode(typeFlag) : String(typeFlag);
+      throw new HttpError(
+        400,
+        `tar entry '${entryName}' has disallowed type '${label}' (symlinks/hardlinks/devices are forbidden)`,
+      );
     }
+
+    totalFiles += 1;
+    if (totalFiles > maxFiles) {
+      throw new HttpError(400, `tar archive exceeds max file count (${maxFiles})`);
+    }
+
     const cleaned = entryName.replace(/^\.?\//, "").replace(/\/+$/, "");
     if (!cleaned || cleaned === ".") continue;
     const rel = safeRelPath(cleaned);
@@ -212,6 +231,10 @@ function extractTarArchive(tarPath, targetDir) {
     if (typeFlag === 53) {
       mkdirSync(dest, { recursive: true });
     } else {
+      totalBytes += size;
+      if (totalBytes > maxBytes) {
+        throw new HttpError(400, `tar archive exceeds max extracted size (${maxBytes} bytes)`);
+      }
       mkdirSync(dirname(dest), { recursive: true });
       writeFileSync(dest, buf.subarray(dataStart, dataEnd));
     }
@@ -263,19 +286,37 @@ function materializeWorkspace(files) {
   }
 }
 
-function runSpock(args, cwd, signal, extraEnv = {}) {
+function killProcessGroup(pid, sig) {
+  if (!pid || pid <= 0) return;
+  try {
+    process.kill(-pid, sig);
+  } catch (err) {
+    if (err && err.code === "ESRCH") return;
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // ignore ESRCH / already exited
+    }
+  }
+}
+
+/**
+ * Spawn a detached process group so aborting `signal` kills the entire subtree
+ * (parent + any child `spock-dst-wasm` workers) via `-pid` SIGTERM -> SIGKILL escalation.
+ */
+function runSubprocess(bin, args, cwd, signal, extraEnv = {}) {
   return new Promise((resolveRun, rejectRun) => {
     const started = Date.now();
     const env = { ...process.env, ...extraEnv };
-    // Ensure spock-dst-wasm directory is on PATH if configured via SPOCK_DST_WASM_BIN.
     if (SPOCK_DST_WASM_BIN.includes("/")) {
       const dir = dirname(SPOCK_DST_WASM_BIN);
       env.PATH = `${dir}:${env.PATH ?? ""}`;
     }
-    const child = spawn(SPOCK_BIN, args, {
+    const child = spawn(bin, args, {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
     });
 
     const stdoutChunks = [];
@@ -283,13 +324,25 @@ function runSpock(args, cwd, signal, extraEnv = {}) {
     child.stdout.on("data", (c) => stdoutChunks.push(c));
     child.stderr.on("data", (c) => stderrChunks.push(c));
 
-    const onAbort = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
+    let killTimer = null;
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
       }
     };
+
+    const onAbort = () => {
+      if (child.pid) {
+        killProcessGroup(child.pid, "SIGTERM");
+        clearKillTimer();
+        killTimer = setTimeout(() => {
+          killProcessGroup(child.pid, "SIGKILL");
+        }, KILL_GRACE_MS);
+        killTimer.unref?.();
+      }
+    };
+
     if (signal) {
       if (signal.aborted) {
         onAbort();
@@ -299,11 +352,13 @@ function runSpock(args, cwd, signal, extraEnv = {}) {
     }
 
     child.on("error", (err) => {
+      clearKillTimer();
       signal?.removeEventListener("abort", onAbort);
-      rejectRun(new HttpError(500, `failed to spawn spock: ${err.message}`));
+      rejectRun(new HttpError(500, `failed to spawn ${bin}: ${err.message}`));
     });
 
     child.on("close", (code, sig) => {
+      clearKillTimer();
       signal?.removeEventListener("abort", onAbort);
       resolveRun({
         exit_code: code ?? (sig ? 128 : 1),
@@ -314,6 +369,31 @@ function runSpock(args, cwd, signal, extraEnv = {}) {
       });
     });
   });
+}
+
+function withTimeoutSignal(parentSignal, timeoutMs) {
+  if (timeoutMs === null || timeoutMs === undefined) {
+    return { signal: parentSignal, cleanup: () => {} };
+  }
+  const ac = new AbortController();
+  const onParent = () => ac.abort(parentSignal.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) ac.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", onParent, { once: true });
+  }
+  const timer = setTimeout(() => ac.abort(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+  timer.unref?.();
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParent);
+    },
+  };
+}
+
+function runSpock(args, cwd, signal, extraEnv = {}) {
+  return runSubprocess(SPOCK_BIN, args, cwd, signal, extraEnv);
 }
 
 class HttpError extends Error {
@@ -395,18 +475,29 @@ async function handleTest(req, signal) {
     if (typeof root === "string" && root.length > 0) {
       cliArgs.push("--root", safeRelPath(root));
     }
+    if (Array.isArray(runtime_cmds) && runtime_cmds.length > 0) {
+      throw new HttpError(
+        400,
+        "runtime_cmds overrides are disabled in cloud runner for security; use built-in runtimes",
+      );
+    }
     if (Array.isArray(entry_bins)) {
       for (const eb of entry_bins) {
-        if (typeof eb === "string" && eb.includes("=")) {
-          cliArgs.push("--entry-bin", eb);
+        if (typeof eb !== "string" || !eb.includes("=")) {
+          throw new HttpError(400, `invalid entry_bin '${String(eb)}'`);
         }
-      }
-    }
-    if (Array.isArray(runtime_cmds)) {
-      for (const rc of runtime_cmds) {
-        if (typeof rc === "string" && rc.includes("=")) {
-          cliArgs.push("--runtime-cmd", rc);
+        const eq = eb.indexOf("=");
+        const name = eb.slice(0, eq).trim();
+        const rel = safeRelPath(eb.slice(eq + 1).trim());
+        if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) {
+          throw new HttpError(400, `invalid entry_bin name '${name}'`);
         }
+        const dest = resolve(jobDir, rel);
+        const checkRel = relative(jobDir, dest);
+        if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
+          throw new HttpError(400, `entry_bin escapes workspace: ${eb}`);
+        }
+        cliArgs.push("--entry-bin", `${name}=${rel}`);
       }
     }
 
@@ -429,11 +520,13 @@ async function handleTest(req, signal) {
       typeof shard_timeout_ms === "number" && Number.isFinite(shard_timeout_ms)
         ? Math.min(3_600_000, Math.max(10_000, Math.floor(shard_timeout_ms)))
         : null;
-    const effectiveSignal =
-      timeoutMs !== null && typeof AbortSignal.any === "function"
-        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-        : signal;
-    const res = await runSpock(cliArgs, jobDir, effectiveSignal, extraEnv);
+    const timed = withTimeoutSignal(signal, timeoutMs);
+    let res;
+    try {
+      res = await runSpock(cliArgs, jobDir, timed.signal, extraEnv);
+    } finally {
+      timed.cleanup();
+    }
     let results;
     try {
       results = JSON.parse(res.stdout);
@@ -613,8 +706,18 @@ export function createRunnerServer() {
                   String(body.steps ?? 20),
                   ...(Array.isArray(body.extra_args) ? body.extra_args.map(String) : []),
                 ];
-          const run = spawnSync(SPOCK_DST_WASM_BIN, wasmArgs, { encoding: "utf8", cwd: jobDir });
-          if (run.status !== 0) {
+          const capTimeoutMs =
+            typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
+              ? Math.min(1_800_000, Math.max(5_000, Math.floor(body.timeout_ms)))
+              : 600_000;
+          const timedCap = withTimeoutSignal(ac.signal, capTimeoutMs);
+          let run;
+          try {
+            run = await runSubprocess(SPOCK_DST_WASM_BIN, wasmArgs, jobDir, timedCap.signal);
+          } finally {
+            timedCap.cleanup();
+          }
+          if (run.exit_code !== 0) {
             throw new HttpError(500, `spock-dst-wasm snapshot failed: ${run.stderr || run.stdout}`);
           }
           const meta = JSON.parse((run.stdout || "{}").trim());

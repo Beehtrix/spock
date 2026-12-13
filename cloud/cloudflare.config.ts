@@ -4,7 +4,7 @@
 // - EventHub (Hibernatable WebSocket Durable Object for real-time UI updates)
 // - Static Assets (React + @cloudflare/kumo SPA)
 // - Custom domain via `SPOCK_DOMAIN` env var (workersDev: false, previewUrls: false)
-import { bindings, defineConfig, defineContainer, exports } from "cf/config";
+import { bindings, defineConfig, defineContainer, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 declare const process: { readonly env: Record<string, string | undefined> };
@@ -37,6 +37,7 @@ export default defineConfig(({ mode }) => {
       workersDev: false,
       previewUrls: false,
       domains: !local && domain ? [domain] : [],
+      triggers: [triggers.scheduled({ schedule: "0 */6 * * *" })],
       assets: {
         notFoundHandling: "single-page-application",
         runWorkerFirst: ["/health", "/ws", "/v1/*", "/api/*", "/admin/api/*", "/mcp"],
@@ -53,6 +54,10 @@ export default defineConfig(({ mode }) => {
         SPOCK_RUNNER: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "SpockRunner",
+        }),
+        JOB_COORDINATOR: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "SpockJobCoordinator",
         }),
         EVENT_HUB: bindings.durableObject({
           worker: WORKER_NAME,
@@ -76,6 +81,7 @@ export default defineConfig(({ mode }) => {
           storage: "sqlite",
           container: spockRunnerContainer,
         }),
+        SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
         EventHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),

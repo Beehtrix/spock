@@ -191,6 +191,8 @@ pub(crate) struct HealthResponse {
 pub(crate) struct ArtifactRef {
     pub(crate) path: String,
     pub(crate) hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) extract: bool,
 }
@@ -1285,6 +1287,7 @@ impl CloudClient {
             refs.push(ArtifactRef {
                 path: art.rel_path.clone(),
                 hash: hash.clone(),
+                kind: Some(art.kind.to_owned()),
                 extract: art.extract,
             });
             by_hash.entry(hash).or_insert((art, bytes));
@@ -1384,18 +1387,28 @@ impl CloudClient {
                 .as_str()
                 .ok_or_else(|| "async /v1/test missing job_id".to_owned())?
                 .to_owned();
+            let shards = val["shards"].as_u64().unwrap_or(1);
+            let instance_type = val["instance_type"].as_str().unwrap_or("default");
+            eprintln!(
+                "spock cloud: submitted job {job_id} ({shards} shard(s), {instance_type}) — cancel: spock cloud cancel {job_id}"
+            );
             let poll_path = val["poll_url"]
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("/v1/jobs/{job_id}"));
-            return self.poll_test_job(&poll_path);
+            return self.poll_test_job(&job_id, &poll_path);
         }
 
         serde_json::from_str(&body).map_err(|e| format!("invalid /v1/test JSON: {e}"))
     }
 
-    fn poll_test_job(&mut self, poll_path: &str) -> Result<CloudTestResponse, String> {
+    fn poll_test_job(
+        &mut self,
+        job_id: &str,
+        poll_path: &str,
+    ) -> Result<CloudTestResponse, String> {
         let mut consecutive_errors = 0u32;
+        let mut last_completed: u64 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(1200));
             let val = match self.get_json(poll_path) {
@@ -1413,6 +1426,14 @@ impl CloudClient {
             };
             let job = &val["job"];
             let status = job["status"].as_str().unwrap_or("running");
+            let shards_completed = job["shardsCompleted"].as_u64().unwrap_or(0);
+            let shards_requested = job["shardsRequested"].as_u64().unwrap_or(1);
+            if shards_completed > last_completed {
+                last_completed = shards_completed;
+                eprintln!(
+                    "spock cloud: job {job_id} progress: {shards_completed}/{shards_requested} shard(s) complete"
+                );
+            }
             if status == "running" {
                 continue;
             }
@@ -1661,11 +1682,9 @@ pub(crate) fn collect_test_artifacts(
 
     let mut register_candidate = |raw: &Path, default_kind: &'static str| -> Result<(), String> {
         let candidate = if raw.is_absolute() { raw.to_path_buf() } else { abs_project.join(raw) };
-        if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
-            && is_sensitive_entry(name)
-        {
+        if let Some(bad) = has_sensitive_component(raw).or_else(|| has_sensitive_component(&candidate)) {
             return Err(format!(
-                "refusing to upload sensitive path '{}' to spock cloud",
+                "refusing to upload sensitive path '{}' (matched '{bad}') to spock cloud",
                 candidate.display()
             ));
         }
@@ -1802,14 +1821,40 @@ fn format_bytes(n: usize) -> String {
 }
 
 fn is_sensitive_entry(name: &str) -> bool {
-    matches!(name, ".aws" | ".ssh" | ".env")
-        || name.starts_with(".env.")
-        || name.starts_with("id_rsa")
-        || name.starts_with("id_ed25519")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-        || name.ends_with(".p12")
-        || name.ends_with(".pfx")
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".aws"
+            | ".ssh"
+            | ".env"
+            | ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | ".git-credentials"
+            | "credentials.json"
+    ) || lower.starts_with(".env.")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+        || (lower.starts_with("service-account") && lower.ends_with(".json"))
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p8")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+}
+
+/// Inspect EVERY path component (e.g. `.ssh/config`, `foo/.aws/credentials`, `keys/service-account-prod.json`).
+fn has_sensitive_component(path: &Path) -> Option<String> {
+    for comp in path.components() {
+        if let Component::Normal(os) = comp {
+            let s = os.to_string_lossy();
+            if is_sensitive_entry(&s) {
+                return Some(s.into_owned());
+            }
+        }
+    }
+    None
 }
 
 fn should_skip_bundle_entry(name: &str) -> bool {
@@ -2221,5 +2266,29 @@ mod tests {
                 .expect_err("must reject symlink escaping bundle root");
             assert!(err.contains("escaping bundle root"), "unexpected err: {err}");
         }
+    }
+
+    #[test]
+    fn multi_component_sensitive_paths_are_rejected() {
+        for bad in [
+            ".ssh/config",
+            "nested/.aws/credentials",
+            "cfg/.npmrc",
+            "cfg/.pypirc",
+            "home/.netrc",
+            ".git-credentials",
+            "certs/auth.p8",
+            "certs/keystore.jks",
+            "gcp/credentials.json",
+            "gcp/service-account-prod.json",
+            "sub/.env.staging",
+        ] {
+            assert!(
+                has_sensitive_component(Path::new(bad)).is_some(),
+                "expected sensitive path rejection for {bad}"
+            );
+        }
+        assert!(has_sensitive_component(Path::new("vfs/lib/app.py")).is_none());
+        assert!(has_sensitive_component(Path::new("usr/local/bin/ruby")).is_none());
     }
 }

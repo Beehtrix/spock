@@ -4,6 +4,8 @@
 export interface ArtifactRef {
   path: string;
   hash: string;
+  /** Optional artifact kind (e.g. `"wasm"`, `"spock"`, `"tar"`, `"file"`). */
+  kind?: string;
   /** When true, the artifact is a POSIX ustar `.tar` bundle extracted into `jobDir` (under `path` if not "."). */
   extract?: boolean;
 }
@@ -447,6 +449,11 @@ export function parseInstanceTypeOrThrow<T extends string>(
  * - Otherwise default to an 8-hex affinity prefix of the primary `.wasm` (or first artifact)
  *   so different runtimes/specs never fight over `shard-0..N` while repeat runs hit warm caches.
  */
+/** Locate the primary WASM artifact (matches explicit `kind: "wasm"` or `.wasm` suffix, e.g. Ruby's `usr/local/bin/ruby`). */
+export function findPrimaryWasmArtifact(files: readonly ArtifactRef[]): ArtifactRef | undefined {
+  return files.find((f) => !f.extract && (f.kind === "wasm" || f.path.endsWith(".wasm")));
+}
+
 export function resolveShardPoolTag(
   explicitPool: string | undefined,
   files: readonly ArtifactRef[],
@@ -455,7 +462,7 @@ export function resolveShardPoolTag(
     const trimmed = explicitPool.trim();
     if (SAFE_POOL_TAG.test(trimmed)) return `${trimmed}-`;
   }
-  const primary = files.find((f) => !f.extract && f.path.endsWith(".wasm")) ?? files[0];
+  const primary = findPrimaryWasmArtifact(files) ?? files[0];
   if (primary && typeof primary.hash === "string" && /^[0-9a-f]{8,64}$/i.test(primary.hash)) {
     return `w-${primary.hash.slice(0, 8).toLowerCase()}-`;
   }
