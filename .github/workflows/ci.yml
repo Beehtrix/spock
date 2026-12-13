@@ -229,3 +229,70 @@ jobs:
           npm run typecheck
           npm test
 
+  dst-self-host:
+    needs: [rust]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.1"
+          components: clippy,rustfmt
+          targets: wasm32-wasip1
+      - uses: actions/download-artifact@v4
+        with:
+          name: spock-linux-x64
+          path: ${{ runner.temp }}/spock-bin
+      - run: bun .github/scripts/release-ci.ts bootstrap-gc
+      - name: Check and build spock-dst-wasm host
+        working-directory: dst/spock-dst-wasm
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo gc build --release --locked
+          mkdir -p "$RUNNER_TEMP/dst-bin"
+          cp target/release/spock-dst-wasm "$RUNNER_TEMP/dst-bin/spock-dst-wasm"
+          chmod +x "$RUNNER_TEMP/dst-bin/spock-dst-wasm"
+          echo "$RUNNER_TEMP/dst-bin" >> "$GITHUB_PATH"
+      - name: Build self-hosted Spock DST wasm32-wasip1 targets
+        run: |
+          set -euo pipefail
+          cargo gc build --release --target wasm32-wasip1 --locked \
+            -p spock_cache --example spock_cache_dst
+          cargo gc build --release --target wasm32-wasip1 --locked \
+            -p spock_check --example spock_check_dst
+      - name: Run latest stable spock test on Spock itself
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/spock-stable"
+          url="https://github.com/leostera/spock/releases/latest/download/spock-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --retry 5 --retry-all-errors \
+            -H "Authorization: Bearer $GH_TOKEN" "$url" \
+            | tar -xz -C "$RUNNER_TEMP/spock-stable"
+          stable_spock="$(find "$RUNNER_TEMP/spock-stable" -type f -name spock | head -n 1)"
+          chmod +x "$stable_spock"
+          "$stable_spock" --version
+          if "$stable_spock" test --help >/dev/null 2>&1; then
+            "$stable_spock" test specs/dst/spock_cache_dst.spock specs/dst/spock_check_dst.spock
+          else
+            echo "Latest stable spock release predates 'spock test'; skipping stable bootstrap until next release."
+          fi
+      - name: Run freshly built spock test on Spock itself
+        env:
+          SPOCK_BIN: ${{ runner.temp }}/spock-bin/spock
+        run: |
+          set -euo pipefail
+          chmod +x "$SPOCK_BIN"
+          "$SPOCK_BIN" --version
+          "$SPOCK_BIN" test specs/dst/spock_cache_dst.spock specs/dst/spock_check_dst.spock
+          "$SPOCK_BIN" test specs/dst/spock_check_dst.spock --filter spock_on_spock_check_dst --seed 42
+
