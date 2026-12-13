@@ -9,6 +9,7 @@ description = "Universal deterministic WASI sandbox host with VFS, virtual net, 
 [dependencies]
 anyhow = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

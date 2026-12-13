@@ -13,7 +13,9 @@
 mod crypto;
 mod net;
 mod snapshot;
+mod sqlite_dev;
 mod vfs;
+mod warm;
 
 use std::{
     collections::BTreeMap,
@@ -31,9 +33,11 @@ use wasmtime::{Caller, Config, Engine, Linker, Module, Store};
 use crate::{
     net::VirtualNet,
     snapshot::SnapshotRunner,
+    sqlite_dev::{SQLITE_DEV_FD, SQLITE_DEV_PATH, SqliteDev},
     vfs::{
         EBADF, EINVAL, ESUCCESS, FILETYPE_CHARACTER_DEVICE, FILETYPE_DIRECTORY, ROOT_FD, VirtualFs,
     },
+    warm::{WARM_DEV_FD, WARM_DEV_PATH, WarmCtrl, WarmRunner, warm_read, warm_write},
 };
 
 const ENOSYS: i32 = 52;
@@ -141,6 +145,8 @@ pub(crate) struct SandboxState {
     pub(crate) random_bytes: u64,
     pub(crate) vfs: VirtualFs,
     pub(crate) net: VirtualNet,
+    pub(crate) sqlite_dev: SqliteDev,
+    pub(crate) warm_ctrl: Option<WarmCtrl>,
 }
 
 impl SandboxState {
@@ -149,6 +155,7 @@ impl SandboxState {
         steps: u64,
         faults: &BTreeMap<String, Value>,
         extra_args: &[String],
+        vfs: VirtualFs,
     ) -> Self {
         let mut args = Vec::with_capacity(1 + extra_args.len());
         args.push("spock-dst-wasm".to_owned());
@@ -159,6 +166,8 @@ impl SandboxState {
             format!("SPOCK_SEED={seed}"),
             format!("SPOCK_STEPS={steps}"),
             format!("SPOCK_FAULTS={faults_json}"),
+            "HOME=/".to_owned(),
+            "TMPDIR=/tmp".to_owned(),
         ];
 
         Self {
@@ -171,8 +180,10 @@ impl SandboxState {
             stderr: Vec::new(),
             warped_ns: 0,
             random_bytes: 0,
-            vfs: VirtualFs::new(),
+            vfs,
             net: VirtualNet::from_faults(faults),
+            sqlite_dev: SqliteDev::new(),
+            warm_ctrl: None,
         }
     }
 
@@ -204,6 +215,7 @@ impl SandboxState {
         self.random_bytes = 0;
         self.vfs = vfs;
         self.net = net;
+        self.sqlite_dev = SqliteDev::new();
     }
 
     fn clock_now(&self, clock_id: i32) -> Option<u64> {
@@ -538,6 +550,16 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
             let rel_path = read_str(mem.data(&caller), path_ptr, path_len)?;
+            if let Ok(resolved) = caller.data().vfs.resolve_path(dirfd, &rel_path) {
+                if resolved == SQLITE_DEV_PATH {
+                    write_u32(mem.data_mut(&mut caller), opened_fd_ptr, SQLITE_DEV_FD as u32)?;
+                    return Ok(ESUCCESS);
+                }
+                if resolved == WARM_DEV_PATH {
+                    write_u32(mem.data_mut(&mut caller), opened_fd_ptr, WARM_DEV_FD as u32)?;
+                    return Ok(ESUCCESS);
+                }
+            }
             let now = caller.data().virtual_ns;
             match caller.data_mut().vfs.path_open(
                 dirfd,
@@ -585,6 +607,17 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             if fd == 2 {
                 caller.data_mut().stderr.extend_from_slice(&chunks);
                 write_u32(mem.data_mut(&mut caller), nwritten_ptr, chunks.len() as u32)?;
+                return Ok(ESUCCESS);
+            }
+            if fd == SQLITE_DEV_FD {
+                let n = caller.data_mut().sqlite_dev.write(&chunks);
+                write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
+                return Ok(ESUCCESS);
+            }
+            if fd == WARM_DEV_FD {
+                let fuel = caller.get_fuel().unwrap_or(0);
+                let n = warm_write(caller.data_mut(), fuel, &chunks);
+                write_u32(mem.data_mut(&mut caller), nwritten_ptr, n as u32)?;
                 return Ok(ESUCCESS);
             }
             let now = caller.data().virtual_ns;
@@ -661,7 +694,19 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
                 }
             }
             let mut buf = vec![0u8; total_cap];
-            match caller.data_mut().vfs.fd_read(fd, &mut buf) {
+            let read_res = if fd == SQLITE_DEV_FD {
+                Ok(caller.data_mut().sqlite_dev.read(&mut buf))
+            } else if fd == WARM_DEV_FD {
+                let fuel = caller.get_fuel().unwrap_or(0);
+                let (n, refill) = warm_read(caller.data_mut(), fuel, &mut buf)?;
+                if refill {
+                    let _ = caller.set_fuel(DEFAULT_FUEL_LIMIT);
+                }
+                Ok(n)
+            } else {
+                caller.data_mut().vfs.fd_read(fd, &mut buf)
+            };
+            match read_res {
                 Ok(n) => {
                     let data = mem.data_mut(&mut caller);
                     let mut off = 0usize;
@@ -768,7 +813,11 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
     )?;
 
     linker.func_wrap(WASI, "fd_close", |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
-        if (0..=2).contains(&fd) { ESUCCESS } else { caller.data_mut().vfs.fd_close(fd) }
+        if (0..=2).contains(&fd) || fd == SQLITE_DEV_FD || fd == WARM_DEV_FD {
+            ESUCCESS
+        } else {
+            caller.data_mut().vfs.fd_close(fd)
+        }
     })?;
 
     linker.func_wrap(WASI, "fd_sync", |mut caller: Caller<'_, SandboxState>, fd: i32| -> i32 {
@@ -802,6 +851,8 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
             let mem = get_memory(&mut caller)?;
             let (ft, rights) = if (0..=2).contains(&fd) {
                 (FILETYPE_CHARACTER_DEVICE, if fd == 0 { 1u64 << 1 } else { 1u64 << 6 })
+            } else if fd == SQLITE_DEV_FD || fd == WARM_DEV_FD {
+                (FILETYPE_CHARACTER_DEVICE, u64::MAX >> 2)
             } else if let Some(f) = caller.data().vfs.fds.get(&fd) {
                 let ft = if f.is_dir { FILETYPE_DIRECTORY } else { vfs::FILETYPE_REGULAR_FILE };
                 (ft, u64::MAX >> 2)
@@ -823,7 +874,7 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
         "fd_filestat_get",
         |mut caller: Caller<'_, SandboxState>, fd: i32, stat_ptr: u32| -> Result<i32> {
             let mem = get_memory(&mut caller)?;
-            if (0..=2).contains(&fd) {
+            if (0..=2).contains(&fd) || fd == SQLITE_DEV_FD || fd == WARM_DEV_FD {
                 write_filestat(
                     mem.data_mut(&mut caller),
                     stat_ptr,
@@ -855,6 +906,18 @@ fn register_deterministic_wasi(linker: &mut Linker<SandboxState>) -> Result<()> 
          -> Result<i32> {
             let mem = get_memory(&mut caller)?;
             let rel = read_str(mem.data(&caller), path_ptr, path_len)?;
+            if let Ok(resolved) = caller.data().vfs.resolve_path(dirfd, &rel)
+                && (resolved == SQLITE_DEV_PATH || resolved == WARM_DEV_PATH)
+            {
+                write_filestat(
+                    mem.data_mut(&mut caller),
+                    stat_ptr,
+                    FILETYPE_CHARACTER_DEVICE,
+                    0,
+                    0,
+                )?;
+                return Ok(ESUCCESS);
+            }
             match caller.data().vfs.stat_path(dirfd, &rel) {
                 Ok((ft, size, mtime)) => {
                     write_filestat(mem.data_mut(&mut caller), stat_ptr, ft, size, mtime)?;
@@ -1289,6 +1352,56 @@ pub(crate) struct RunOutput {
     pub(crate) used_snapshot: bool,
 }
 
+/// Extract host-side `--vfs-dir=<path>`, `--vfs-mount=<host>:<guest>`, and `--warm` flags from argv,
+/// preloading them into a Copy-on-Write `VirtualFs` and returning `(vfs, warm_mode, guest_args)`.
+fn parse_host_flags(raw_args: &[String]) -> Result<(VirtualFs, bool, Vec<String>)> {
+    let mut vfs = VirtualFs::new();
+    let mut guest_args = Vec::with_capacity(raw_args.len());
+    let mut has_mounts = false;
+    let mut warm = false;
+
+    if let Ok(env_dir) = std::env::var("SPOCK_VFS_DIR")
+        && !env_dir.is_empty()
+    {
+        vfs.mount_host_dir(Path::new(&env_dir), "/")?;
+        has_mounts = true;
+    }
+
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--warm" {
+            warm = true;
+        } else if let Some(dir) = arg.strip_prefix("--vfs-dir=") {
+            vfs.mount_host_dir(Path::new(dir), "/")?;
+            has_mounts = true;
+        } else if arg == "--vfs-dir" && i + 1 < raw_args.len() {
+            i += 1;
+            vfs.mount_host_dir(Path::new(&raw_args[i]), "/")?;
+            has_mounts = true;
+        } else if let Some(spec) = arg.strip_prefix("--vfs-mount=") {
+            let (host, guest) = spec.rsplit_once(':').with_context(|| {
+                format!("--vfs-mount expects <host_dir>:<guest_dir>, got {spec}")
+            })?;
+            let guest = if guest.starts_with('/') { guest.to_owned() } else { format!("/{guest}") };
+            vfs.mount_host_dir(Path::new(host), &guest)?;
+            has_mounts = true;
+        } else {
+            guest_args.push(arg.clone());
+        }
+        i += 1;
+    }
+
+    if has_mounts {
+        // Ensure `/tmp` exists for interpreters like Ruby/Python/Rails.
+        let _ = vfs.create_dir(ROOT_FD, "/tmp", 1_735_689_600_000_000_000);
+        vfs.sync_all();
+    }
+
+    Ok((vfs, warm, guest_args))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_seed_fresh(
     engine: &Engine,
     linker: &Linker<SandboxState>,
@@ -1297,8 +1410,9 @@ fn run_seed_fresh(
     steps: u64,
     faults: &BTreeMap<String, Value>,
     extra_args: &[String],
+    base_vfs: &VirtualFs,
 ) -> Result<RunOutput> {
-    let state = SandboxState::new(seed, steps, faults, extra_args);
+    let state = SandboxState::new(seed, steps, faults, extra_args, base_vfs.clone());
     let mut store = Store::new(engine, state);
     store.set_fuel(DEFAULT_FUEL_LIMIT)?;
 
@@ -1335,6 +1449,7 @@ fn run_seed_fresh(
 enum CachedRunner {
     Fresh(Module),
     Snapshot(Box<SnapshotRunner>),
+    Warm(Box<WarmRunner>),
 }
 
 impl CachedRunner {
@@ -1343,15 +1458,29 @@ impl CachedRunner {
         linker: &Linker<SandboxState>,
         wasm_path: &Path,
         extra_args: &[String],
+        base_vfs: &VirtualFs,
+        warm: bool,
     ) -> Result<(Self, bool)> {
         let (module, cache_hit) = load_or_compile_module(engine, wasm_path)?;
-        if let Some(snap) = SnapshotRunner::try_new(engine, linker, &module, extra_args)? {
+        if warm {
+            let runner = WarmRunner::spawn(
+                engine.clone(),
+                linker.clone(),
+                module,
+                extra_args.to_vec(),
+                base_vfs.clone(),
+            )?;
+            Ok((Self::Warm(Box::new(runner)), cache_hit))
+        } else if let Some(snap) =
+            SnapshotRunner::try_new(engine, linker, &module, extra_args, base_vfs)?
+        {
             Ok((Self::Snapshot(Box::new(snap)), cache_hit))
         } else {
             Ok((Self::Fresh(module), cache_hit))
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_seed(
         &mut self,
         engine: &Engine,
@@ -1360,10 +1489,14 @@ impl CachedRunner {
         steps: u64,
         faults: &BTreeMap<String, Value>,
         extra_args: &[String],
+        base_vfs: &VirtualFs,
     ) -> Result<RunOutput> {
         match self {
-            Self::Fresh(m) => run_seed_fresh(engine, linker, m, seed, steps, faults, extra_args),
+            Self::Fresh(m) => {
+                run_seed_fresh(engine, linker, m, seed, steps, faults, extra_args, base_vfs)
+            }
             Self::Snapshot(s) => s.run_seed(seed, steps, faults, extra_args),
+            Self::Warm(w) => w.run_seed(seed, steps, faults),
         }
     }
 }
@@ -1399,19 +1532,25 @@ fn main() -> Result<()> {
     register_deterministic_wasi(&mut linker)?;
     register_spock_dst_extensions(&mut linker)?;
 
-    // Standalone benchmark mode: `--bench <wasm> <seeds> [steps]`.
+    // Standalone benchmark mode: `--bench <wasm> <seeds> [steps] [--vfs-dir=...] [guest_args...]`.
     if argv[0] == "--bench" {
         if argv.len() < 3 {
-            bail!("usage: spock-dst-wasm --bench <MODULE.wasm> <SEEDS> [STEPS]");
+            bail!(
+                "usage: spock-dst-wasm --bench <MODULE.wasm> <SEEDS> [STEPS] [--vfs-dir=...] [GUEST_ARGS...]"
+            );
         }
         let wasm_path = PathBuf::from(&argv[1]);
         let seeds: u64 = argv[2].parse().context("parse SEEDS")?;
         let steps: u64 = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(50);
+        let tail = if argv.len() > 4 { &argv[4..] } else { &[] };
+        let (base_vfs, warm, guest_args) = parse_host_flags(tail)?;
         let t_compile = Instant::now();
-        let (mut runner, cache_hit) = CachedRunner::open(&engine, &linker, &wasm_path, &[])?;
+        let (mut runner, cache_hit) =
+            CachedRunner::open(&engine, &linker, &wasm_path, &guest_args, &base_vfs, warm)?;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         let (snapshot_mode, boot_fuel, snap_kb) = match &runner {
             CachedRunner::Snapshot(s) => (true, s.boot_fuel(), s.snapshot_bytes() / 1024),
+            CachedRunner::Warm(_) => (true, 0, 0),
             CachedRunner::Fresh(_) => (false, 0, 0),
         };
 
@@ -1422,7 +1561,8 @@ fn main() -> Result<()> {
         let mut total_fuel = 0u64;
         let mut first_out = String::new();
         for seed in 0..seeds {
-            let out = runner.run_seed(&engine, &linker, seed, steps, &faults, &[])?;
+            let out =
+                runner.run_seed(&engine, &linker, seed, steps, &faults, &guest_args, &base_vfs)?;
             if out.exit_code != 0 {
                 bail!("seed {seed} exited with {}: {}", out.exit_code, out.stderr);
             }
@@ -1434,7 +1574,8 @@ fn main() -> Result<()> {
             total_fuel += out.fuel_used;
         }
         let elapsed = t_run.elapsed().as_secs_f64();
-        let replay = runner.run_seed(&engine, &linker, 0, steps, &faults, &[])?;
+        let replay =
+            runner.run_seed(&engine, &linker, 0, steps, &faults, &guest_args, &base_vfs)?;
         let deterministic = replay.stdout == first_out;
         println!(
             "{}",
@@ -1463,7 +1604,7 @@ fn main() -> Result<()> {
 
     // Persistent `spock test` (`mode = dst`) worker mode.
     let default_wasm = PathBuf::from(&argv[0]);
-    let extra_args: Vec<String> = argv[1..].to_vec();
+    let (base_vfs, warm, extra_args) = parse_host_flags(&argv[1..])?;
     let mut cached: Option<(PathBuf, CachedRunner)> = None;
 
     let stdin = io::stdin();
@@ -1487,24 +1628,35 @@ fn main() -> Result<()> {
             req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
         let runner = match &mut cached {
             Some((p, r)) if *p == wasm_path => r,
-            _ => match CachedRunner::open(&engine, &linker, &wasm_path, &extra_args) {
-                Ok((r, _)) => {
-                    cached = Some((wasm_path, r));
-                    &mut cached.as_mut().expect("cached").1
+            _ => {
+                match CachedRunner::open(&engine, &linker, &wasm_path, &extra_args, &base_vfs, warm)
+                {
+                    Ok((r, _)) => {
+                        cached = Some((wasm_path, r));
+                        &mut cached.as_mut().expect("cached").1
+                    }
+                    Err(e) => {
+                        writeln!(
+                            stdout,
+                            "{}",
+                            json!({ "__spock_error": format!("failed to load wasm {}: {e:#}", wasm_path.display()) })
+                        )?;
+                        stdout.flush()?;
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    writeln!(
-                        stdout,
-                        "{}",
-                        json!({ "__spock_error": format!("failed to load wasm {}: {e:#}", wasm_path.display()) })
-                    )?;
-                    stdout.flush()?;
-                    continue;
-                }
-            },
+            }
         };
 
-        match runner.run_seed(&engine, &linker, req.seed, req.steps, &req.faults, &extra_args) {
+        match runner.run_seed(
+            &engine,
+            &linker,
+            req.seed,
+            req.steps,
+            &req.faults,
+            &extra_args,
+            &base_vfs,
+        ) {
             Ok(out) if out.exit_code == 0 => {
                 let _ = out.used_snapshot;
                 if !out.stdout.is_empty() {

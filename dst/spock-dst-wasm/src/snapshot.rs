@@ -47,6 +47,7 @@ impl SnapshotRunner {
         linker: &Linker<SandboxState>,
         module: &Module,
         extra_args: &[String],
+        base_vfs: &VirtualFs,
     ) -> Result<Option<Self>> {
         // Quick check: does module export `spock_run`?
         let has_spock_run = module.exports().any(|e| e.name() == "spock_run");
@@ -55,7 +56,7 @@ impl SnapshotRunner {
         }
 
         let init_faults = BTreeMap::new();
-        let state = SandboxState::new(0, 0, &init_faults, extra_args);
+        let state = SandboxState::new(0, 0, &init_faults, extra_args, base_vfs.clone());
         let mut store = Store::new(engine, state);
         store.set_fuel(DEFAULT_FUEL_LIMIT)?;
 

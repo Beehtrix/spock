@@ -9,7 +9,9 @@
 //!   every file to its last `fsync`'d `durable` state.
 //! - `inject_write_err_countdown` injects real POSIX `EIO` (`errno = 29`) on the Nth write.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+
+use anyhow::{Context as _, Result};
 
 // WASI Preview 1 errno constants.
 pub const ESUCCESS: i32 = 0;
@@ -48,32 +50,46 @@ pub const ROOT_FD: i32 = 3;
 pub struct VfsNode {
     pub is_dir: bool,
     pub dirty_exists: bool,
-    pub dirty_data: Vec<u8>,
+    pub dirty_data: Arc<Vec<u8>>,
     pub durable_exists: bool,
-    pub durable_data: Vec<u8>,
+    pub durable_data: Arc<Vec<u8>>,
     pub mtime_ns: u64,
 }
 
 impl VfsNode {
     fn new_dir(now_ns: u64, durable: bool) -> Self {
+        let empty = Arc::new(Vec::new());
         Self {
             is_dir: true,
             dirty_exists: true,
-            dirty_data: Vec::new(),
+            dirty_data: empty.clone(),
             durable_exists: durable,
-            durable_data: Vec::new(),
+            durable_data: empty,
             mtime_ns: now_ns,
         }
     }
 
     fn new_file(now_ns: u64) -> Self {
+        let empty = Arc::new(Vec::new());
         Self {
             is_dir: false,
             dirty_exists: true,
-            dirty_data: Vec::new(),
+            dirty_data: empty.clone(),
             durable_exists: false,
-            durable_data: Vec::new(),
+            durable_data: empty,
             mtime_ns: now_ns,
+        }
+    }
+
+    fn new_preloaded_file(bytes: Vec<u8>) -> Self {
+        let shared = Arc::new(bytes);
+        Self {
+            is_dir: false,
+            dirty_exists: true,
+            dirty_data: shared.clone(),
+            durable_exists: true,
+            durable_data: shared,
+            mtime_ns: 1_735_689_600_000_000_000,
         }
     }
 
@@ -82,7 +98,7 @@ impl VfsNode {
         if self.dirty_exists {
             self.durable_data = self.dirty_data.clone();
         } else {
-            self.durable_data.clear();
+            self.durable_data = Arc::new(Vec::new());
         }
     }
 
@@ -91,7 +107,7 @@ impl VfsNode {
         if self.durable_exists {
             self.dirty_data = self.durable_data.clone();
         } else {
-            self.dirty_data.clear();
+            self.dirty_data = Arc::new(Vec::new());
         }
     }
 }
@@ -143,6 +159,44 @@ impl VirtualFs {
             ioerr_count: 0,
             power_loss_count: 0,
         }
+    }
+
+    /// Load an entire host directory tree into a hermetic, Copy-on-Write durable `VirtualFs`.
+    /// Cloned per seed in O(nodes) refcount bumps (zero file-byte copies until mutated).
+    pub fn mount_host_dir(&mut self, host_dir: &Path, guest_prefix: &str) -> Result<()> {
+        let mut stack = vec![(host_dir.to_path_buf(), guest_prefix.to_owned())];
+        while let Some((cur_host, cur_guest)) = stack.pop() {
+            if cur_guest != "/" {
+                self.nodes
+                    .entry(cur_guest.clone())
+                    .or_insert_with(|| VfsNode::new_dir(1_735_689_600_000_000_000, true));
+            }
+            let mut entries: Vec<_> = fs::read_dir(&cur_host)
+                .with_context(|| format!("failed to read VFS host dir {}", cur_host.display()))?
+                .filter_map(|e| e.ok())
+                .collect();
+            // Deterministic sorted traversal order.
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else { continue };
+                let guest_path = if cur_guest == "/" {
+                    format!("/{name_str}")
+                } else {
+                    format!("{cur_guest}/{name_str}")
+                };
+                let Ok(meta) = fs::metadata(&path) else { continue };
+                if meta.is_dir() {
+                    stack.push((path, guest_path));
+                } else if meta.is_file() {
+                    let bytes = fs::read(&path)
+                        .with_context(|| format!("failed to read VFS file {}", path.display()))?;
+                    self.nodes.insert(guest_path, VfsNode::new_preloaded_file(bytes));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Normalize a relative or absolute path anchored at `dir_path`.
@@ -210,7 +264,7 @@ impl VirtualFs {
                 if node.is_dir {
                     return Err(EISDIR);
                 }
-                node.dirty_data.clear();
+                Arc::make_mut(&mut node.dirty_data).clear();
                 node.mtime_ns = now_ns;
             }
             let is_dir = node.is_dir;
@@ -231,7 +285,7 @@ impl VirtualFs {
             let entry = self.nodes.entry(path.clone()).or_insert_with(|| VfsNode::new_file(now_ns));
             entry.is_dir = false;
             entry.dirty_exists = true;
-            entry.dirty_data.clear();
+            Arc::make_mut(&mut entry.dirty_data).clear();
             entry.mtime_ns = now_ns;
             let fd = self.alloc_fd(OpenFd {
                 path,
@@ -317,12 +371,13 @@ impl VirtualFs {
         if node.is_dir {
             return Err(EISDIR);
         }
-        let start = if append { node.dirty_data.len() } else { offset as usize };
+        let data = Arc::make_mut(&mut node.dirty_data);
+        let start = if append { data.len() } else { offset as usize };
         let end = start.checked_add(bytes.len()).ok_or(EINVAL)?;
-        if end > node.dirty_data.len() {
-            node.dirty_data.resize(end, 0);
+        if end > data.len() {
+            data.resize(end, 0);
         }
-        node.dirty_data[start..end].copy_from_slice(bytes);
+        data[start..end].copy_from_slice(bytes);
         node.mtime_ns = now_ns;
         Ok(bytes.len())
     }
@@ -421,7 +476,7 @@ impl VirtualFs {
         let Some(node) = self.nodes.get_mut(&path) else {
             return EBADF;
         };
-        node.dirty_data.resize(size as usize, 0);
+        Arc::make_mut(&mut node.dirty_data).resize(size as usize, 0);
         node.mtime_ns = now_ns;
         ESUCCESS
     }
@@ -475,7 +530,7 @@ impl VirtualFs {
             return EISDIR;
         }
         node.dirty_exists = false;
-        node.dirty_data.clear();
+        node.dirty_data = Arc::new(Vec::new());
         ESUCCESS
     }
 
@@ -519,7 +574,7 @@ impl VirtualFs {
         // Mark old path absent in dirty layer, copy dirty data to new path.
         if let Some(old_mut) = self.nodes.get_mut(&old_path) {
             old_mut.dirty_exists = false;
-            old_mut.dirty_data.clear();
+            old_mut.dirty_data = Arc::new(Vec::new());
         }
         let dst =
             self.nodes.entry(new_path).or_insert_with(|| VfsNode::new_file(old_node.mtime_ns));
