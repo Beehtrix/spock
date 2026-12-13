@@ -652,6 +652,16 @@ pub fn analyze_tag_set_splitting(
         if payload_variants < 2 || unique_tags.len() != te.variants.len() {
             continue;
         }
+        // Do not split if a helper operator returns a filtered subset of `var_name` directly
+        // (e.g. `p1aMessages == {m \in messages : m.type = "P1a"}`), since its return type
+        // `Set<Message>` would mismatch the split per-tag struct bucket `Set<MessageP1a>`.
+        let returned_by_helper = module.defs.iter().any(|d| {
+            matches!(&d.body.kind, ExprKind::SetFilter { bound, .. }
+                if matches!(&bound.domain.kind, ExprKind::Ident(n) if n == var_name))
+        });
+        if returned_by_helper {
+            continue;
+        }
 
         let mut tags = BTreeMap::new();
         for v in &te.variants {

@@ -194,6 +194,10 @@ pub struct TypeEnv {
     /// `Color` -> `Ty::Enum("Color")`, `Message` -> `Ty::TaggedEnum("Message")`).
     pub set_def_types: HashMap<String, Ty>,
     pub enums: BTreeMap<String, EnumDef>,
+    /// Enums created from `.cfg` CONSTANT domains (e.g. `Node <- N1 == {"a", "b", "c"}`) that
+    /// must NOT be expanded in-place when an unrelated inline string set coincidentally shares
+    /// a literal (like `{"m", "c"}` in Echo).
+    pub cfg_domain_enums: HashSet<String>,
     pub tagged_enums: BTreeMap<String, TaggedEnumDef>,
     pub sums: BTreeMap<String, SumDef>,
     pub structs: BTreeMap<String, StructDef>,
@@ -415,6 +419,8 @@ impl Solver {
             (other, Ty::Option(inner)) if **inner == *other => b.clone(),
             (Ty::Option(inner), other) => Ty::Option(Box::new(self.unify(inner, other))),
             (other, Ty::Option(inner)) => Ty::Option(Box::new(self.unify(other, inner))),
+            (Ty::TaggedEnum(_), Ty::Struct(_)) => a.clone(),
+            (Ty::Struct(_), Ty::TaggedEnum(_)) => b.clone(),
             (Ty::Sum(_), _) => a.clone(),
             (_, Ty::Sum(_)) => b.clone(),
             (Ty::Set(x), Ty::Set(y)) => Ty::Set(Box::new(self.unify(x, y))),
@@ -428,7 +434,33 @@ impl Solver {
                 Ty::Seq(Box::new(self.unify(x, y)))
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                Ty::Map(Box::new(self.unify(k1, k2)), Box::new(self.unify(v1, v2)))
+                // Keep map key types unwrapped when one side is concrete `K` and the other is
+                // `Option<K>` (e.g. `send(inbox, p, parent[p], ...)` in Echo): the emitter
+                // auto-unwraps `Option<K>` at the call site!
+                let kr1 = self.resolve_head(k1);
+                let kr2 = self.resolve_head(k2);
+                let k = match (&kr1, &kr2) {
+                    (Ty::Option(in1), other)
+                        if !matches!(other, Ty::Option(_) | Ty::Var(_) | Ty::Unknown(_)) =>
+                    {
+                        let u = self.unify(in1, k2);
+                        if let Ty::Var(id) = k1.as_ref() {
+                            self.subst.insert(*id, u.clone());
+                        }
+                        u
+                    }
+                    (other, Ty::Option(in2))
+                        if !matches!(other, Ty::Option(_) | Ty::Var(_) | Ty::Unknown(_)) =>
+                    {
+                        let u = self.unify(k1, in2);
+                        if let Ty::Var(id) = k2.as_ref() {
+                            self.subst.insert(*id, u.clone());
+                        }
+                        u
+                    }
+                    _ => self.unify(k1, k2),
+                };
+                Ty::Map(Box::new(k), Box::new(self.unify(v1, v2)))
             }
             (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
                 Ty::Tuple(xs.iter().zip(ys).map(|(x, y)| self.unify(x, y)).collect())
@@ -459,14 +491,13 @@ impl Solver {
         fn is_type_upgrade(old: &Ty, new: &Ty) -> bool {
             match (old, new) {
                 (Ty::Map(..) | Ty::Tuple(..), Ty::Seq(..)) => true,
+                (Ty::Struct(_), Ty::TaggedEnum(_)) => true,
                 (o, Ty::Sum(_)) if !matches!(o, Ty::Sum(_)) => true,
                 (o, Ty::Option(_)) if !matches!(o, Ty::Option(_)) => true,
                 (Ty::Option(o), Ty::Option(n))
                 | (Ty::Set(o), Ty::Set(n))
                 | (Ty::Seq(o), Ty::Seq(n)) => is_type_upgrade(o, n),
-                (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
-                    is_type_upgrade(k1, k2) || is_type_upgrade(v1, v2)
-                }
+                (Ty::Map(_, v1), Ty::Map(_, v2)) => is_type_upgrade(v1, v2),
                 (Ty::Tuple(ts1), Ty::Tuple(ts2)) if ts1.len() == ts2.len() => {
                     ts1.iter().zip(ts2).any(|(a, b)| is_type_upgrade(a, b))
                 }
@@ -789,13 +820,24 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             || cfg.symmetry.as_deref() == Some(&def.name)
             || cfg.specification.as_deref() == Some(&def.name)
             || matches!(def.body.kind, ExprKind::ModuleRef { .. });
+        let unwrap_opt_map_key = |ty: Ty, vars: &BTreeMap<String, Ty>| -> Ty {
+            if let Ty::Map(k, v) = &ty
+                && let Ty::Option(kin) = k.as_ref()
+            {
+                let candidate = Ty::Map(kin.clone(), v.clone());
+                if vars.values().any(|vt| *vt == candidate) && !vars.values().any(|vt| *vt == ty) {
+                    return candidate;
+                }
+            }
+            ty
+        };
         let mut quiet = Vec::new();
         let diag_sink = if is_meta_op { &mut quiet } else { &mut env.diagnostics };
         let params = params
             .into_iter()
             .map(|(n, t)| {
                 let ft = finalize_ty(
-                    solver.resolve(&t),
+                    unwrap_opt_map_key(solver.resolve(&t), &env.vars),
                     &format!("param {n} of {}", def.name),
                     diag_sink,
                 );
@@ -809,7 +851,11 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         } else if class.is_action {
             Ty::Bool
         } else {
-            finalize_ty(solver.resolve(&ret), &format!("return of {}", def.name), diag_sink)
+            finalize_ty(
+                unwrap_opt_map_key(solver.resolve(&ret), &env.vars),
+                &format!("return of {}", def.name),
+                diag_sink,
+            )
         };
         env.ops.insert(
             def.name.clone(),
@@ -948,6 +994,7 @@ fn classify_constants(
                     })
                     .collect();
                 env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
+                env.cfg_domain_enums.insert(ename.clone());
                 env.set_def_types.insert(a.name.clone(), Ty::Enum(ename));
                 handled.insert(a.name.clone());
             }
@@ -1032,6 +1079,7 @@ fn classify_constants(
                             })
                             .collect();
                         env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
+                        env.cfg_domain_enums.insert(ename.clone());
                         env.set_def_types.insert(a.name.clone(), Ty::Enum(ename.clone()));
                         env.set_def_types.insert(target.clone(), Ty::Enum(ename));
                         handled.insert(a.name.clone());
@@ -1826,7 +1874,8 @@ fn type_from_set_expr(
                 // followed by `Chan2.cmd = {"Empty","Inv","GntS","GntE"}`), expand it in-place rather
                 // than creating a conflicting second enum!
                 let overlap_enum = env.enums.iter().find_map(|(ename, edef)| {
-                    (!edef.variants.is_empty()
+                    (!env.cfg_domain_enums.contains(ename)
+                        && !edef.variants.is_empty()
                         && edef.variants.iter().any(|(s, _)| strs.contains(s)))
                     .then(|| ename.clone())
                 });

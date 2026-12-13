@@ -1312,13 +1312,13 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
             // Named theorems (`THEOREM T1 == \A x \in Nat: ...`) can be referenced in `ASSUME T1`.
             // Only lower a theorem whose name doesn't shadow an existing operator definition!
             "theorem" => {
-                if let Some(stmt_n) = node.child_by_field_name("statement") {
+                if let Some(stmt_n) = child.child_by_field_name("statement") {
                     if stmt_n.kind() == "operator_definition" {
                         let d = lower_op_def(stmt_n, src, false);
                         if !d.name.is_empty() && !defs.iter().any(|ex| ex.name == d.name) {
                             defs.push(d);
                         }
-                    } else if let Some(name_n) = node.child_by_field_name("name") {
+                    } else if let Some(name_n) = child.child_by_field_name("name") {
                         let tname = text_of(name_n, src).trim().to_string();
                         if !tname.is_empty() && !defs.iter().any(|ex| ex.name == tname) {
                             let body = lower_expr(stmt_n, src);
@@ -1328,7 +1328,7 @@ fn lower_module(node: Node<'_>, src: &str) -> TlaModule {
                                 body,
                                 is_local: false,
                                 is_recursive: false,
-                                span: span_of(node),
+                                span: span_of(child),
                             });
                         }
                     }
