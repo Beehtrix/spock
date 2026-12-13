@@ -2,6 +2,7 @@
 
 require "minitest/test"
 require "spock/trace"
+require "spock/dst"
 require_relative "spock/version"
 require_relative "spock/assertions"
 require_relative "spock/lifecycle"
@@ -22,6 +23,7 @@ module Minitest
     ProtocolError = ::Spock::Trace::ProtocolError
     ConformanceError = ::Spock::Trace::ConformanceError
     EXIT_FOR_KIND = ::Spock::Trace::EXIT_FOR_KIND
+    Dst = ::Spock::Dst
 
     module_function
 

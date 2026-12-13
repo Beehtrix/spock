@@ -176,4 +176,21 @@ class MinitestSpockTest < Minitest::Test
       { "state" => { "free" => 1, "held" => 1 } }
     ], lines
   end
+
+  def test_minitest_spock_dst_reexport
+    assert_same Spock::Dst, Minitest::Spock::Dst
+    assert_same Spock::Dst::Ctl, Minitest::Spock::Dst::Ctl
+    assert_same Spock::Dst::Sqlite, Minitest::Spock::Dst::Sqlite
+    assert_same Spock::Dst::Rng, Minitest::Spock::Dst::Rng
+    assert_same Spock::Dst::Emitter, Minitest::Spock::Dst::Emitter
+    assert_same Spock::Dst::Spy, Minitest::Spock::Dst::Spy
+    assert_same Spock::Dst::Barrier, Minitest::Spock::Dst::Barrier
+
+    rng = Minitest::Spock::Dst::Rng.from_seed(11)
+    order = Minitest::Spock::Dst::Barrier.race(
+      { a: ->(b) { b.arrive(:go); 1 }, b: ->(b) { b.arrive(:go); 2 } },
+      rng: rng
+    )
+    assert_equal({ a: 1, b: 2 }, order)
+  end
 end

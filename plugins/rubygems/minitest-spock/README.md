@@ -60,12 +60,24 @@ class StockLedgerTest < Minitest::Test
 end
 ```
 
-## Example
+## Deterministic Simulation Testing (`Spock::Dst`)
 
-See [`examples/stock_ledger`](examples/stock_ledger/) for a standalone runnable example with both passing tests and intentionally failing diagnostics (divergence, invariant violation, and strict coverage gate failure):
+Requiring `minitest/spock` also loads and re-exports `Spock::Dst` as `Minitest::Spock::Dst` (`Ctl`, `Sqlite`, `warm_loop`, `Rng`, `Emitter`, `Spy`, `Barrier`) for running Ruby / Rails DST inside `spock-dst-wasm`.
+
+## Examples
+
+- [`examples/stock_ledger`](examples/stock_ledger/) — standalone Minitest trace validation example (passing tests + intentionally failing divergence, invariant, and coverage diagnostics):
 
 ```sh
 cd examples/stock_ledger
 ruby -I../../../spock-trace/lib -I../../lib test/stock_ledger_test.rb
 SPOCK_FAILING_EXAMPLES=1 ruby -I../../../spock-trace/lib -I../../lib test/failing_examples_test.rb
+```
+
+- [`examples/dst_ledger`](examples/dst_ledger/) — end-to-end Ruby 3.4 WASI DST example (`spock test` with `mode = dst; runtime = wasm`, `--warm`, SQLite 3, VFS power loss & `EIO`, NTP clock jumps, `Spy`, and `Fiber` `Barrier` TOCTOU bug detection):
+
+```sh
+cd examples/dst_ledger
+spock test spec/dst_ledger.spock
+spock test spec/dst_ledger.spock --filter ruby_wasi_dst_ledger_toctou_bug --seed 0
 ```
