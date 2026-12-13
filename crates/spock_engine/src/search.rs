@@ -1276,7 +1276,8 @@ fn run(
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         key_at,
     };
-    std::thread::scope(|s| {
+    let por_active = !compiled.por_candidates.is_empty();
+    let result = std::thread::scope(|s| {
         let mut search = Search {
             shared: &shared,
             heap,
@@ -1336,13 +1337,24 @@ fn run(
                 report.unchecked = unchecked;
                 report.witnesses = witnesses;
                 report.distinct_by_depth = search.distinct_by_depth;
-                (report, live, coverage)
+                (report, live, coverage, false)
             }
             Err(panic) => {
-                (report(search.distinct, search.generated, 0, failed(&*panic)), false, None)
+                (report(search.distinct, search.generated, 0, failed(&*panic)), false, None, true)
             }
         }
-    })
+    });
+    let (report, live, coverage, panicked) = result;
+    if !panicked && por_active && report.outcome != Outcome::Ok {
+        // Delaying independent actions under POR can yield a longer counterexample path.
+        // Re-run without POR once a violation is found so BFS produces the shortest trace
+        // and exact TLC counts, while passing models keep the full POR speedup.
+        let exact = Options { por: false, ..*options };
+        let (mut exact_report, exact_live, exact_cov) = run(lowered, &exact, backend, cover, None);
+        exact_report.elapsed = started.elapsed();
+        return (exact_report, exact_live, exact_cov);
+    }
+    (report, live, coverage)
 }
 
 /// The first of the model's assumptions that is false or fails, in order. TLC checks them
@@ -2110,10 +2122,32 @@ impl Search<'_, '_> {
     }
 
     /// The state found at `pos` in the frontier `level`, whose fields are `fields`, as a
-    /// trace step.
-    fn step_at(&mut self, frontier: &[StateId], pos: u64, fields: Vec<Value>) -> State {
+    /// trace step. Under POR, `pos & SUCC_MASK` indexes the ample set rather than `next`, so
+    /// match by the reached successor state instead of by successor index.
+    fn step_at(
+        &mut self,
+        frontier: &[StateId],
+        pos: u64,
+        words: Option<&[Word]>,
+        fields: Vec<Value>,
+    ) -> State {
         let parent = frontier[(pos >> SUCC_BITS) as usize];
-        self.step_of(parent, pos & SUCC_MASK, fields)
+        if self.shared.compiled.por_candidates.is_empty() {
+            self.step_of(parent, pos & SUCC_MASK, fields)
+        } else if let Some(target) = words {
+            self.step_where(parent, |_, succ| succ == target, fields)
+        } else {
+            let shared = self.shared;
+            let target = fields.clone();
+            self.step_where(
+                parent,
+                |_, succ| {
+                    decode_fields(shared.program, &shared.compiled.code.layout, shared.store, succ)
+                        == target
+                },
+                fields,
+            )
+        }
     }
 
     /// The states from an initial state to `id`, a state of level `level`, each with the
@@ -2124,9 +2158,10 @@ impl Search<'_, '_> {
             let mark = self.shared.seen.mark(id);
             let frontier = self.frontiers[level - 1].clone();
             // SAFETY: every id here came from this set.
-            let words = &as_words(unsafe { self.shared.seen.get(id) })[..self.shared.compiled.vars];
-            let fields = self.fields(words);
-            trace.push(self.step_at(&frontier, mark, fields));
+            let words =
+                as_words(unsafe { self.shared.seen.get(id) })[..self.shared.compiled.vars].to_vec();
+            let fields = self.fields(&words);
+            trace.push(self.step_at(&frontier, mark, Some(&words), fields));
             id = frontier[(mark >> SUCC_BITS) as usize];
             level -= 1;
         }
@@ -2168,9 +2203,10 @@ impl Search<'_, '_> {
             self.generated += before(mark) + (mark & SUCC_MASK) + 1;
             let mut trace = self.trace(depth, parent_of(mark));
             // SAFETY: the id came from this set.
-            let words = &as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars];
-            let fields = self.fields(words);
-            trace.push(self.step_at(&level.frontier, mark, fields));
+            let words =
+                as_words(unsafe { seen.get(id) })[..self.shared.compiled.vars].to_vec();
+            let fields = self.fields(&words);
+            trace.push(self.step_at(&level.frontier, mark, Some(&words), fields));
             let outcome = match result {
                 Ok(violation) => violation.outcome(trace),
                 Err(err) => Outcome::Error { message: err.message.clone(), span: err.span, trace },
@@ -2196,16 +2232,16 @@ impl Search<'_, '_> {
         let mut trace = self.trace(depth, parent_of(*pos));
         let outcome = match problem {
             Problem::Invariant(violation, fields) => {
-                trace.push(self.step_at(&level.frontier, *pos, fields.clone()));
+                trace.push(self.step_at(&level.frontier, *pos, None, fields.clone()));
                 violation.outcome(trace)
             }
             Problem::Overflow(name, fields) => {
-                trace.push(self.step_at(&level.frontier, *pos, fields.clone()));
+                trace.push(self.step_at(&level.frontier, *pos, None, fields.clone()));
                 Outcome::InvariantViolated { name: name.clone(), trace }
             }
             Problem::StepProperty(name, state) => {
                 let fields = self.fields(state);
-                trace.push(self.step_at(&level.frontier, *pos, fields));
+                trace.push(self.step_at(&level.frontier, *pos, Some(state), fields));
                 Outcome::PropertyViolated { name: name.clone(), trace }
             }
             Problem::Deadlock => Outcome::Deadlock { trace },

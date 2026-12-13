@@ -410,12 +410,11 @@ model m { init = State::init; next = State::next; invariants = [State::ok]; dead
     assert!(matches!(base_dead.outcome, Outcome::Deadlock { .. }));
     assert!(matches!(por_dead.outcome, Outcome::Deadlock { .. }));
     assert!(matches!(red_dead.outcome, Outcome::Deadlock { .. }));
-    assert!(
-        por_dead.distinct < base_dead.distinct,
-        "POR must reduce deadlock search states ({} < {})",
-        por_dead.distinct,
-        base_dead.distinct
+    assert_eq!(
+        por_dead.outcome, base_dead.outcome,
+        "POR deadlock violation must report the exact shortest trace and step names"
     );
+    assert_eq!(por_dead.distinct, base_dead.distinct);
 
     // 3. Disjoint linear trait pipelines (zero dead fields): POR collapses O(STAGES^2) -> O(STAGES),
     //    and still catches an invariant violation (`rounds <= 1`) with genuine nested traces.
@@ -659,4 +658,72 @@ model m {
         vec![0, 1],
         "`live` and `aux` must both stay live for `inductive`"
     );
+}
+
+#[test]
+fn por_violation_reports_shortest_trace_with_exact_action_names() {
+    use spock_engine::{Backend, Options, check_on};
+    // Reproducer from #58: independent `inc_b` is chosen as the POR ample set, so without
+    // re-running exact BFS on violation, POR produces a 6-state trace with wrong step names.
+    let src = r#"
+struct State {
+    a: 0..=3,
+    b: 0..=3,
+}
+
+impl State {
+    action init() -> State { State { a: 0, b: 0 } }
+
+    action inc_a(self) -> State {
+        require self.a < 3;
+        Self { ..self, a: self.a + 1 }
+    }
+
+    action inc_b(self) -> State {
+        require self.b < 3;
+        Self { ..self, b: self.b + 1 }
+    }
+
+    action next(self) -> State {
+        any {
+            self.inc_a(),
+            self.inc_b(),
+        }
+    }
+
+    fn a_below_two(self) -> Bool { self.a < 2 }
+}
+
+model bug {
+    init = State::init;
+    next = State::next;
+    invariants = [State::a_below_two];
+    deadlock = false;
+}
+"#;
+    let prog = load(src, "bug");
+    let exact_opts = Options { workers: 1, ..Options::exact() };
+    let por_opts = Options { workers: 1, coi: false, por: true, ..Options::exact() };
+    let red_opts = Options { workers: 1, coi: true, por: true, ..Options::exact() };
+
+    for backend in [Backend::MachineCode, Backend::Vm] {
+        let exact = check_on(&prog, &exact_opts, backend);
+        let por = check_on(&prog, &por_opts, backend);
+        let red = check_on(&prog, &red_opts, backend);
+
+        let Outcome::InvariantViolated { name, trace } = &por.outcome else {
+            panic!("{backend:?}: expected invariant violation, got {:?}", por.outcome);
+        };
+        assert_eq!(name, "State::a_below_two");
+        assert_eq!(trace.len(), 3, "{backend:?}: expected shortest 3-state trace, got {trace:?}");
+        let action_names: Vec<Option<&str>> =
+            trace.iter().map(|s| s.action.map(|id| prog.actions[id.0 as usize].name.as_str())).collect();
+        assert_eq!(action_names, vec![None, Some("State::inc_a"), Some("State::inc_a")]);
+        assert_eq!(por.outcome, exact.outcome, "{backend:?}: POR outcome must match exact");
+        assert_eq!(
+            (por.distinct, por.generated, por.depth),
+            (exact.distinct, exact.generated, exact.depth)
+        );
+        assert_eq!(red.outcome, exact.outcome, "{backend:?}: COI+POR outcome must match exact");
+    }
 }
