@@ -44,6 +44,16 @@
         "types": "./dist/cjs/setup.d.ts",
         "default": "./dist/cjs/setup.js"
       }
+    },
+    "./dst": {
+      "import": {
+        "types": "./dist/esm/dst.d.ts",
+        "default": "./dist/esm/dst.js"
+      },
+      "require": {
+        "types": "./dist/cjs/dst.d.ts",
+        "default": "./dist/cjs/dst.js"
+      }
     }
   },
   "files": [

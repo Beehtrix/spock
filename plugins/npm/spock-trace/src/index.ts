@@ -12,6 +12,33 @@ export {
   type DriveSpec,
   type RunDriveOptions,
 } from "./drive.js";
+export {
+  DST_CTL_URL,
+  DstCtl,
+  DstCtlError,
+  DstEmitter,
+  DstRng,
+  Spy,
+  createBarrier,
+  createSpy,
+  flushMicrotasks,
+  runDst,
+  type BarrierReleaseOptions,
+  type DstBarrier,
+  type DstContext,
+  type DstCtlOptions,
+  type DstHttpFaults,
+  type DstHttpMock,
+  type DstHttpStats,
+  type DstIntensity,
+  type DstPingReply,
+  type DstSpy,
+  type DstTraceEvent,
+  type DstVirtualTime,
+  type RunDstOptions,
+  type SpyBehavior,
+  type SpyCall,
+} from "./dst.js";
 export { createRecorder, expectConforms, getActiveRecorder } from "./recorder.js";
 export {
   applyStrictDefaults,

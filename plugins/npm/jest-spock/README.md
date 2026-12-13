@@ -49,6 +49,14 @@ test("conforms via EventEmitter + matcher", async () => {
 });
 ```
 
+## Deterministic Simulation Testing (`jest-spock/dst`)
+
+All DST primitives from `spock-trace/dst` (`DstCtl`, `DstRng`, `DstEmitter`, `createSpy`, `Spy`, `createBarrier`, `flushMicrotasks`, `runDst`) are re-exported from both `jest-spock` and `jest-spock/dst`:
+
+```js
+const { DstCtl, DstRng, DstEmitter, createSpy, createBarrier } = require("jest-spock/dst");
+```
+
 ## Example
 
 See [`examples/stock_ledger`](examples/stock_ledger/) for a standalone Jest example with passing and intentionally failing tests:

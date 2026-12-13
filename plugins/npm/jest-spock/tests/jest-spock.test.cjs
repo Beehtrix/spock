@@ -227,4 +227,35 @@ describe("jest-spock", () => {
       response: { state: { free: 1, held: 1 } },
     });
   });
+
+  test("DST SDK helpers are re-exported from jest-spock and jest-spock/dst", async () => {
+    const dst = require("../dist/cjs/dst.js");
+    const root = require("../dist/cjs/index.js");
+
+    expect(dst.DstCtl).toBe(root.DstCtl);
+    expect(dst.DstRng).toBe(root.DstRng);
+    expect(dst.DstEmitter).toBe(root.DstEmitter);
+    expect(dst.createSpy).toBe(root.createSpy);
+    expect(dst.createBarrier).toBe(root.createBarrier);
+
+    const rng = new dst.DstRng(42);
+    expect(rng.nextU64()).toBe(new dst.DstRng(42).nextU64());
+
+    const spy = dst.createSpy((x) => x * 2);
+    spy.sequence([dst.Spy.returnValue(99), dst.Spy.callThrough()]);
+    expect(spy(3)).toBe(99);
+    expect(spy(3)).toBe(6);
+    expect(spy.callCount).toBe(2);
+
+    const barrier = dst.createBarrier();
+    const order = [];
+    const p1 = barrier.wait("first").then(() => order.push(1));
+    const p2 = barrier.wait("second").then(() => order.push(2));
+    await dst.flushMicrotasks();
+    barrier.release("second");
+    await dst.flushMicrotasks();
+    barrier.release("first");
+    await Promise.all([p1, p2]);
+    expect(order).toEqual([2, 1]);
+  });
 });

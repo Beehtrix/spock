@@ -76,6 +76,30 @@ await expectConforms("spec/stock_ledger.spock", "conserved", (rec) => {
 - `channel` / `channels` — auto-subscribe to `node:diagnostics_channel` with `AsyncLocalStorage` isolation
 - `coverage` — attach a suite-wide `createCoverageTracker()`
 
+## Deterministic Simulation Testing (`spock-trace/dst`)
+
+For `spock test` (`mode = dst; runtime = wasm;`) running inside SpiderMonkey WASI P2 (`spock-dst-wasm`) or any Web-Standard HTTP control-plane host, import from `spock-trace/dst` (zero Node dependencies):
+
+```ts
+import { DstCtl, DstEmitter, DstRng, Spy, createBarrier, createSpy, runDst } from "spock-trace/dst";
+
+runDst(async ({ ctl, rng, emit, steps }) => {
+  await ctl.httpMock({ prefix: "https://api.example/v1", status: 200, json: { ok: true } });
+  await ctl.faultsChaos("medium", ["http"]);
+  await ctl.timeAdvanceMs(60_000); // warps Date.now(), performance.now(), and setTimeout()
+
+  const spy = createSpy((x: number) => x + 1).sequence([Spy.throwError(new Error("flaky")), Spy.callThrough()]);
+  const barrier = createBarrier();
+
+  emit.init({ count: 0 });
+  for (let i = 0; i < steps; i++) {
+    emit.step("Model::tick", [rng.int(4)], { count: i + 1 });
+  }
+});
+```
+
+Exports: `DstCtl`, `DstCtlError`, `DST_CTL_URL`, `DstRng`, `DstEmitter`, `createSpy`, `Spy`, `createBarrier`, `flushMicrotasks`, `runDst`.
+
 ## Example
 
 See [`examples/stock_ledger`](examples/stock_ledger/) for a standalone runnable example with both passing and intentionally failing tests:

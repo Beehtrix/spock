@@ -141,11 +141,36 @@ const session = await startSpockSession("my-session");
 await expect(session).toConformTo("specs/projection-dlq.spock", { model: "fixed_dlq_enabled" });
 ```
 
+## Deterministic Simulation Testing (`vitest-spock/dst`)
+
+Import `vitest-spock/dst` (zero Node or Vitest dependencies) to write deterministic simulation harnesses for `spock test` (`mode = dst; runtime = wasm;`) targeting SpiderMonkey WASI P2 (`spock-dst-wasm`) or any Web-Standard HTTP control plane:
+
+```ts
+import { Spy, createBarrier, createSpy, runDst } from "vitest-spock/dst";
+
+runDst(async ({ ctl, rng, emit, steps }) => {
+  await ctl.traceEnable(["requests", "faults", "clock"]);
+  await ctl.httpMock({ prefix: "https://sync.example.test/v1/push", status: 200, json: { ok: true } });
+  await ctl.faultsChaos("high", ["http"]);
+  await ctl.timeAdvanceMs(5_000);       // instant virtual time warp
+  await ctl.timeJumpWallMs(-30_000);    // NTP wall-clock skew
+
+  const onCommit = createSpy((id: number) => id).sequence([Spy.throwError(new Error("transient"))]);
+  const barrier = createBarrier();      // deterministic async microtask interleaving
+
+  emit.init({ pending: 0, acked: 0 });
+  // ...drive client steps & emit transitions...
+});
+```
+
+See [`examples/dst-spidermonkey`](examples/dst-spidermonkey/) for a complete runnable SpiderMonkey WASI P2 example with a `.spock` spec containing both a passing multi-seed `coverage = strict` test and an `expect = diverges` concurrency race bug test.
+
 ## Subpath exports
 
 | Import | Environment | Purpose |
 |---|---|---|
-| `vitest-spock` | Universal (`workerd` + Node) | `createTrace`, `toConformTo`, `checkTrace`, `createCoverageTracker`, `captureConsole`, `autoVerifyConsole`, `createOtelSpanProcessor`, `fromWorkersTail`, types |
+| `vitest-spock` | Universal (`workerd` + Node) | `createTrace`, `toConformTo`, `checkTrace`, `createCoverageTracker`, `captureConsole`, `autoVerifyConsole`, `createOtelSpanProcessor`, `fromWorkersTail`, DST SDK, types |
+| `vitest-spock/dst` | Universal (SpiderMonkey WASI P2, `workerd`, Node) | `DstCtl`, `DstRng`, `DstEmitter`, `createSpy`, `Spy`, `createBarrier`, `flushMicrotasks`, `runDst` |
 | `vitest-spock/node` | Node | `spock()` plugin, `setupNodeSpock`, `findSpockBinary`, `runSpockTrace`, `runSpockCheck`, `runSpockProve` |
 | `vitest-spock/node/setup` | Node `setupFiles` | Auto-registers Node transport and `toConformTo` matcher |
 | `vitest-spock/cloudflare` | Node (`vitest.config.ts`) | `spockServiceBinding({ rootDir, spockBin?, binding?, onMissingBinary? })` |
