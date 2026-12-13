@@ -130,6 +130,126 @@ enum CloudCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Submit, inspect, verify, and triage 2-commit DST bug findings on spock cloud.
+    Findings {
+        #[command(subcommand)]
+        command: FindingsCommand,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum FindingsCommand {
+    /// List findings stored in spock cloud KeystoneDB.
+    List {
+        /// Optional status filter (pending_verify, verified, rejected, review, pr_opened, merged, dismissed).
+        #[arg(long)]
+        status: Option<String>,
+        /// Optional substring filter on repository name.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show full details (report, 2-commit patches, verifier log) for a finding ID.
+    Show {
+        /// Finding ID.
+        finding_id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit a 2-commit finding (01-repro.patch + 02-fix.patch) and optionally run mechanical verification.
+    Submit(Box<SubmitFindingArgs>),
+    /// Trigger mechanical 2-commit verification in VerifierSandbox for an existing finding.
+    Verify {
+        /// Finding ID.
+        finding_id: String,
+        /// Optional Cloudflare Container instance type override (e.g. standard-2, standard-3, standard-4).
+        #[arg(long)]
+        instance_type: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update triage status (review, dismissed, pr_opened, merged).
+    Triage {
+        /// Finding ID.
+        finding_id: String,
+        /// New triage status.
+        #[arg(long)]
+        status: String,
+        /// Optional PR URL when marking pr_opened / merged.
+        #[arg(long)]
+        pr_url: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct SubmitFindingArgs {
+    /// Target repository (e.g. `owner/repo`).
+    #[arg(long)]
+    repo: String,
+    /// Pinned base commit SHA.
+    #[arg(long)]
+    base_sha: String,
+    /// Branch slug for the 2-commit branch (lowercase alphanumeric/._-).
+    #[arg(long)]
+    bug_slug: String,
+    /// Short bug title (used for Commit 2 message `fix: <title>`).
+    #[arg(long)]
+    title: String,
+    /// Path to Commit 1 standalone reproduction test patch (`01-repro.patch`).
+    #[arg(long)]
+    repro_patch: PathBuf,
+    /// Path to Commit 2 minimal surgical fix patch (`02-fix.patch`).
+    #[arg(long)]
+    fix_patch: PathBuf,
+    /// Command executed to verify Commit 1 FAILS on base_sha and PASSES after Commit 2.
+    #[arg(long)]
+    repro_cmd: String,
+    /// Optional upstream test suite command that must PASS after Commit 2.
+    #[arg(long)]
+    suite_cmd: Option<String>,
+    /// Optional path to markdown report (`report.md`).
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// Optional local repository directory to pack (sans .git/secrets) and upload for verification.
+    #[arg(long)]
+    repo_dir: Option<PathBuf>,
+    /// Optional pre-packed repo tarball (.tar / .tar.gz) to upload for verification.
+    #[arg(long)]
+    repo_tar: Option<PathBuf>,
+    /// Optional offline dependency vendor tarball (.tar / .tar.gz) to upload for verification.
+    #[arg(long)]
+    vendor_tar: Option<PathBuf>,
+    /// Severity: critical, high, medium, or low.
+    #[arg(long, default_value = "high")]
+    severity: String,
+    /// Ecosystem (rust, go, python, ruby, js, beam).
+    #[arg(long, default_value = "rust")]
+    ecosystem: String,
+    /// Visibility: public or private.
+    #[arg(long, default_value = "public")]
+    visibility: String,
+    /// Optional Spock DST failing seed number.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Optional Spock DST seed replay command.
+    #[arg(long)]
+    replay_cmd: Option<String>,
+    /// Bypass deduplication and create a fresh finding record.
+    #[arg(long)]
+    force: bool,
+    /// Immediately execute mechanical 2-commit verification in VerifierSandbox.
+    #[arg(long)]
+    verify: bool,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -383,6 +503,7 @@ pub fn run(args: CloudArgs) -> ExitCode {
             inactivity_timeout_ms,
             json,
         ),
+        CloudCommand::Findings { command } => run_findings(command),
     }
 }
 
@@ -951,6 +1072,326 @@ fn run_precompile(
     }
 }
 
+fn run_findings(cmd: FindingsCommand) -> ExitCode {
+    let as_json = match &cmd {
+        FindingsCommand::List { json, .. }
+        | FindingsCommand::Show { json, .. }
+        | FindingsCommand::Verify { json, .. }
+        | FindingsCommand::Triage { json, .. } => *json,
+        FindingsCommand::Submit(args) => args.json,
+    };
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(as_json, "not connected to spock cloud");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(as_json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+
+    match cmd {
+        FindingsCommand::List { status, repo, json } => {
+            let mut query = Vec::new();
+            if let Some(s) = status {
+                query.push(format!("status={s}"));
+            }
+            if let Some(r) = repo {
+                query.push(format!("repo={r}"));
+            }
+            let path = if query.is_empty() {
+                "/v1/findings".to_owned()
+            } else {
+                format!("/v1/findings?{}", query.join("&"))
+            };
+            match client.get_json(&path) {
+                Ok(val) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    } else if let Some(arr) = val["findings"].as_array() {
+                        if arr.is_empty() {
+                            println!("no findings recorded");
+                        } else {
+                            for f in arr {
+                                println!(
+                                    "{}  {:14}  {:8}  {}  {}  {}",
+                                    f["id"].as_str().unwrap_or("?"),
+                                    f["status"].as_str().unwrap_or("?"),
+                                    f["severity"].as_str().unwrap_or("?"),
+                                    f["repo"].as_str().unwrap_or("?"),
+                                    f["bugSlug"].as_str().unwrap_or("?"),
+                                    f["title"].as_str().unwrap_or(""),
+                                );
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    emit_error(json, &e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        FindingsCommand::Show { finding_id, json } => {
+            match client.get_json(&format!("/v1/findings/{finding_id}")) {
+                Ok(val) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    } else {
+                        let f = &val["finding"];
+                        println!("Finding:   {}", f["id"].as_str().unwrap_or("?"));
+                        println!("Title:     {}", f["title"].as_str().unwrap_or("?"));
+                        println!(
+                            "Repo:      {} @ {}",
+                            f["repo"].as_str().unwrap_or("?"),
+                            f["baseSha"].as_str().unwrap_or("?")
+                        );
+                        println!(
+                            "Status:    {} ({}, {})",
+                            f["status"].as_str().unwrap_or("?"),
+                            f["severity"].as_str().unwrap_or("?"),
+                            f["ecosystem"].as_str().unwrap_or("?"),
+                        );
+                        if let Some(reason) = f["rejectionReason"].as_str() {
+                            println!("Rejected:  {reason}");
+                        }
+                        if let Some(replay) = f["spockReplayCmd"].as_str() {
+                            println!("Replay:    {replay}");
+                        }
+                        if let Some(log) = val["verifier_log"].as_str()
+                            && !log.is_empty()
+                        {
+                            println!("
+--- verifier.log ---
+{log}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    emit_error(json, &e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        FindingsCommand::Submit(args) => {
+            let SubmitFindingArgs {
+                repo,
+                base_sha,
+                bug_slug,
+                title,
+                repro_patch,
+                fix_patch,
+                repro_cmd,
+                suite_cmd,
+                report,
+                repo_dir,
+                repo_tar,
+                vendor_tar,
+                severity,
+                ecosystem,
+                visibility,
+                seed,
+                replay_cmd,
+                force,
+                verify,
+                json,
+            } = *args;
+            let repro_text = match fs::read_to_string(&repro_patch) {
+                Ok(s) => s,
+                Err(e) => {
+                    emit_error(json, &format!("failed to read {}: {e}", repro_patch.display()));
+                    return ExitCode::from(2);
+                }
+            };
+            let fix_text = match fs::read_to_string(&fix_patch) {
+                Ok(s) => s,
+                Err(e) => {
+                    emit_error(json, &format!("failed to read {}: {e}", fix_patch.display()));
+                    return ExitCode::from(2);
+                }
+            };
+            let report_text = match report {
+                Some(p) => match fs::read_to_string(&p) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        emit_error(json, &format!("failed to read {}: {e}", p.display()));
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+
+            let mut repo_artifact_hash: Option<String> = None;
+            if let Some(dir) = repo_dir {
+                let abs_dir = match canonical_or_abs(&dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        emit_error(json, &e);
+                        return ExitCode::from(2);
+                    }
+                };
+                let tar_bytes = match build_directories_tar(&abs_dir, std::slice::from_ref(&abs_dir)) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        emit_error(json, &e);
+                        return ExitCode::from(2);
+                    }
+                };
+                let art = LocalArtifact {
+                    rel_path: format!("{bug_slug}-repo.tar"),
+                    disk_path: abs_dir,
+                    kind: "tar",
+                    extract: false,
+                    bytes: Some(tar_bytes),
+                };
+                match client.sync_artifacts(&[art]) {
+                    Ok(refs) => repo_artifact_hash = refs.into_iter().next().map(|r| r.hash),
+                    Err(e) => {
+                        emit_error(json, &e);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else if let Some(tar_path) = repo_tar {
+                let art = LocalArtifact {
+                    rel_path: tar_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("repo.tar")
+                        .to_owned(),
+                    disk_path: tar_path,
+                    kind: "tar",
+                    extract: false,
+                    bytes: None,
+                };
+                match client.sync_artifacts(&[art]) {
+                    Ok(refs) => repo_artifact_hash = refs.into_iter().next().map(|r| r.hash),
+                    Err(e) => {
+                        emit_error(json, &e);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+
+            let mut vendor_artifact_hash: Option<String> = None;
+            if let Some(vpath) = vendor_tar {
+                let art = LocalArtifact {
+                    rel_path: vpath
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("vendor.tar")
+                        .to_owned(),
+                    disk_path: vpath,
+                    kind: "tar",
+                    extract: false,
+                    bytes: None,
+                };
+                match client.sync_artifacts(&[art]) {
+                    Ok(refs) => vendor_artifact_hash = refs.into_iter().next().map(|r| r.hash),
+                    Err(e) => {
+                        emit_error(json, &e);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+
+            let payload = serde_json::json!({
+                "repo": repo,
+                "base_sha": base_sha,
+                "bug_slug": bug_slug,
+                "title": title,
+                "severity": severity,
+                "ecosystem": ecosystem,
+                "visibility": visibility,
+                "repro_cmd": repro_cmd,
+                "suite_cmd": suite_cmd,
+                "repro_patch": repro_text,
+                "fix_patch": fix_text,
+                "report_md": report_text,
+                "repo_artifact_hash": repo_artifact_hash,
+                "vendor_artifact_hash": vendor_artifact_hash,
+                "spock_seed": seed,
+                "spock_replay_cmd": replay_cmd,
+                "force": force,
+                "verify_now": verify,
+            });
+            match client.post_json("/v1/findings", &payload) {
+                Ok(val) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    } else {
+                        let f = &val["finding"];
+                        let dedup = val["deduplicated"].as_bool().unwrap_or(false);
+                        println!(
+                            "{} finding {} [{}] ({} @ {})",
+                            if dedup { "Deduplicated" } else { "Submitted" },
+                            f["id"].as_str().unwrap_or("?"),
+                            f["status"].as_str().unwrap_or("?"),
+                            f["repo"].as_str().unwrap_or("?"),
+                            f["bugSlug"].as_str().unwrap_or("?"),
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    emit_error(json, &e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        FindingsCommand::Verify { finding_id, instance_type, json } => {
+            let payload = serde_json::json!({ "instance_type": instance_type });
+            match client.post_json(&format!("/v1/findings/{finding_id}/verify"), &payload) {
+                Ok(val) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    } else {
+                        let ok = val["verified"].as_bool().unwrap_or(false);
+                        let st = val["finding"]["status"].as_str().unwrap_or("?");
+                        println!("Finding {finding_id}: verified={ok} status={st}");
+                        if let Some(reason) = val["finding"]["rejectionReason"].as_str() {
+                            eprintln!("Reason: {reason}");
+                        }
+                    }
+                    if val["verified"].as_bool().unwrap_or(false) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    emit_error(json, &e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        FindingsCommand::Triage { finding_id, status, pr_url, json } => {
+            let payload = serde_json::json!({ "status": status, "pr_url": pr_url });
+            match client.patch_json(&format!("/v1/findings/{finding_id}"), &payload) {
+                Ok(val) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                    } else {
+                        println!(
+                            "Updated finding {finding_id} -> {}",
+                            val["finding"]["status"].as_str().unwrap_or("?")
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    emit_error(json, &e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
 fn run_config(
     max_instances: Option<String>,
     default_shards: Option<u64>,
@@ -1467,6 +1908,24 @@ impl CloudClient {
                 },
             });
         }
+    }
+
+    pub(crate) fn patch_json(
+        &mut self,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let http_req = self.agent.patch(&self.url(path));
+        let mut resp = self
+            .apply_auth(http_req)
+            .send_json(payload)
+            .map_err(|e| format!("PATCH {path} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().map_err(|e| format!("read body: {e}"))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("PATCH {path} failed (HTTP {status}): {}", extract_error_message(&body)));
+        }
+        serde_json::from_str(&body).map_err(|e| format!("invalid {path} JSON: {e}"))
     }
 
     pub(crate) fn run_check(

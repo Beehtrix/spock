@@ -1,0 +1,683 @@
+#!/usr/bin/env node
+// Mechanical 2-Commit Verifier HTTP server executing inside VerifierSandbox Cloudflare Container
+// (enableInternet: false, ZERO secrets).
+//
+// Zero external npm dependencies: uses only Node.js built-in modules.
+
+import { createHash, randomBytes } from "node:crypto";
+import { spawn } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join, normalize, relative, resolve, sep } from "node:path";
+import { gunzipSync } from "node:zlib";
+
+const PORT = Number(process.env.PORT ?? "8080");
+const HOST = process.env.HOST ?? "0.0.0.0";
+const ARTIFACT_DIR = resolve(process.env.SPOCK_ARTIFACT_DIR ?? "/var/cache/spock-artifacts");
+const WORK_DIR = resolve(process.env.SPOCK_WORK_DIR ?? "/tmp/spock-verify");
+const VERIFIER_ID = process.env.RUNNER_ID ?? `verifier-${process.pid}`;
+const MAX_BODY_BYTES = Number(process.env.MAX_BODY_BYTES ?? String(128 * 1024 * 1024));
+const MAX_EXTRACTED_BYTES = Number(process.env.MAX_EXTRACTED_BYTES ?? String(256 * 1024 * 1024));
+const MAX_EXTRACTED_FILES = Number(process.env.MAX_EXTRACTED_FILES ?? "20000");
+const KILL_GRACE_MS = Number(process.env.SPOCK_KILL_GRACE_MS ?? "2000");
+const DEFAULT_VERIFY_TIMEOUT_MS = Number(process.env.SPOCK_VERIFY_TIMEOUT_MS ?? String(5 * 60 * 1000));
+
+mkdirSync(ARTIFACT_DIR, { recursive: true });
+mkdirSync(WORK_DIR, { recursive: true });
+
+const HEX_SHA256 = /^[0-9a-f]{64}$/;
+const SAFE_BUG_SLUG = /^[a-z0-9][a-z0-9._-]{0,79}$/;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function artifactPath(hash) {
+  if (!HEX_SHA256.test(hash)) {
+    throw new HttpError(400, `invalid sha256 hash: ${hash}`);
+  }
+  return join(ARTIFACT_DIR, hash);
+}
+
+function hasArtifact(hash) {
+  if (!HEX_SHA256.test(hash)) return false;
+  try {
+    return statSync(join(ARTIFACT_DIR, hash)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function storeArtifact(expectedHash, buf) {
+  const path = artifactPath(expectedHash);
+  const actual = createHash("sha256").update(buf).digest("hex");
+  if (actual !== expectedHash) {
+    throw new HttpError(400, `sha256 mismatch: expected ${expectedHash}, got ${actual}`);
+  }
+  if (hasArtifact(expectedHash)) {
+    return { hash: expectedHash, size: buf.length, existed: true };
+  }
+  const tmp = join(ARTIFACT_DIR, `${expectedHash}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  writeFileSync(tmp, buf);
+  try {
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    if (!hasArtifact(expectedHash)) throw err;
+  }
+  return { hash: expectedHash, size: buf.length, existed: false };
+}
+
+function safeRelPath(p) {
+  if (typeof p !== "string" || p.length === 0 || p.includes("\0")) {
+    throw new HttpError(400, `invalid file path: ${String(p)}`);
+  }
+  const stripped = p.replace(/^\.\//, "");
+  const norm = normalize(stripped);
+  if (norm.startsWith("/") || norm.startsWith("..") || norm.split(sep).includes("..")) {
+    throw new HttpError(400, `path traversal rejected: ${p}`);
+  }
+  return norm;
+}
+
+function parseTarOctal(buf, start, len) {
+  const slice = buf.subarray(start, start + len).toString("utf8").replace(/\0.*$/, "").trim();
+  if (!slice) return 0;
+  return parseInt(slice, 8) || 0;
+}
+
+/**
+ * Safe bounded ustar tar / tar.gz extractor for untrusted repo & vendor archives.
+ * - Explicitly rejects symlinks/hardlinks/devices/FIFOs.
+ * - Strips any `.git` directory so untrusted `.git/hooks` or `.git/config` can NEVER execute.
+ */
+function extractArchiveSafe(archivePath, targetDir, { stripGit = true } = {}) {
+  let buf = readFileSync(archivePath);
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    try {
+      buf = gunzipSync(buf, { maxOutputLength: MAX_EXTRACTED_BYTES });
+    } catch (err) {
+      throw new HttpError(400, `gzip decompression failed or exceeded limit: ${err.message}`);
+    }
+  }
+  let offset = 0;
+  let paxPath = null;
+  let totalBytes = 0;
+  let totalFiles = 0;
+
+  while (offset + 512 <= buf.length) {
+    const header = buf.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    const rawPrefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
+    const typeFlag = header[156];
+    const mode = parseTarOctal(header, 100, 8) || 0o644;
+    const size = parseTarOctal(header, 124, 12);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    const paddedSize = Math.ceil(size / 512) * 512;
+    offset = dataStart + paddedSize;
+    if (dataEnd > buf.length) {
+      throw new HttpError(400, "truncated tar archive");
+    }
+
+    if (typeFlag === 120 || typeFlag === 103) {
+      if (typeFlag === 120) {
+        const paxText = buf.subarray(dataStart, dataEnd).toString("utf8");
+        for (const line of paxText.split("\n")) {
+          const eq = line.indexOf(" path=");
+          if (eq !== -1) paxPath = line.slice(eq + 6);
+        }
+      }
+      continue;
+    }
+    if (typeFlag === 76) {
+      paxPath = buf.subarray(dataStart, dataEnd).toString("utf8").replace(/\0.*$/, "");
+      continue;
+    }
+
+    const entryName = paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
+    paxPath = null;
+
+    if (typeFlag !== 0 && typeFlag !== 48 && typeFlag !== 53) {
+      const label = typeFlag >= 32 && typeFlag < 127 ? String.fromCharCode(typeFlag) : String(typeFlag);
+      throw new HttpError(
+        400,
+        `tar entry '${entryName}' has disallowed type '${label}' (symlinks/hardlinks/devices are forbidden)`,
+      );
+    }
+
+    totalFiles += 1;
+    if (totalFiles > MAX_EXTRACTED_FILES) {
+      throw new HttpError(400, `tar archive exceeds max file count (${MAX_EXTRACTED_FILES})`);
+    }
+
+    const cleaned = entryName.replace(/^\.?\//, "").replace(/\/+$/, "");
+    if (!cleaned || cleaned === ".") continue;
+    const rel = safeRelPath(cleaned);
+    if (stripGit && (rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git"))) {
+      continue;
+    }
+    const dest = resolve(targetDir, rel);
+    const checkRel = relative(targetDir, dest);
+    if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
+      throw new HttpError(400, `tar entry escapes workspace: ${entryName}`);
+    }
+    if (typeFlag === 53) {
+      mkdirSync(dest, { recursive: true });
+    } else {
+      totalBytes += size;
+      if (totalBytes > MAX_EXTRACTED_BYTES) {
+        throw new HttpError(400, `tar archive exceeds max extracted size (${MAX_EXTRACTED_BYTES} bytes)`);
+      }
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, buf.subarray(dataStart, dataEnd), { mode: mode & 0o755 ? 0o755 : 0o644 });
+    }
+  }
+}
+
+function killProcessGroup(pid, sig) {
+  if (!pid || pid <= 0) return;
+  try {
+    process.kill(-pid, sig);
+  } catch (err) {
+    if (err && err.code === "ESRCH") return;
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function withTimeoutSignal(parentSignal, timeoutMs) {
+  const ac = new AbortController();
+  const onParent = () => ac.abort(parentSignal.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) ac.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", onParent, { once: true });
+  }
+  const timer = setTimeout(() => ac.abort(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+  timer.unref?.();
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", onParent);
+    },
+  };
+}
+
+function runSubprocess(bin, args, cwd, signal, env) {
+  return new Promise((resolveRun, rejectRun) => {
+    const started = Date.now();
+    const child = spawn(bin, args, {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    const MAX_LOG_BYTES = 512 * 1024;
+    let outLen = 0;
+    let errLen = 0;
+    child.stdout.on("data", (c) => {
+      if (outLen < MAX_LOG_BYTES) {
+        stdoutChunks.push(c);
+        outLen += c.length;
+      }
+    });
+    child.stderr.on("data", (c) => {
+      if (errLen < MAX_LOG_BYTES) {
+        stderrChunks.push(c);
+        errLen += c.length;
+      }
+    });
+
+    let killTimer = null;
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+    };
+    const onAbort = () => {
+      if (child.pid) {
+        killProcessGroup(child.pid, "SIGTERM");
+        clearKillTimer();
+        killTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), KILL_GRACE_MS);
+        killTimer.unref?.();
+      }
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    child.on("error", (err) => {
+      clearKillTimer();
+      signal?.removeEventListener("abort", onAbort);
+      rejectRun(new HttpError(500, `failed to spawn ${bin}: ${err.message}`));
+    });
+    child.on("close", (code, sig) => {
+      clearKillTimer();
+      signal?.removeEventListener("abort", onAbort);
+      resolveRun({
+        exit_code: code ?? (sig ? 128 : 1),
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        elapsed_ms: Date.now() - started,
+      });
+    });
+  });
+}
+
+function makeSanitizedEnv(jobDir, vendorDir) {
+  const homeDir = join(jobDir, "home");
+  mkdirSync(homeDir, { recursive: true });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    HOME: homeDir,
+    TMPDIR: join(jobDir, "tmp"),
+    LANG: "C.UTF-8",
+    CI: "1",
+    CARGO_BUILD_JOBS: "2",
+    CARGO_INCREMENTAL: "0",
+    PYTHONDONTWRITEBYTECODE: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "Spock Verifier",
+    GIT_AUTHOR_EMAIL: "verifier@spock.invalid",
+    GIT_COMMITTER_NAME: "Spock Verifier",
+    GIT_COMMITTER_EMAIL: "verifier@spock.invalid",
+    GIT_AUTHOR_DATE: "1700000000 +0000",
+    GIT_COMMITTER_DATE: "1700000000 +0000",
+  };
+  mkdirSync(env.TMPDIR, { recursive: true });
+  if (vendorDir) {
+    env.SPOCK_VENDOR_DIR = vendorDir;
+    if (existsSync(join(vendorDir, "cargo"))) env.CARGO_HOME = join(vendorDir, "cargo");
+    if (existsSync(join(vendorDir, "go"))) env.GOPATH = join(vendorDir, "go");
+    if (existsSync(join(vendorDir, "node_modules"))) env.NODE_PATH = join(vendorDir, "node_modules");
+    if (existsSync(join(vendorDir, "python"))) env.PYTHONPATH = join(vendorDir, "python");
+  }
+  return env;
+}
+
+async function readBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      throw new HttpError(413, `payload exceeds ${MAX_BODY_BYTES} bytes`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function readJson(req) {
+  const raw = await readBody(req);
+  try {
+    return JSON.parse(raw.toString("utf8"));
+  } catch (err) {
+    throw new HttpError(400, `invalid JSON body: ${err.message}`);
+  }
+}
+
+function sendJson(res, status, body) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+// Inline defense-in-depth static patch check (mirrors cloud/src/verifier.ts)
+const TEST_DIRS = new Set(["test", "tests", "__tests__", "spec", "specs", "testing", "e2e", "integration_tests", "unit_tests"]);
+const SPOCK_RE = /(?:\bspock\b|spock[_.-]|_spock\b|spock\.ctl)/i;
+
+function isTestPath(relPath) {
+  const parts = relPath.split("/").filter(Boolean);
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (TEST_DIRS.has(parts[i].toLowerCase())) return true;
+  }
+  const f = (parts[parts.length - 1] ?? "").toLowerCase();
+  return (
+    /^test_/.test(f) ||
+    /_test\.[a-z0-9]+$/.test(f) ||
+    /_tests\.[a-z0-9]+$/.test(f) ||
+    /_spec\.[a-z0-9]+$/.test(f) ||
+    /\.test\.[a-z0-9]+$/.test(f) ||
+    /\.spec\.[a-z0-9]+$/.test(f) ||
+    f === "tests.rs" || f === "test.py" || f === "test.rb" || f === "test.js" || f === "test.mjs" || f === "test.ts"
+  );
+}
+
+function checkPatchesDefenseInDepth(reproPatch, fixPatch) {
+  const parse = (text) => {
+    const files = new Set();
+    const added = [];
+    for (const line of String(text ?? "").split(/\r?\n/)) {
+      if (line.startsWith("new file mode 120") || line.startsWith("new mode 120")) {
+        throw new HttpError(400, "patch may not create symlinks");
+      }
+      if (line.startsWith("+++ ") || line.startsWith("--- ")) {
+        const raw = (line.slice(4).split("\t")[0] ?? "").trim().replace(/^"|"$/g, "");
+        if (raw === "/dev/null") continue;
+        const p = safeRelPath(raw.replace(/^[ab]\//, ""));
+        if (p === ".git" || p.startsWith(".git/")) throw new HttpError(400, "patch may not edit .git");
+        files.add(p);
+      } else if (line.startsWith("+") && !line.startsWith("+++ ")) {
+        added.push(line.slice(1));
+      }
+    }
+    return { files: Array.from(files).sort(), added };
+  };
+  const r = parse(reproPatch);
+  const f = parse(fixPatch);
+  if (r.files.length === 0) throw new HttpError(400, "01-repro.patch touched no files");
+  const badRepro = r.files.filter((p) => !isTestPath(p));
+  if (badRepro.length > 0) {
+    throw new HttpError(400, `01-repro.patch must be test-only; disallowed: ${badRepro.join(", ")}`);
+  }
+  for (const l of r.added) {
+    if (SPOCK_RE.test(l)) {
+      throw new HttpError(400, `01-repro.patch must have zero Spock dependency: ${l.trim().slice(0, 80)}`);
+    }
+  }
+  if (f.files.length === 0) throw new HttpError(400, "02-fix.patch touched no files");
+  const rSet = new Set(r.files);
+  const overlap = f.files.filter((p) => rSet.has(p));
+  if (overlap.length > 0) {
+    throw new HttpError(400, `02-fix.patch must not touch Commit 1 test file(s): ${overlap.join(", ")}`);
+  }
+  return { reproFiles: r.files, fixFiles: f.files };
+}
+
+async function handleVerify(req, signal) {
+  const started = Date.now();
+  const body = await readJson(req);
+  const {
+    repo_artifact_hash,
+    vendor_artifact_hash = null,
+    base_sha = "unknown",
+    bug_slug,
+    title = "fix bug",
+    repro_patch,
+    fix_patch,
+    repro_cmd,
+    suite_cmd = null,
+    timeout_ms = DEFAULT_VERIFY_TIMEOUT_MS,
+  } = body;
+
+  if (!HEX_SHA256.test(String(repo_artifact_hash ?? ""))) {
+    throw new HttpError(400, "repo_artifact_hash (sha256) is required");
+  }
+  if (!SAFE_BUG_SLUG.test(String(bug_slug ?? ""))) {
+    throw new HttpError(400, `invalid bug_slug '${String(bug_slug)}'`);
+  }
+  if (typeof repro_cmd !== "string" || !repro_cmd.trim()) {
+    throw new HttpError(400, "repro_cmd is required");
+  }
+  if (!hasArtifact(repo_artifact_hash)) {
+    throw new HttpError(422, `missing repo artifact ${repo_artifact_hash} in verifier cache`);
+  }
+  if (vendor_artifact_hash && !hasArtifact(vendor_artifact_hash)) {
+    throw new HttpError(422, `missing vendor artifact ${vendor_artifact_hash} in verifier cache`);
+  }
+
+  const { reproFiles, fixFiles } = checkPatchesDefenseInDepth(repro_patch, fix_patch);
+
+  const boundedTimeout = Math.min(15 * 60 * 1000, Math.max(5_000, Math.floor(Number(timeout_ms) || DEFAULT_VERIFY_TIMEOUT_MS)));
+  const timed = withTimeoutSignal(signal, boundedTimeout);
+  const jobDir = join(WORK_DIR, `verify-${Date.now()}-${randomBytes(6).toString("hex")}`);
+  const repoDir = join(jobDir, "repo");
+  const vendorDir = vendor_artifact_hash ? join(jobDir, "vendor") : null;
+  mkdirSync(repoDir, { recursive: true });
+  if (vendorDir) mkdirSync(vendorDir, { recursive: true });
+
+  const logs = [];
+  const log = (line) => logs.push(line);
+
+  try {
+    extractArchiveSafe(artifactPath(repo_artifact_hash), repoDir, { stripGit: true });
+    if (vendor_artifact_hash && vendorDir) {
+      extractArchiveSafe(artifactPath(vendor_artifact_hash), vendorDir, { stripGit: true });
+    }
+    const env = makeSanitizedEnv(jobDir, vendorDir);
+
+    const git = async (args) => runSubprocess("git", args, repoDir, timed.signal, env);
+    const sh = async (cmd) => runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env);
+
+    // 1. Clean base commit at base_sha (no untrusted .git/hooks)
+    for (const args of [
+      ["init", "-b", "main"],
+      ["config", "user.name", "Spock Verifier"],
+      ["config", "user.email", "verifier@spock.invalid"],
+      ["add", "-A"],
+      ["commit", "--allow-empty", "-m", `base (${String(base_sha).slice(0, 40)})`],
+    ]) {
+      const r = await git(args);
+      if (r.exit_code !== 0) {
+        throw new HttpError(500, `git ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
+      }
+    }
+    const baseRev = (await git(["rev-parse", "HEAD"])).stdout.trim();
+    const br = await git(["checkout", "-b", bug_slug]);
+    if (br.exit_code !== 0) {
+      throw new HttpError(500, `git checkout -b ${bug_slug} failed: ${br.stderr}`);
+    }
+
+    // 2. Apply Commit 1 (01-repro.patch)
+    const reproFile = join(jobDir, "01-repro.patch");
+    writeFileSync(reproFile, repro_patch, "utf8");
+    const applyRepro = await git(["apply", "--index", reproFile]);
+    log(`=== APPLY 01-repro.patch (exit ${applyRepro.exit_code}) ===\n${applyRepro.stdout}${applyRepro.stderr}`.trim());
+    if (applyRepro.exit_code !== 0) {
+      return {
+        verified: false,
+        rejection_reason: `01-repro.patch failed to apply cleanly: ${(applyRepro.stderr || applyRepro.stdout).trim().slice(0, 400)}`,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+    const commit1 = await git(["commit", "-m", `test: reproduce ${bug_slug}`]);
+    if (commit1.exit_code !== 0) {
+      return {
+        verified: false,
+        rejection_reason: `Commit 1 failed: ${commit1.stderr || commit1.stdout}`,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+
+    // 3. GATE 1: Run repro_cmd on base_sha + Commit 1 -> MUST FAIL (exit != 0)
+    const runRepro = await sh(repro_cmd);
+    log(`=== GATE 1: repro_cmd on base_sha + Commit 1 (exit ${runRepro.exit_code}, ${runRepro.elapsed_ms}ms) ===\n${runRepro.stdout}${runRepro.stderr}`.trim());
+    if (runRepro.exit_code === 0) {
+      return {
+        verified: false,
+        rejection_reason: "Gate 1 failed: repro_cmd unexpectedly PASSED (exit 0) on unmodified base_sha; Commit 1 must FAIL before the fix",
+        repro_exit_code: 0,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+
+    // 4. Apply Commit 2 (02-fix.patch)
+    const fixFile = join(jobDir, "02-fix.patch");
+    writeFileSync(fixFile, fix_patch, "utf8");
+    const applyFix = await git(["apply", "--index", fixFile]);
+    log(`=== APPLY 02-fix.patch (exit ${applyFix.exit_code}) ===\n${applyFix.stdout}${applyFix.stderr}`.trim());
+    if (applyFix.exit_code !== 0) {
+      return {
+        verified: false,
+        rejection_reason: `02-fix.patch failed to apply cleanly: ${(applyFix.stderr || applyFix.stdout).trim().slice(0, 400)}`,
+        repro_exit_code: runRepro.exit_code,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+    const cleanTitle = String(title).replace(/[\r\n]+/g, " ").trim().slice(0, 120) || bug_slug;
+    const commit2 = await git(["commit", "-m", `fix: ${cleanTitle}`]);
+    if (commit2.exit_code !== 0) {
+      return {
+        verified: false,
+        rejection_reason: `Commit 2 failed: ${commit2.stderr || commit2.stdout}`,
+        repro_exit_code: runRepro.exit_code,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+
+    // 5. GATE 2: Re-run repro_cmd after Commit 2 -> MUST PASS (exit 0)
+    const runFix = await sh(repro_cmd);
+    log(`=== GATE 2: repro_cmd after Commit 2 (exit ${runFix.exit_code}, ${runFix.elapsed_ms}ms) ===\n${runFix.stdout}${runFix.stderr}`.trim());
+    if (runFix.exit_code !== 0) {
+      return {
+        verified: false,
+        rejection_reason: `Gate 2 failed: repro_cmd still FAILED (exit ${runFix.exit_code}) after applying 02-fix.patch`,
+        repro_exit_code: runRepro.exit_code,
+        fix_exit_code: runFix.exit_code,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+
+    // 6. GATE 3 (optional): Run upstream suite_cmd -> MUST PASS (exit 0)
+    let suiteExit = null;
+    if (typeof suite_cmd === "string" && suite_cmd.trim()) {
+      const runSuite = await sh(suite_cmd);
+      suiteExit = runSuite.exit_code;
+      log(`=== GATE 3: suite_cmd (exit ${runSuite.exit_code}, ${runSuite.elapsed_ms}ms) ===\n${runSuite.stdout}${runSuite.stderr}`.trim());
+      if (runSuite.exit_code !== 0) {
+        return {
+          verified: false,
+          rejection_reason: `Gate 3 failed: suite_cmd FAILED (exit ${runSuite.exit_code}) after applying 02-fix.patch`,
+          repro_exit_code: runRepro.exit_code,
+          fix_exit_code: runFix.exit_code,
+          suite_exit_code: runSuite.exit_code,
+          duration_ms: Date.now() - started,
+          verifier_log: logs.join("\n\n"),
+          repro_files: reproFiles,
+          fix_files: fixFiles,
+        };
+      }
+    }
+
+    // 7. Create exact 2-commit git bundle rooted at base commit on refs/heads/<bug_slug>
+    const bundlePath = join(jobDir, "branch.bundle");
+    const bnd = await git(["bundle", "create", bundlePath, `^${baseRev}`, `refs/heads/${bug_slug}`]);
+    if (bnd.exit_code !== 0 || !existsSync(bundlePath)) {
+      throw new HttpError(500, `git bundle create failed: ${bnd.stderr || bnd.stdout}`);
+    }
+    const bundleBytes = readFileSync(bundlePath);
+    log(`=== BUNDLE: branch.bundle (${bundleBytes.length} bytes, refs/heads/${bug_slug}) ===`);
+
+    return {
+      verified: true,
+      repro_exit_code: runRepro.exit_code,
+      fix_exit_code: runFix.exit_code,
+      ...(suiteExit !== null ? { suite_exit_code: suiteExit } : {}),
+      duration_ms: Date.now() - started,
+      verifier_log: logs.join("\n\n"),
+      bundle_base64: bundleBytes.toString("base64"),
+      repro_files: reproFiles,
+      fix_files: fixFiles,
+    };
+  } finally {
+    timed.cleanup();
+    rmSync(jobDir, { recursive: true, force: true });
+  }
+}
+
+export function createVerifierServer() {
+  return createServer(async (req, res) => {
+    const ac = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    try {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const pathname = url.pathname;
+      const method = req.method ?? "GET";
+
+      if (method === "GET" && pathname === "/health") {
+        return sendJson(res, 200, { ok: true, verifier_id: VERIFIER_ID });
+      }
+      if (method === "POST" && pathname === "/internal/artifacts/check") {
+        const body = await readJson(req);
+        const hashes = Array.isArray(body.hashes) ? body.hashes : [];
+        const present = [];
+        const missing = [];
+        for (const h of hashes) {
+          if (hasArtifact(h)) present.push(h);
+          else missing.push(h);
+        }
+        return sendJson(res, 200, { present, missing });
+      }
+      const artMatch = /^\/internal\/artifacts\/([0-9a-f]{64})$/.exec(pathname);
+      if (artMatch) {
+        const hash = artMatch[1];
+        if (method === "HEAD") {
+          res.writeHead(hasArtifact(hash) ? 200 : 404);
+          return res.end();
+        }
+        if (method === "PUT") {
+          const buf = await readBody(req);
+          return sendJson(res, 200, storeArtifact(hash, buf));
+        }
+      }
+      if (method === "POST" && pathname === "/internal/verify") {
+        const out = await handleVerify(req, ac.signal);
+        return sendJson(res, 200, out);
+      }
+      return sendJson(res, 404, { error: `not found: ${method} ${pathname}` });
+    } catch (err) {
+      if (res.writableEnded) return;
+      const status = err instanceof HttpError ? err.status : 500;
+      return sendJson(res, status, { error: err?.message ?? String(err) });
+    }
+  });
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const server = createVerifierServer();
+  server.listen(PORT, HOST, () => {
+    console.log(JSON.stringify({ event: "listening", host: HOST, port: PORT, verifier_id: VERIFIER_ID }));
+  });
+}

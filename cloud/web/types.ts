@@ -52,6 +52,77 @@ export interface SnapshotRecord {
   createdAt: number;
 }
 
+export type FindingSeverity = "critical" | "high" | "medium" | "low";
+export type FindingStatus =
+  | "pending_verify"
+  | "verifying"
+  | "verified"
+  | "rejected"
+  | "review"
+  | "pr_opened"
+  | "merged"
+  | "dismissed";
+
+export interface FindingRecord {
+  id: string;
+  campaignId?: string;
+  repo: string;
+  baseSha: string;
+  bugSlug: string;
+  title: string;
+  severity: FindingSeverity;
+  ecosystem: string;
+  visibility: "public" | "private";
+  status: FindingStatus;
+  dedupKey: string;
+  spockSeed?: number;
+  spockReplayCmd?: string;
+  reproCmd: string;
+  suiteCmd?: string;
+  repoArtifactHash?: string;
+  vendorArtifactHash?: string;
+  summary?: string;
+  rejectionReason?: string;
+  verifierDurationMs?: number;
+  reproExitCode?: number;
+  fixExitCode?: number;
+  suiteExitCode?: number;
+  reproFiles: string[];
+  fixFiles: string[];
+  r2Prefix: string;
+  hasBundle: boolean;
+  prUrl?: string;
+  user: string;
+  createdAt: number;
+  updatedAt: number;
+  verifiedAt?: number;
+}
+
+export interface FindingDetailResponse {
+  finding: FindingRecord;
+  repro_patch: string;
+  fix_patch: string;
+  report_md: string;
+  verifier_log: string;
+  bundle_url: string | null;
+}
+
+export interface CampaignRecord {
+  id: string;
+  repo: string;
+  baseSha: string;
+  visibility: "public" | "private";
+  ecosystem?: string;
+  durationMs?: number;
+  budgetUsd?: number;
+  spentUsd: number;
+  status: string;
+  notes?: string;
+  user: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface OverviewResponse {
   service: string;
   version: string;
@@ -69,6 +140,8 @@ export interface OverviewResponse {
   active_jobs: JobRecord[];
   recent_jobs: JobRecord[];
   snapshots: SnapshotRecord[];
+  findings?: FindingRecord[];
+  campaigns?: CampaignRecord[];
 }
 
 export type CloudEvent =
@@ -79,4 +152,8 @@ export type CloudEvent =
   | { type: "job:finished"; job: JobRecord }
   | { type: "job:log"; jobId: string; entry: JobLogEntry }
   | { type: "config:updated"; config: RunnerConfig }
-  | { type: "snapshot:created"; snapshot: SnapshotRecord };
+  | { type: "snapshot:created"; snapshot: SnapshotRecord }
+  | { type: "campaign:created"; campaign: CampaignRecord }
+  | { type: "campaign:updated"; campaign: CampaignRecord }
+  | { type: "finding:created"; finding: FindingRecord }
+  | { type: "finding:updated"; finding: FindingRecord };

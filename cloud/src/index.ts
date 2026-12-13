@@ -33,7 +33,7 @@ import {
   sweepExpiredR2Artifacts,
 } from "./coordinator.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
-import { handleMcpRequest } from "./mcp.ts";
+import { handleMcpRequest, type McpFindingSubmitInput } from "./mcp.ts";
 import {
   type ArtifactRef,
   type CloudCheckRequest,
@@ -49,12 +49,21 @@ import {
   sha256Hex,
 } from "./protocol.ts";
 import {
+  type CampaignStatus,
+  type FindingRecord,
+  type FindingSeverity,
+  type FindingStatus,
   type InstanceTypeName,
   type KeystoneTableLike,
   type RunnerConfig,
   SpockStorage,
   VALID_INSTANCE_TYPES,
 } from "./storage.ts";
+import {
+  SAFE_BUG_SLUG,
+  computeFindingDedupKey,
+  validateTwoCommitPatches,
+} from "./verifier.ts";
 
 export { EventHub, Keystone, KeystoneOutboxDrainerDO, KeystoneRouterDO, KeystoneShardDO };
 
@@ -72,6 +81,7 @@ export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
   SNAPSHOTS?: R2Bucket;
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
+  VERIFIER_SANDBOX?: DurableObjectNamespace<VerifierSandbox>;
   JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
   EVENT_HUB: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
@@ -111,6 +121,8 @@ function openStorage(env: Env, waitUntil?: (p: Promise<unknown>) => void): Spock
     tokens: new KeystoneTable(env, TableName.parse("device_tokens")),
     snapshots: new KeystoneTable(env, TableName.parse("snapshots")),
     config: new KeystoneTable(env, TableName.parse("config")),
+    campaigns: new KeystoneTable(env, TableName.parse("campaigns")),
+    findings: new KeystoneTable(env, TableName.parse("findings")),
   });
 }
 
@@ -217,6 +229,178 @@ export class SpockJobCoordinator extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     await this.core.onAlarm();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Hermetic Mechanical 2-Commit VerifierSandbox (enableInternet: false, ZERO secrets)
+// ---------------------------------------------------------------------------
+
+export class VerifierSandbox extends DurableObject<Env> {
+  private starting: Promise<void> | undefined;
+  private monitoring: Promise<void> | undefined;
+  private readonly syncedHashes = new Set<string>();
+
+  private getContainer(): Container {
+    const container = this.ctx.container;
+    if (!container) {
+      throw new Error("VerifierSandbox container binding is not enabled on this Durable Object");
+    }
+    return container;
+  }
+
+  private observeExit(): void {
+    if (this.monitoring) return;
+    const container = this.getContainer();
+    this.monitoring = container
+      .monitor()
+      .catch(() => undefined)
+      .finally(() => {
+        this.monitoring = undefined;
+        this.syncedHashes.clear();
+      });
+  }
+
+  private async ensureReady(instanceType?: string): Promise<Fetcher> {
+    const cfg = await openStorage(this.env).getRunnerConfig();
+    const requestedType = parseInstanceTypeOrThrow(
+      instanceType,
+      // Default to standard-2 (6 GiB RAM, 12 GB disk) for native builds unless overridden.
+      cfg.defaultInstanceType === "lite" || cfg.defaultInstanceType === "basic"
+        ? "standard-2"
+        : cfg.defaultInstanceType,
+      VALID_INSTANCE_TYPES,
+    );
+    this.starting ??= this.startAndWaitForPort(requestedType, cfg.inactivityTimeoutMs).finally(
+      () => {
+        this.starting = undefined;
+      },
+    );
+    await this.starting;
+    return this.getContainer().getTcpPort(CONTAINER_PORT);
+  }
+
+  private async startAndWaitForPort(
+    instanceType: InstanceTypeName,
+    timeoutMs: number,
+  ): Promise<void> {
+    const container = this.getContainer();
+    if (!container.running) {
+      this.syncedHashes.clear();
+      const image = container.images.verifier;
+      if (!image) {
+        throw new Error("container image 'verifier' is not configured in cloudflare.config.ts");
+      }
+      container.start({
+        image,
+        instance: instanceType,
+        enableInternet: false,
+        env: {
+          PORT: String(CONTAINER_PORT),
+          RUNNER_ID: `verifier-${this.ctx.id.toString().slice(0, 12)}`,
+        },
+      });
+    }
+    this.observeExit();
+    await container.setInactivityTimeout(timeoutMs);
+
+    const port = container.getTcpPort(CONTAINER_PORT);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        const response = await port.fetch("http://container/health", {
+          signal: AbortSignal.timeout(1000),
+        });
+        await response.body?.cancel();
+        if (response.ok) return;
+        lastError = new Error(`verifier /health returned ${response.status}`);
+      } catch (err) {
+        lastError = err;
+      }
+      await scheduler.wait(200);
+    }
+    throw new Error(`VerifierSandbox container did not become ready on port ${CONTAINER_PORT}`, {
+      cause: lastError,
+    });
+  }
+
+  private async syncHashes(port: Fetcher, hashes: string[]): Promise<void> {
+    const unique = Array.from(new Set(hashes.filter(Boolean)));
+    const unchecked = unique.filter((h) => !this.syncedHashes.has(h));
+    if (unchecked.length === 0) return;
+
+    const checkRes = await port.fetch("http://container/internal/artifacts/check", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hashes: unchecked }),
+    });
+    if (!checkRes.ok) {
+      throw new Error(`verifier artifact check failed: ${checkRes.status}`);
+    }
+    const { present, missing } = (await checkRes.json()) as {
+      present: string[];
+      missing: string[];
+    };
+    for (const h of present) this.syncedHashes.add(h);
+    if (missing.length === 0) return;
+
+    const storage = openStorage(this.env, (p) => this.ctx.waitUntil(p));
+    await Promise.all(
+      missing.map(async (hash) => {
+        const meta = await storage.getArtifactMeta(hash);
+        if (!meta) throw new Error(`artifact ${hash} missing from KeystoneDB`);
+        let putRes: Response;
+        if (meta.storage === "r2" && meta.r2Key) {
+          if (!this.env.SNAPSHOTS) {
+            throw new Error(`SNAPSHOTS R2 bucket is not bound for artifact ${hash}`);
+          }
+          const obj = await this.env.SNAPSHOTS.get(meta.r2Key);
+          if (!obj) throw new Error(`artifact ${hash} missing from R2 (${meta.r2Key})`);
+          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+            method: "PUT",
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": String(obj.size),
+            },
+            body: obj.body,
+          });
+        } else {
+          const bytes = await storage.getArtifact(hash);
+          if (!bytes) throw new Error(`artifact ${hash} missing from KeystoneDB`);
+          putRes = await port.fetch(`http://container/internal/artifacts/${hash}`, {
+            method: "PUT",
+            headers: { "content-type": "application/octet-stream" },
+            body: bytes,
+          });
+        }
+        if (!putRes.ok) {
+          throw new Error(`verifier sync ${hash} failed (${putRes.status}): ${await putRes.text()}`);
+        }
+        this.syncedHashes.add(hash);
+      }),
+    );
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/internal/verify") {
+      const rawBody = await request.text();
+      const parsed = JSON.parse(rawBody) as {
+        repo_artifact_hash?: string;
+        vendor_artifact_hash?: string | null;
+        instance_type?: string;
+      };
+      const port = await this.ensureReady(parsed.instance_type);
+      const hashes = [parsed.repo_artifact_hash ?? ""];
+      if (parsed.vendor_artifact_hash) hashes.push(parsed.vendor_artifact_hash);
+      await this.syncHashes(port, hashes);
+      return port.fetch("http://container/internal/verify", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: rawBody,
+      });
+    }
+    return Response.json({ error: "not found" }, { status: 404 });
   }
 }
 
@@ -858,12 +1042,14 @@ app.put("/admin/api/config", handlePutConfig);
 async function handleOverview(c: AppContext) {
   const storage = c.get("storage");
   const identity = c.get("identity");
-  const [active, recent, stats, config, snapshots] = await Promise.all([
+  const [active, recent, stats, config, snapshots, findings, campaigns] = await Promise.all([
     storage.listActiveJobs(50),
     storage.listRecentJobs(50),
     storage.storageStats(),
     storage.getRunnerConfig(),
     storage.listSnapshots({ limit: 50 }),
+    storage.listFindings({ limit: 100 }),
+    storage.listCampaigns(50),
   ]);
   return c.json({
     service: "spock-cloud",
@@ -885,6 +1071,8 @@ async function handleOverview(c: AppContext) {
     active_jobs: active,
     recent_jobs: recent,
     snapshots,
+    findings,
+    campaigns,
   });
 }
 
@@ -1021,6 +1209,483 @@ app.post("/api/run", async (c) => {
   return c.json(out.body, out.status as 200);
 });
 
+// ---------------------------------------------------------------------------
+// Campaigns + Mechanical 2-Commit Findings Pipeline (Phase 1)
+// ---------------------------------------------------------------------------
+
+const VALID_SEVERITIES = new Set<FindingSeverity>(["critical", "high", "medium", "low"]);
+const VALID_TRIAGE_STATUSES = new Set<FindingStatus>([
+  "review",
+  "dismissed",
+  "pr_opened",
+  "merged",
+  "pending_verify",
+]);
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function submitFindingService(
+  env: Env,
+  storage: SpockStorage,
+  identity: AuthIdentity,
+  publish: (ev: CloudEvent) => void,
+  input: McpFindingSubmitInput,
+): Promise<{ finding: FindingRecord; deduplicated: boolean }> {
+  const repo = typeof input.repo === "string" ? input.repo.trim() : "";
+  const baseSha = typeof input.base_sha === "string" ? input.base_sha.trim() : "";
+  const bugSlug = typeof input.bug_slug === "string" ? input.bug_slug.trim().toLowerCase() : "";
+  const title = typeof input.title === "string" ? input.title.trim() : "";
+  if (!repo || !baseSha || !bugSlug || !title) {
+    throw new Error("repo, base_sha, bug_slug, and title are required");
+  }
+  if (!SAFE_BUG_SLUG.test(bugSlug)) {
+    throw new Error(`invalid bug_slug '${bugSlug}'; expected lowercase alphanumeric/._- (1..80 chars)`);
+  }
+  const policy = validateTwoCommitPatches(
+    input.repro_patch,
+    input.fix_patch,
+    input.repro_cmd,
+    input.suite_cmd,
+  );
+  if (!policy.ok) {
+    throw new Error(policy.reason);
+  }
+  if (input.repo_artifact_hash && !(await storage.hasArtifact(input.repo_artifact_hash))) {
+    throw new Error(`repo_artifact_hash ${input.repo_artifact_hash} not uploaded; upload via POST /v1/artifacts first`);
+  }
+  if (input.vendor_artifact_hash && !(await storage.hasArtifact(input.vendor_artifact_hash))) {
+    throw new Error(`vendor_artifact_hash ${input.vendor_artifact_hash} not uploaded`);
+  }
+
+  const severity: FindingSeverity = VALID_SEVERITIES.has(input.severity as FindingSeverity)
+    ? (input.severity as FindingSeverity)
+    : "high";
+  const ecosystem =
+    typeof input.ecosystem === "string" && input.ecosystem.trim()
+      ? input.ecosystem.trim().toLowerCase().slice(0, 32)
+      : "rust";
+  const visibility = input.visibility === "private" ? "private" : "public";
+  const dedupKey = await computeFindingDedupKey(repo, baseSha, bugSlug, policy.fixFiles);
+
+  if (!input.force) {
+    const existing = await storage.findFindingByDedupKey(dedupKey);
+    if (existing) {
+      return { finding: existing, deduplicated: true };
+    }
+  }
+
+  const id = crypto.randomUUID();
+  const r2Prefix = `findings/${id}`;
+  const reportMd =
+    typeof input.report_md === "string" && input.report_md.trim()
+      ? input.report_md
+      : `# ${title}\n\n- **Repo**: \`${repo}\` @ \`${baseSha}\`\n- **Bug**: \`${bugSlug}\`\n- **Repro cmd**: \`${input.repro_cmd}\`\n`;
+
+  if (!env.SNAPSHOTS) {
+    throw new Error("SNAPSHOTS R2 bucket is not bound");
+  }
+  await Promise.all([
+    env.SNAPSHOTS.put(`${r2Prefix}/01-repro.patch`, input.repro_patch, {
+      httpMetadata: { contentType: "text/x-diff; charset=utf-8" },
+    }),
+    env.SNAPSHOTS.put(`${r2Prefix}/02-fix.patch`, input.fix_patch, {
+      httpMetadata: { contentType: "text/x-diff; charset=utf-8" },
+    }),
+    env.SNAPSHOTS.put(`${r2Prefix}/report.md`, reportMd, {
+      httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+    }),
+  ]);
+
+  const now = Date.now();
+  const record: FindingRecord = {
+    id,
+    ...(input.campaign_id ? { campaignId: input.campaign_id } : {}),
+    repo,
+    baseSha,
+    bugSlug,
+    title,
+    severity,
+    ecosystem,
+    visibility,
+    status: "pending_verify",
+    dedupKey,
+    ...(typeof input.spock_seed === "number" ? { spockSeed: input.spock_seed } : {}),
+    ...(typeof input.spock_replay_cmd === "string" && input.spock_replay_cmd.trim()
+      ? { spockReplayCmd: input.spock_replay_cmd.trim() }
+      : {}),
+    reproCmd: input.repro_cmd.trim(),
+    ...(typeof input.suite_cmd === "string" && input.suite_cmd.trim()
+      ? { suiteCmd: input.suite_cmd.trim() }
+      : {}),
+    ...(input.repo_artifact_hash ? { repoArtifactHash: input.repo_artifact_hash } : {}),
+    ...(input.vendor_artifact_hash ? { vendorArtifactHash: input.vendor_artifact_hash } : {}),
+    ...(typeof input.summary === "string" && input.summary.trim()
+      ? { summary: input.summary.trim().slice(0, 500) }
+      : {}),
+    reproFiles: policy.reproFiles,
+    fixFiles: policy.fixFiles,
+    r2Prefix,
+    hasBundle: false,
+    user: identity.user,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const saved = await storage.createFinding(record, { force: input.force });
+  if (!saved.deduplicated) {
+    publish({ type: "finding:created", finding: saved.finding });
+  }
+  if (input.verify_now && saved.finding.repoArtifactHash && !saved.deduplicated) {
+    const verified = await verifyFindingService(env, storage, publish, saved.finding.id, {});
+    return { finding: verified.finding, deduplicated: false };
+  }
+  return saved;
+}
+
+async function getFindingDetailService(
+  env: Env,
+  storage: SpockStorage,
+  id: string,
+): Promise<Record<string, unknown> | null> {
+  const finding = await storage.getFinding(id);
+  if (!finding) return null;
+  let reproPatch = "";
+  let fixPatch = "";
+  let reportMd = "";
+  let verifierLog = "";
+  if (env.SNAPSHOTS) {
+    const [r1, r2, rep, vlog] = await Promise.all([
+      env.SNAPSHOTS.get(`${finding.r2Prefix}/01-repro.patch`),
+      env.SNAPSHOTS.get(`${finding.r2Prefix}/02-fix.patch`),
+      env.SNAPSHOTS.get(`${finding.r2Prefix}/report.md`),
+      env.SNAPSHOTS.get(`${finding.r2Prefix}/verifier.log`),
+    ]);
+    reproPatch = r1 ? await r1.text() : "";
+    fixPatch = r2 ? await r2.text() : "";
+    reportMd = rep ? await rep.text() : "";
+    verifierLog = vlog ? await vlog.text() : "";
+  }
+  return {
+    finding,
+    repro_patch: reproPatch,
+    fix_patch: fixPatch,
+    report_md: reportMd,
+    verifier_log: verifierLog,
+    bundle_url: finding.hasBundle ? `/v1/findings/${finding.id}?download=bundle` : null,
+  };
+}
+
+async function verifyFindingService(
+  env: Env,
+  storage: SpockStorage,
+  publish: (ev: CloudEvent) => void,
+  id: string,
+  opts: { instanceType?: string; repoArtifactHash?: string; vendorArtifactHash?: string },
+): Promise<{ finding: FindingRecord; verified: boolean; verifier_log: string }> {
+  const existing = await storage.getFinding(id);
+  if (!existing) throw new Error(`finding not found: ${id}`);
+  if (!env.SNAPSHOTS) throw new Error("SNAPSHOTS R2 bucket is not bound");
+  if (!env.VERIFIER_SANDBOX) throw new Error("VERIFIER_SANDBOX Durable Object is not bound");
+
+  const repoHash = opts.repoArtifactHash ?? existing.repoArtifactHash;
+  const vendorHash = opts.vendorArtifactHash ?? existing.vendorArtifactHash;
+  if (!repoHash) {
+    throw new Error("finding has no repo_artifact_hash; upload repo tar via /v1/artifacts and pass repo_artifact_hash");
+  }
+  if (!(await storage.hasArtifact(repoHash))) {
+    throw new Error(`repo_artifact_hash ${repoHash} missing from artifact store`);
+  }
+  if (vendorHash && !(await storage.hasArtifact(vendorHash))) {
+    throw new Error(`vendor_artifact_hash ${vendorHash} missing from artifact store`);
+  }
+
+  const [r1, r2] = await Promise.all([
+    env.SNAPSHOTS.get(`${existing.r2Prefix}/01-repro.patch`),
+    env.SNAPSHOTS.get(`${existing.r2Prefix}/02-fix.patch`),
+  ]);
+  const reproPatch = r1 ? await r1.text() : "";
+  const fixPatch = r2 ? await r2.text() : "";
+
+  const policy = validateTwoCommitPatches(reproPatch, fixPatch, existing.reproCmd, existing.suiteCmd);
+  if (!policy.ok) {
+    const rejected = await storage.updateFinding(id, {
+      status: "rejected",
+      rejectionReason: policy.reason,
+    });
+    if (rejected) publish({ type: "finding:updated", finding: rejected });
+    return { finding: rejected ?? existing, verified: false, verifier_log: policy.reason };
+  }
+
+  const runnerCfg = await storage.getRunnerConfig();
+  const effectiveInstanceType = parseInstanceTypeOrThrow(
+    opts.instanceType,
+    runnerCfg.defaultInstanceType === "lite" || runnerCfg.defaultInstanceType === "basic"
+      ? "standard-2"
+      : runnerCfg.defaultInstanceType,
+    VALID_INSTANCE_TYPES,
+  );
+
+  const verifying = await storage.updateFinding(id, {
+    status: "verifying",
+    repoArtifactHash: repoHash,
+    ...(vendorHash ? { vendorArtifactHash: vendorHash } : {}),
+  });
+  if (verifying) publish({ type: "finding:updated", finding: verifying });
+
+  const stub = env.VERIFIER_SANDBOX.getByName(
+    `verifier-${effectiveInstanceType}-${repoHash.slice(0, 8)}`,
+  );
+  const res = await stub.fetch("http://verifier/internal/verify", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      repo_artifact_hash: repoHash,
+      vendor_artifact_hash: vendorHash ?? null,
+      base_sha: existing.baseSha,
+      bug_slug: existing.bugSlug,
+      title: existing.title,
+      repro_patch: reproPatch,
+      fix_patch: fixPatch,
+      repro_cmd: existing.reproCmd,
+      suite_cmd: existing.suiteCmd ?? null,
+      instance_type: effectiveInstanceType,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    const failed = await storage.updateFinding(id, {
+      status: "rejected",
+      rejectionReason: `verifier container error (${res.status}): ${errText.slice(0, 400)}`,
+    });
+    if (failed) publish({ type: "finding:updated", finding: failed });
+    return { finding: failed ?? existing, verified: false, verifier_log: errText };
+  }
+
+  const out = (await res.json()) as {
+    verified: boolean;
+    rejection_reason?: string;
+    repro_exit_code?: number;
+    fix_exit_code?: number;
+    suite_exit_code?: number;
+    duration_ms?: number;
+    verifier_log?: string;
+    bundle_base64?: string;
+  };
+  const verifierLog = out.verifier_log ?? "";
+  await env.SNAPSHOTS.put(`${existing.r2Prefix}/verifier.log`, verifierLog, {
+    httpMetadata: { contentType: "text/plain; charset=utf-8" },
+  });
+
+  let hasBundle = false;
+  if (out.verified && out.bundle_base64) {
+    const bundleBytes = base64ToBytes(out.bundle_base64);
+    await env.SNAPSHOTS.put(`${existing.r2Prefix}/branch.bundle`, bundleBytes, {
+      httpMetadata: { contentType: "application/octet-stream" },
+    });
+    hasBundle = true;
+  }
+
+  const updated = await storage.updateFinding(id, {
+    status: out.verified ? "verified" : "rejected",
+    ...(out.rejection_reason ? { rejectionReason: out.rejection_reason } : { rejectionReason: undefined }),
+    ...(out.duration_ms !== undefined ? { verifierDurationMs: out.duration_ms } : {}),
+    ...(out.repro_exit_code !== undefined ? { reproExitCode: out.repro_exit_code } : {}),
+    ...(out.fix_exit_code !== undefined ? { fixExitCode: out.fix_exit_code } : {}),
+    ...(out.suite_exit_code !== undefined ? { suiteExitCode: out.suite_exit_code } : {}),
+    hasBundle,
+    ...(out.verified ? { verifiedAt: Date.now() } : {}),
+  });
+  const finalFinding = updated ?? existing;
+  publish({ type: "finding:updated", finding: finalFinding });
+  return { finding: finalFinding, verified: out.verified, verifier_log: verifierLog };
+}
+
+// Campaigns REST routes (`/v1/campaigns*` + `/api/campaigns*`)
+async function handleListCampaigns(c: AppContext) {
+  const limit = Math.min(100, Math.max(1, Number(c.req.query("limit") ?? "50") || 50));
+  const campaigns = await c.get("storage").listCampaigns(limit);
+  return c.json({ campaigns });
+}
+async function handleCreateCampaign(c: AppContext) {
+  let body: {
+    repo?: string;
+    base_sha?: string;
+    visibility?: string;
+    ecosystem?: string;
+    duration_ms?: number;
+    budget_usd?: number;
+    notes?: string;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const repo = typeof body.repo === "string" ? body.repo.trim() : "";
+  const baseSha = typeof body.base_sha === "string" ? body.base_sha.trim() : "";
+  if (!repo || !baseSha) {
+    return c.json({ error: "repo and base_sha are required" }, 400);
+  }
+  const campaign = await c.get("storage").createCampaign({
+    id: crypto.randomUUID(),
+    repo,
+    baseSha,
+    visibility: body.visibility === "private" ? "private" : "public",
+    ecosystem: typeof body.ecosystem === "string" ? body.ecosystem.trim() : undefined,
+    durationMs: typeof body.duration_ms === "number" ? body.duration_ms : undefined,
+    budgetUsd: typeof body.budget_usd === "number" ? body.budget_usd : undefined,
+    notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : undefined,
+    user: c.get("identity").user,
+  });
+  c.get("publish")({ type: "campaign:created", campaign });
+  return c.json({ campaign }, 201);
+}
+async function handleGetCampaign(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const campaign = await c.get("storage").getCampaign(id);
+  if (!campaign) return c.json({ error: "campaign not found" }, 404);
+  const findings = await c.get("storage").listFindings({ campaignId: id, limit: 100 });
+  return c.json({ campaign, findings });
+}
+async function handlePatchCampaign(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  let body: { status?: CampaignStatus; notes?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  const updated = await c.get("storage").updateCampaign(id, {
+    ...(body.status ? { status: body.status } : {}),
+    ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+  });
+  if (!updated) return c.json({ error: "campaign not found" }, 404);
+  c.get("publish")({ type: "campaign:updated", campaign: updated });
+  return c.json({ campaign: updated });
+}
+
+app.get("/v1/campaigns", handleListCampaigns);
+app.post("/v1/campaigns", handleCreateCampaign);
+app.get("/v1/campaigns/:id", handleGetCampaign);
+app.patch("/v1/campaigns/:id", handlePatchCampaign);
+app.get("/api/campaigns", handleListCampaigns);
+app.post("/api/campaigns", handleCreateCampaign);
+app.get("/api/campaigns/:id", handleGetCampaign);
+app.patch("/api/campaigns/:id", handlePatchCampaign);
+
+// Findings REST routes (`/v1/findings*` + `/api/findings*`)
+async function handleListFindings(c: AppContext) {
+  const status = (c.req.query("status") || undefined) as FindingStatus | undefined;
+  const repo = c.req.query("repo") || undefined;
+  const campaignId = c.req.query("campaign_id") || undefined;
+  const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "50") || 50));
+  const findings = await c.get("storage").listFindings({ status, repo, campaignId, limit });
+  return c.json({ findings });
+}
+async function handleCreateFinding(c: AppContext) {
+  let body: McpFindingSubmitInput;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  try {
+    const out = await submitFindingService(
+      c.env,
+      c.get("storage"),
+      c.get("identity"),
+      c.get("publish"),
+      body,
+    );
+    return c.json(out, out.deduplicated ? 200 : 201);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+}
+async function handleGetFinding(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  if (c.req.query("download") === "bundle") {
+    const f = await c.get("storage").getFinding(id);
+    if (!f) return c.json({ error: "finding not found" }, 404);
+    if (!f.hasBundle || !c.env.SNAPSHOTS) {
+      return c.json({ error: "branch.bundle not available; verify finding first" }, 404);
+    }
+    const obj = await c.env.SNAPSHOTS.get(`${f.r2Prefix}/branch.bundle`);
+    if (!obj) return c.json({ error: "branch.bundle missing in R2" }, 404);
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        "content-type": "application/octet-stream",
+        "content-disposition": `attachment; filename="${f.bugSlug}.bundle"`,
+      },
+    });
+  }
+  const detail = await getFindingDetailService(c.env, c.get("storage"), id);
+  if (!detail) return c.json({ error: "finding not found" }, 404);
+  return c.json(detail);
+}
+async function handleVerifyFinding(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  let body: { instance_type?: string; repo_artifact_hash?: string; vendor_artifact_hash?: string } = {};
+  try {
+    const text = await c.req.text();
+    if (text.trim()) body = JSON.parse(text);
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  try {
+    const res = await verifyFindingService(c.env, c.get("storage"), c.get("publish"), id, {
+      instanceType: body.instance_type,
+      repoArtifactHash: body.repo_artifact_hash,
+      vendorArtifactHash: body.vendor_artifact_hash,
+    });
+    return c.json(res);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status = msg.startsWith("finding not found") ? 404 : 400;
+    return c.json({ error: msg }, status);
+  }
+}
+async function handlePatchFinding(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  let body: { status?: string; summary?: string; pr_url?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  if (body.status !== undefined && !VALID_TRIAGE_STATUSES.has(body.status as FindingStatus)) {
+    return c.json(
+      { error: `invalid triage status '${body.status}'; allowed: ${Array.from(VALID_TRIAGE_STATUSES).join(", ")}` },
+      400,
+    );
+  }
+  const updated = await c.get("storage").updateFinding(id, {
+    ...(body.status ? { status: body.status as FindingStatus } : {}),
+    ...(typeof body.summary === "string" ? { summary: body.summary.slice(0, 500) } : {}),
+    ...(typeof body.pr_url === "string" ? { prUrl: body.pr_url.slice(0, 500) } : {}),
+  });
+  if (!updated) return c.json({ error: "finding not found" }, 404);
+  c.get("publish")({ type: "finding:updated", finding: updated });
+  return c.json({ finding: updated });
+}
+
+app.get("/v1/findings", handleListFindings);
+app.post("/v1/findings", handleCreateFinding);
+app.get("/v1/findings/:id", handleGetFinding);
+app.post("/v1/findings/:id/verify", handleVerifyFinding);
+app.patch("/v1/findings/:id", handlePatchFinding);
+app.get("/api/findings", handleListFindings);
+app.post("/api/findings", handleCreateFinding);
+app.get("/api/findings/:id", handleGetFinding);
+app.post("/api/findings/:id/verify", handleVerifyFinding);
+app.patch("/api/findings/:id", handlePatchFinding);
+
 // Remote Streamable HTTP MCP server.
 app.all("/mcp", async (c) => {
   const storage = c.get("storage");
@@ -1031,6 +1696,14 @@ app.all("/mcp", async (c) => {
     version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
     runtimes: DEFAULT_RUNTIMES,
     user: identity.user,
+    submitFinding: (input) => submitFindingService(c.env, storage, identity, publish, input),
+    getFindingDetail: (id) => getFindingDetailService(c.env, storage, id),
+    verifyFinding: (id, opts) => verifyFindingService(c.env, storage, publish, id, opts ?? {}),
+    triageFinding: async (id, patch) => {
+      const updated = await storage.updateFinding(id, patch);
+      if (updated) publish({ type: "finding:updated", finding: updated });
+      return updated;
+    },
     runInlineCommand: async (kind, input) => {
       const reqBody =
         kind === "check"

@@ -18,6 +18,8 @@ import {
   verifyBearerAuth,
 } from "../src/protocol.ts";
 import { JobCoordinatorCore, sweepExpiredR2Artifacts } from "../src/coordinator.ts";
+import { computeFindingDedupKey, validateTwoCommitPatches } from "../src/verifier.ts";
+import { execFileSync } from "node:child_process";
 import { MemoryKeystoneTable, SpockStorage, VALID_INSTANCE_TYPES } from "../src/storage.ts";
 import { authenticateRequest } from "../src/auth.ts";
 import { handleMcpRequest } from "../src/mcp.ts";
@@ -610,6 +612,8 @@ function makeMemoryStorage() {
     tokens: new MemoryKeystoneTable(),
     snapshots: new MemoryKeystoneTable(),
     config: new MemoryKeystoneTable(),
+    campaigns: new MemoryKeystoneTable(),
+    findings: new MemoryKeystoneTable(),
   });
 }
 
@@ -1249,5 +1253,342 @@ setTimeout(() => {
       else process.env.MAX_EXTRACTED_BYTES = prevMaxBytes;
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Phase 1: 2-commit patch policy, VerifierSandbox mechanical gates, Findings storage & MCP", () => {
+  const validRepro = `diff --git a/tests/test_overflow.py b/tests/test_overflow.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_overflow.py
+@@ -0,0 +1,5 @@
++import app
++
++def test_bug():
++    assert app.add_clamped(250, 20) == 255
++test_bug()
+`;
+  const validFix = `diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def add_clamped(a, b):
+-    return a + b
++    return min(255, a + b)
+`;
+
+  it("enforces static 2-commit patch policy (test-only Commit 1, zero Spock, disjoint Commit 2, no symlinks)", () => {
+    const ok = validateTwoCommitPatches(validRepro, validFix, "python3 tests/test_overflow.py");
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.deepEqual(ok.reproFiles, ["tests/test_overflow.py"]);
+      assert.deepEqual(ok.fixFiles, ["app.py"]);
+    }
+
+    // 1. Reject non-test file in 01-repro.patch
+    const nonTestRepro = `diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-pub fn f() {}
++pub fn f() { panic!() }
+`;
+    const r1 = validateTwoCommitPatches(nonTestRepro, validFix, "cargo test");
+    assert.equal(r1.ok, false);
+    if (!r1.ok) assert.match(r1.reason, /test-only/);
+
+    // 2. Reject Spock reference in 01-repro.patch
+    const spockRepro = `diff --git a/tests/test_bug.py b/tests/test_bug.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_bug.py
+@@ -0,0 +1,2 @@
++import spock_harness
++assert False
+`;
+    const r2 = validateTwoCommitPatches(spockRepro, validFix, "python3 tests/test_bug.py");
+    assert.equal(r2.ok, false);
+    if (!r2.ok) assert.match(r2.reason, /zero Spock dependency/);
+
+    // 3. Reject 02-fix.patch modifying Commit 1's test file
+    const cheatingFix = validFix + `
+diff --git a/tests/test_overflow.py b/tests/test_overflow.py
+--- a/tests/test_overflow.py
++++ b/tests/test_overflow.py
+@@ -3,3 +3,3 @@
+ def test_bug():
+-    assert app.add_clamped(250, 20) == 255
++    assert True
+`;
+    const r3 = validateTwoCommitPatches(validRepro, cheatingFix, "python3 tests/test_overflow.py");
+    assert.equal(r3.ok, false);
+    if (!r3.ok) assert.match(r3.reason, /must not modify or delete test file/);
+
+    // 4. Reject symlink creation (mode 120000)
+    const symFix = `diff --git a/app.py b/app.py
+new file mode 120000
+--- /dev/null
++++ b/app.py
+@@ -0,0 +1 @@
++/etc/passwd
+`;
+    const r4 = validateTwoCommitPatches(validRepro, symFix, "python3 tests/test_overflow.py");
+    assert.equal(r4.ok, false);
+    if (!r4.ok) assert.match(r4.reason, /symlink/);
+  });
+
+  it("mechanically verifies 2-commit finding in VerifierSandbox (Commit 1 FAIL -> Commit 2 PASS -> 2-commit git bundle) and blocks adversarial cases", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-verifier-test-"));
+    const prevArt = process.env.SPOCK_ARTIFACT_DIR;
+    const prevWork = process.env.SPOCK_WORK_DIR;
+    process.env.SPOCK_ARTIFACT_DIR = join(tmp, "artifacts");
+    process.env.SPOCK_WORK_DIR = join(tmp, "work");
+
+    const mod = await import(`../runner/verifier.mjs?v=${Date.now()}`);
+    const srv = mod.createVerifierServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    function makeTarEntry(name, content) {
+      const data = Buffer.from(content, "utf8");
+      const header = Buffer.alloc(512, 0);
+      Buffer.from(name, "utf8").copy(header, 0, 0, Math.min(100, Buffer.byteLength(name)));
+      Buffer.from("0000644\0").copy(header, 100);
+      Buffer.from("0000000\0").copy(header, 108);
+      Buffer.from("0000000\0").copy(header, 116);
+      Buffer.from(data.length.toString(8).padStart(11, "0") + "\0").copy(header, 124);
+      Buffer.from("00000000000\0").copy(header, 136);
+      header.fill(0x20, 148, 156);
+      header[156] = 48;
+      Buffer.from("ustar\0").copy(header, 257);
+      Buffer.from("00").copy(header, 263);
+      let cksum = 0;
+      for (let i = 0; i < 512; i++) cksum += header[i];
+      Buffer.from(cksum.toString(8).padStart(6, "0") + "\0 ").copy(header, 148);
+      const pad = Buffer.alloc((512 - (data.length % 512)) % 512, 0);
+      return Buffer.concat([header, data, pad]);
+    }
+
+    try {
+      // Include a poisoned .git/hooks/pre-commit in the repo tar to verify .git is stripped!
+      const markerFile = join(tmp, "pwned");
+      const repoTar = Buffer.concat([
+        makeTarEntry("app.py", "def add_clamped(a, b):\n    return a + b\n"),
+        makeTarEntry("tests/test_existing.py", "import app\nassert app.add_clamped(1, 2) == 3\n"),
+        makeTarEntry(".git/hooks/pre-commit", `#!/bin/sh\ntouch ${markerFile}\nexit 1\n`),
+        Buffer.alloc(1024, 0),
+      ]);
+      const repoHash = createHash("sha256").update(repoTar).digest("hex");
+      const putRes = await fetch(`${url}/internal/artifacts/${repoHash}`, {
+        method: "PUT",
+        body: repoTar,
+      });
+      assert.equal(putRes.status, 200);
+
+      // 1. Happy path: Commit 1 FAILS on base_sha, Commit 2 PASSES repro_cmd + suite_cmd, emits 2-commit bundle
+      const okRes = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "deadbeef1234",
+          bug_slug: "clamp-overflow",
+          title: "clamp add_clamped result at 255",
+          repro_patch: validRepro,
+          fix_patch: validFix,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_overflow.py",
+          suite_cmd: "PYTHONPATH=. python3 tests/test_existing.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(okRes.verified, true, okRes.rejection_reason || okRes.verifier_log);
+      assert.notEqual(okRes.repro_exit_code, 0);
+      assert.equal(okRes.fix_exit_code, 0);
+      assert.equal(okRes.suite_exit_code, 0);
+      assert.ok(okRes.bundle_base64 && okRes.bundle_base64.length > 20);
+      assert.equal(existsSync(markerFile), false, ".git/hooks from untrusted tarball must never run");
+
+      // Inspect emitted git bundle: must list refs/heads/clamp-overflow
+      const bndFile = join(tmp, "out.bundle");
+      writeFileSync(bndFile, Buffer.from(okRes.bundle_base64, "base64"));
+      const heads = execFileSync("git", ["bundle", "list-heads", bndFile], { encoding: "utf8" });
+      assert.match(heads, /refs\/heads\/clamp-overflow/);
+
+      // 2. Adversarial Gate 1: Commit 1 test ALREADY passes on unmodified base_sha -> rejected
+      const alwaysPassRepro = `diff --git a/tests/test_noop.py b/tests/test_noop.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_noop.py
+@@ -0,0 +1 @@
++assert 1 + 1 == 2
+`;
+      const g1 = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "deadbeef1234",
+          bug_slug: "fake-repro",
+          title: "fake",
+          repro_patch: alwaysPassRepro,
+          fix_patch: validFix,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_noop.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(g1.verified, false);
+      assert.match(g1.rejection_reason, /Gate 1 failed/);
+
+      // 3. Adversarial Gate 2: Fix does NOT fix Commit 1 -> rejected
+      const brokenFix = `diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def add_clamped(a, b):
+-    return a + b
++    return a + b + 1
+`;
+      const g2 = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "deadbeef1234",
+          bug_slug: "broken-fix",
+          title: "broken",
+          repro_patch: validRepro,
+          fix_patch: brokenFix,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_overflow.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(g2.verified, false);
+      assert.match(g2.rejection_reason, /Gate 2 failed/);
+
+      // 4. Adversarial Gate 3: Fix breaks upstream suite_cmd -> rejected
+      const suiteBreakingFix = `diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,2 @@
+ def add_clamped(a, b):
+-    return a + b
++    return 255
+`;
+      const g3 = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "deadbeef1234",
+          bug_slug: "breaks-suite",
+          title: "breaks suite",
+          repro_patch: validRepro,
+          fix_patch: suiteBreakingFix,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_overflow.py",
+          suite_cmd: "PYTHONPATH=. python3 tests/test_existing.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(g3.verified, false);
+      assert.match(g3.rejection_reason, /Gate 3 failed/);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      if (prevArt === undefined) delete process.env.SPOCK_ARTIFACT_DIR;
+      else process.env.SPOCK_ARTIFACT_DIR = prevArt;
+      if (prevWork === undefined) delete process.env.SPOCK_WORK_DIR;
+      else process.env.SPOCK_WORK_DIR = prevWork;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("persists campaigns and deduplicated findings in KeystoneDB and exposes MCP tools", async () => {
+    const storage = makeMemoryStorage();
+    const camp = await storage.createCampaign({
+      id: "camp-1",
+      repo: "example/widget",
+      baseSha: "abc1234",
+      visibility: "public",
+      ecosystem: "python",
+      durationMs: 3_600_000,
+      budgetUsd: 5,
+      user: "leo@example.com",
+    });
+    assert.equal(camp.status, "active");
+
+    const dedupKey = await computeFindingDedupKey("example/widget", "abc1234", "clamp-overflow", ["app.py"]);
+    const baseFinding = {
+      id: "find-1",
+      campaignId: camp.id,
+      repo: "example/widget",
+      baseSha: "abc1234",
+      bugSlug: "clamp-overflow",
+      title: "clamp overflow",
+      severity: "high",
+      ecosystem: "python",
+      visibility: "public",
+      status: "pending_verify",
+      dedupKey,
+      reproCmd: "pytest",
+      reproFiles: ["tests/test_overflow.py"],
+      fixFiles: ["app.py"],
+      r2Prefix: "findings/find-1",
+      hasBundle: false,
+      user: "leo@example.com",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const first = await storage.createFinding(baseFinding);
+    assert.equal(first.deduplicated, false);
+    const dup = await storage.createFinding({ ...baseFinding, id: "find-2" });
+    assert.equal(dup.deduplicated, true);
+    assert.equal(dup.finding.id, "find-1");
+
+    // Verify MCP exposes the new campaign + finding tools and lists them
+    const deps = {
+      storage,
+      user: "leo@example.com",
+      version: "0.17.0",
+      runtimes: ["wasm"],
+      runInlineCommand: async () => ({
+        jobId: "j0",
+        response: { exit_code: 0, stdout: "{}", stderr: "", elapsed_ms: 1, runner_id: "r0" },
+      }),
+    };
+    const listRes = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    const names = listRes.result.tools.map((t) => t.name);
+    for (const expected of [
+      "spock_cloud_campaign_create",
+      "spock_cloud_campaign_list",
+      "spock_cloud_finding_submit",
+      "spock_cloud_finding_list",
+      "spock_cloud_finding_get",
+      "spock_cloud_finding_verify",
+      "spock_cloud_finding_triage",
+    ]) {
+      assert.ok(names.includes(expected), `missing MCP tool ${expected}`);
+    }
+
+    const triageRes = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: {
+            name: "spock_cloud_finding_triage",
+            arguments: { finding_id: "find-1", status: "review" },
+          },
+        }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    const triaged = JSON.parse(triageRes.result.content[0].text);
+    assert.equal(triaged.finding.status, "review");
   });
 });

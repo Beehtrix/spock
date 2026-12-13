@@ -23,6 +23,18 @@ const spockRunnerContainer = defineContainer({
   },
 });
 
+const spockVerifierContainer = defineContainer({
+  name: "spock-verifier",
+  schedulingPolicy: "durable-object",
+  observability: { enabled: true },
+  images: {
+    verifier: {
+      dockerfile: "./Dockerfile.verifier",
+      buildContext: ".",
+    },
+  },
+});
+
 export default defineConfig(({ mode }) => {
   const local = mode === "development";
   const domain = process.env.SPOCK_DOMAIN?.trim();
@@ -55,6 +67,10 @@ export default defineConfig(({ mode }) => {
           worker: WORKER_NAME,
           exportName: "SpockRunner",
         }),
+        VERIFIER_SANDBOX: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "VerifierSandbox",
+        }),
         JOB_COORDINATOR: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "SpockJobCoordinator",
@@ -81,6 +97,10 @@ export default defineConfig(({ mode }) => {
           storage: "sqlite",
           container: spockRunnerContainer,
         }),
+        VerifierSandbox: exports.durableObject({
+          storage: "sqlite",
+          container: spockVerifierContainer,
+        }),
         SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
         EventHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
@@ -89,6 +109,6 @@ export default defineConfig(({ mode }) => {
         Keystone: exports.worker(),
       },
     },
-    containers: [spockRunnerContainer],
+    containers: [spockRunnerContainer, spockVerifierContainer],
   };
 });

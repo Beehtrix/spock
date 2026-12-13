@@ -118,6 +118,77 @@ export const VALID_INSTANCE_TYPES: ReadonlySet<InstanceTypeName> = new Set<Insta
   "standard-4",
 ]);
 
+export type RepoVisibility = "public" | "private";
+export type CampaignStatus =
+  | "active"
+  | "paused"
+  | "completed"
+  | "budget_exhausted"
+  | "time_expired"
+  | "cancelled";
+
+export interface CampaignRecord {
+  readonly id: string;
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly visibility: RepoVisibility;
+  readonly ecosystem?: string;
+  readonly durationMs?: number;
+  readonly budgetUsd?: number;
+  readonly spentUsd: number;
+  readonly status: CampaignStatus;
+  readonly notes?: string;
+  readonly user: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export type FindingSeverity = "critical" | "high" | "medium" | "low";
+export type FindingStatus =
+  | "pending_verify"
+  | "verifying"
+  | "verified"
+  | "rejected"
+  | "review"
+  | "pr_opened"
+  | "merged"
+  | "dismissed";
+
+export interface FindingRecord {
+  readonly id: string;
+  readonly campaignId?: string;
+  readonly repo: string;
+  readonly baseSha: string;
+  readonly bugSlug: string;
+  readonly title: string;
+  readonly severity: FindingSeverity;
+  readonly ecosystem: string;
+  readonly visibility: RepoVisibility;
+  readonly status: FindingStatus;
+  readonly dedupKey: string;
+  readonly spockSeed?: number;
+  readonly spockReplayCmd?: string;
+  readonly reproCmd: string;
+  readonly suiteCmd?: string;
+  readonly repoArtifactHash?: string;
+  readonly vendorArtifactHash?: string;
+  readonly summary?: string;
+  readonly rejectionReason?: string;
+  readonly verifierDurationMs?: number;
+  readonly reproExitCode?: number;
+  readonly fixExitCode?: number;
+  readonly suiteExitCode?: number;
+  readonly reproFiles: readonly string[];
+  readonly fixFiles: readonly string[];
+  readonly r2Prefix: string;
+  readonly hasBundle: boolean;
+  readonly prUrl?: string;
+  readonly user: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly verifiedAt?: number;
+}
+
 export interface RunnerConfig {
   /** Maximum concurrent container instances, or null for unlimited (scale as needed). */
   readonly maxInstances: number | null;
@@ -170,6 +241,8 @@ export class SpockStorage {
   private readonly tokens: KeystoneTableLike;
   private readonly snapshots: KeystoneTableLike;
   private readonly config: KeystoneTableLike;
+  private readonly campaigns: KeystoneTableLike;
+  private readonly findings: KeystoneTableLike;
   private readonly logSeqs = new Map<string, number>();
 
   constructor(tables: {
@@ -178,12 +251,16 @@ export class SpockStorage {
     tokens: KeystoneTableLike;
     snapshots?: KeystoneTableLike;
     config?: KeystoneTableLike;
+    campaigns?: KeystoneTableLike;
+    findings?: KeystoneTableLike;
   }) {
     this.artifacts = tables.artifacts;
     this.jobs = tables.jobs;
     this.tokens = tables.tokens;
     this.snapshots = tables.snapshots ?? new MemoryKeystoneTable();
     this.config = tables.config ?? new MemoryKeystoneTable();
+    this.campaigns = tables.campaigns ?? new MemoryKeystoneTable();
+    this.findings = tables.findings ?? new MemoryKeystoneTable();
   }
 
   // -------------------------------------------------------------------------
@@ -702,6 +779,173 @@ export class SpockStorage {
       ...(updatedBy ? { updatedBy } : {}),
     };
     await this.config.put(["runner"], next as unknown as JsonValue);
+    return next;
+  }
+
+  // -------------------------------------------------------------------------
+  // DST Campaigns (table: "campaigns")
+  // -------------------------------------------------------------------------
+
+  async createCampaign(input: {
+    id: string;
+    repo: string;
+    baseSha: string;
+    visibility: RepoVisibility;
+    ecosystem?: string;
+    durationMs?: number;
+    budgetUsd?: number;
+    notes?: string;
+    user: string;
+  }): Promise<CampaignRecord> {
+    const now = Date.now();
+    const record: CampaignRecord = {
+      id: input.id,
+      repo: input.repo,
+      baseSha: input.baseSha,
+      visibility: input.visibility,
+      ...(input.ecosystem ? { ecosystem: input.ecosystem } : {}),
+      ...(input.durationMs !== undefined ? { durationMs: input.durationMs } : {}),
+      ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}),
+      spentUsd: 0,
+      status: "active",
+      ...(input.notes ? { notes: input.notes } : {}),
+      user: input.user,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const inv = invertTs(now);
+    const json = record as unknown as JsonValue;
+    await Promise.all([
+      this.campaigns.put(["campaign", inv, record.id], json),
+      this.campaigns.put(["campaign_by_id", record.id], { inv, record: json }),
+    ]);
+    return record;
+  }
+
+  async getCampaign(id: string): Promise<CampaignRecord | null> {
+    const res = await this.campaigns.get(["campaign_by_id", id]);
+    const wrap = asRecord(res.value);
+    if (!res.found || !wrap) return null;
+    return wrap.record as unknown as CampaignRecord;
+  }
+
+  async listCampaigns(limit = 50): Promise<CampaignRecord[]> {
+    const res = await this.campaigns.scan(["campaign"], { limit, direction: "asc" });
+    return res.entries.map((e) => e.value as unknown as CampaignRecord);
+  }
+
+  async updateCampaign(
+    id: string,
+    patch: Partial<Pick<CampaignRecord, "status" | "spentUsd" | "notes">>,
+  ): Promise<CampaignRecord | null> {
+    const res = await this.campaigns.get(["campaign_by_id", id]);
+    const wrap = asRecord(res.value);
+    if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
+    const prev = wrap.record as unknown as CampaignRecord;
+    const next: CampaignRecord = {
+      ...prev,
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.spentUsd !== undefined ? { spentUsd: patch.spentUsd } : {}),
+      ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+      updatedAt: Date.now(),
+    };
+    const json = next as unknown as JsonValue;
+    await Promise.all([
+      this.campaigns.put(["campaign", wrap.inv, id], json),
+      this.campaigns.put(["campaign_by_id", id], { inv: wrap.inv, record: json }),
+    ]);
+    return next;
+  }
+
+  // -------------------------------------------------------------------------
+  // Verified 2-Commit Findings (table: "findings")
+  // -------------------------------------------------------------------------
+
+  async findFindingByDedupKey(dedupKey: string): Promise<FindingRecord | null> {
+    const idx = await this.findings.get(["dedup", dedupKey]);
+    if (!idx.found || typeof idx.value !== "string") return null;
+    return this.getFinding(idx.value);
+  }
+
+  async createFinding(
+    record: FindingRecord,
+    opts?: { force?: boolean },
+  ): Promise<{ finding: FindingRecord; deduplicated: boolean }> {
+    if (!opts?.force) {
+      const existing = await this.findFindingByDedupKey(record.dedupKey);
+      if (existing) {
+        return { finding: existing, deduplicated: true };
+      }
+    }
+    const inv = invertTs(record.createdAt);
+    const json = record as unknown as JsonValue;
+    await Promise.all([
+      this.findings.put(["finding", inv, record.id], json),
+      this.findings.put(["finding_by_id", record.id], { inv, record: json }),
+      this.findings.put(["dedup", record.dedupKey], record.id),
+    ]);
+    return { finding: record, deduplicated: false };
+  }
+
+  async getFinding(id: string): Promise<FindingRecord | null> {
+    const res = await this.findings.get(["finding_by_id", id]);
+    const wrap = asRecord(res.value);
+    if (!res.found || !wrap) return null;
+    return wrap.record as unknown as FindingRecord;
+  }
+
+  async listFindings(filter?: {
+    status?: FindingStatus;
+    repo?: string;
+    campaignId?: string;
+    limit?: number;
+  }): Promise<FindingRecord[]> {
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 50));
+    const res = await this.findings.scan(["finding"], { limit: 200, direction: "asc" });
+    let rows = res.entries.map((e) => e.value as unknown as FindingRecord);
+    if (filter?.status) rows = rows.filter((f) => f.status === filter.status);
+    if (filter?.repo) {
+      const q = filter.repo.trim().toLowerCase();
+      rows = rows.filter((f) => f.repo.toLowerCase().includes(q));
+    }
+    if (filter?.campaignId) rows = rows.filter((f) => f.campaignId === filter.campaignId);
+    return rows.slice(0, limit);
+  }
+
+  async updateFinding(
+    id: string,
+    patch: Partial<
+      Pick<
+        FindingRecord,
+        | "status"
+        | "summary"
+        | "rejectionReason"
+        | "verifierDurationMs"
+        | "reproExitCode"
+        | "fixExitCode"
+        | "suiteExitCode"
+        | "hasBundle"
+        | "prUrl"
+        | "verifiedAt"
+        | "repoArtifactHash"
+        | "vendorArtifactHash"
+      >
+    >,
+  ): Promise<FindingRecord | null> {
+    const res = await this.findings.get(["finding_by_id", id]);
+    const wrap = asRecord(res.value);
+    if (!res.found || !wrap || typeof wrap.inv !== "string") return null;
+    const prev = wrap.record as unknown as FindingRecord;
+    const next: FindingRecord = {
+      ...prev,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    const json = next as unknown as JsonValue;
+    await Promise.all([
+      this.findings.put(["finding", wrap.inv, id], json),
+      this.findings.put(["finding_by_id", id], { inv: wrap.inv, record: json }),
+    ]);
     return next;
   }
 

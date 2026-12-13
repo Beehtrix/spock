@@ -3,7 +3,14 @@
 // directly to connected React clients over WebSockets (no polling).
 
 import { DurableObject } from "cloudflare:workers";
-import type { JobLogEntry, JobRecord, RunnerConfig, SnapshotRecord } from "./storage.ts";
+import type {
+  CampaignRecord,
+  FindingRecord,
+  JobLogEntry,
+  JobRecord,
+  RunnerConfig,
+  SnapshotRecord,
+} from "./storage.ts";
 
 export type CloudEvent =
   | { type: "job:created"; job: JobRecord }
@@ -11,7 +18,11 @@ export type CloudEvent =
   | { type: "job:finished"; job: JobRecord }
   | { type: "job:log"; jobId: string; entry: JobLogEntry }
   | { type: "config:updated"; config: RunnerConfig }
-  | { type: "snapshot:created"; snapshot: SnapshotRecord };
+  | { type: "snapshot:created"; snapshot: SnapshotRecord }
+  | { type: "campaign:created"; campaign: CampaignRecord }
+  | { type: "campaign:updated"; campaign: CampaignRecord }
+  | { type: "finding:created"; finding: FindingRecord }
+  | { type: "finding:updated"; finding: FindingRecord };
 
 export class EventHub extends DurableObject {
   async fetch(request: Request): Promise<Response> {

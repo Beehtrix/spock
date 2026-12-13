@@ -37,12 +37,14 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CloudEvent,
+  FindingRecord,
   JobLogEntry,
   JobRecord,
   OverviewResponse,
   RunnerConfig,
   SnapshotRecord,
 } from "./types.ts";
+import { FindingsTab } from "./FindingsTab.tsx";
 import { useCloudSocket } from "./useCloudSocket.ts";
 import {
   useSpockWasm,
@@ -279,6 +281,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [snapshots, setSnapshots] = useState<SnapshotRecord[]>([]);
+  const [findings, setFindings] = useState<FindingRecord[]>([]);
   const [config, setConfig] = useState<RunnerConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -340,6 +343,7 @@ export function App() {
       ];
       setJobs(merged);
       setSnapshots(data.snapshots ?? []);
+      setFindings(data.findings ?? []);
       syncConfigForm(data.config);
       setSelectedJobId((prev) => prev ?? merged[0]?.id ?? null);
     } catch (err) {
@@ -396,6 +400,15 @@ export function App() {
           event.snapshot,
           ...prev.filter((s) => s.id !== event.snapshot.id),
         ]);
+      } else if (event.type === "finding:created") {
+        setFindings((prev) => [event.finding, ...prev.filter((f) => f.id !== event.finding.id)]);
+      } else if (event.type === "finding:updated") {
+        setFindings((prev) => {
+          const exists = prev.some((f) => f.id === event.finding.id);
+          return exists
+            ? prev.map((f) => (f.id === event.finding.id ? event.finding : f))
+            : [event.finding, ...prev];
+        });
       }
     },
     [syncConfigForm],
@@ -741,6 +754,7 @@ export function App() {
             value={tab}
             onValueChange={setTab}
             tabs={[
+              { value: "findings", label: `Findings (${findings.length})` },
               { value: "jobs", label: `Jobs (${jobs.length})` },
               { value: "run", label: "Run Spec" },
               { value: "snapshots", label: `Snapshots (${snapshots.length})` },
@@ -763,6 +777,20 @@ export function App() {
             </div>
           )}
         </div>
+
+        {/* TAB 0: VERIFIED 2-COMMIT FINDINGS */}
+        {tab === "findings" && (
+          <FindingsTab
+            findings={findings}
+            onFindingUpdated={(updated) =>
+              setFindings((prev) =>
+                prev.some((f) => f.id === updated.id)
+                  ? prev.map((f) => (f.id === updated.id ? updated : f))
+                  : [updated, ...prev],
+              )
+            }
+          />
+        )}
 
         {/* TAB 1: JOBS & LIVE WEBSOCKET LOG STREAM */}
         {tab === "jobs" && (

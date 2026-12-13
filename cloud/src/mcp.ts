@@ -3,7 +3,30 @@
 
 import type { CommandRunResponse } from "./protocol.ts";
 import { sha256Hex } from "./protocol.ts";
-import type { SpockStorage } from "./storage.ts";
+import type { FindingRecord, FindingStatus, SpockStorage } from "./storage.ts";
+
+export interface McpFindingSubmitInput {
+  repo: string;
+  base_sha: string;
+  bug_slug: string;
+  title: string;
+  severity?: string;
+  ecosystem?: string;
+  visibility?: string;
+  campaign_id?: string;
+  spock_seed?: number;
+  spock_replay_cmd?: string;
+  repro_cmd: string;
+  suite_cmd?: string;
+  repo_artifact_hash?: string;
+  vendor_artifact_hash?: string;
+  repro_patch: string;
+  fix_patch: string;
+  report_md?: string;
+  summary?: string;
+  force?: boolean;
+  verify_now?: boolean;
+}
 
 export interface McpHandlerDeps {
   readonly storage: SpockStorage;
@@ -22,6 +45,18 @@ export interface McpHandlerDeps {
       json?: boolean;
     },
   ) => Promise<{ jobId: string; response: CommandRunResponse }>;
+  readonly submitFinding?: (
+    input: McpFindingSubmitInput,
+  ) => Promise<{ finding: FindingRecord; deduplicated: boolean }>;
+  readonly getFindingDetail?: (id: string) => Promise<Record<string, unknown> | null>;
+  readonly verifyFinding?: (
+    id: string,
+    opts?: { instanceType?: string },
+  ) => Promise<Record<string, unknown>>;
+  readonly triageFinding?: (
+    id: string,
+    patch: { status?: FindingStatus; summary?: string; prUrl?: string },
+  ) => Promise<FindingRecord | null>;
 }
 
 interface JsonRpcRequest {
@@ -131,6 +166,128 @@ export const MCP_TOOLS = [
         json: { type: "boolean", default: true },
       },
       required: ["source"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_campaign_create",
+    description: "Register a DST bug-hunting campaign targeting a repository at a pinned commit SHA.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Target repository (e.g. owner/repo or URL)" },
+        base_sha: { type: "string", description: "Pinned base commit SHA" },
+        visibility: { type: "string", enum: ["public", "private"], default: "public" },
+        ecosystem: { type: "string", description: "Optional ecosystem (rust, go, python, ruby, js, beam)" },
+        duration_ms: { type: "integer", minimum: 60000 },
+        budget_usd: { type: "number", minimum: 0 },
+        notes: { type: "string" },
+      },
+      required: ["repo", "base_sha"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_campaign_list",
+    description: "List registered DST bug-hunting campaigns.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_finding_submit",
+    description:
+      "Submit a 2-commit bug finding (01-repro.patch + 02-fix.patch + report) to spock cloud with mechanical static patch validation and optional immediate VerifierSandbox execution.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string" },
+        base_sha: { type: "string" },
+        bug_slug: { type: "string" },
+        title: { type: "string" },
+        severity: { type: "string", enum: ["critical", "high", "medium", "low"], default: "high" },
+        ecosystem: { type: "string", default: "rust" },
+        visibility: { type: "string", enum: ["public", "private"], default: "public" },
+        campaign_id: { type: "string" },
+        spock_seed: { type: "integer" },
+        spock_replay_cmd: { type: "string" },
+        repro_cmd: { type: "string" },
+        suite_cmd: { type: "string" },
+        repo_artifact_hash: { type: "string" },
+        vendor_artifact_hash: { type: "string" },
+        repro_patch: { type: "string" },
+        fix_patch: { type: "string" },
+        report_md: { type: "string" },
+        summary: { type: "string" },
+        force: { type: "boolean", default: false },
+        verify_now: { type: "boolean", default: false },
+      },
+      required: ["repo", "base_sha", "bug_slug", "title", "repro_cmd", "repro_patch", "fix_patch"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_finding_list",
+    description: "List submitted and verified 2-commit bug findings stored in KeystoneDB.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["pending_verify", "verifying", "verified", "rejected", "review", "pr_opened", "merged", "dismissed"],
+        },
+        repo: { type: "string" },
+        campaign_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_finding_get",
+    description: "Fetch full finding metadata, 01-repro.patch, 02-fix.patch, report.md, and verifier.log by finding ID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+      },
+      required: ["finding_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_finding_verify",
+    description:
+      "Run the hermetic VerifierSandbox (enableInternet: false) on a finding to mechanically verify Commit 1 FAILS on base_sha, Commit 2 PASSES, and build branch.bundle.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+        instance_type: {
+          type: "string",
+          enum: ["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"],
+        },
+      },
+      required: ["finding_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_finding_triage",
+    description: "Update triage status of a finding (e.g. review, dismissed, pr_opened, merged).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        finding_id: { type: "string" },
+        status: { type: "string", enum: ["review", "dismissed", "pr_opened", "merged"] },
+        summary: { type: "string" },
+        pr_url: { type: "string" },
+      },
+      required: ["finding_id", "status"],
       additionalProperties: false,
     },
   },
@@ -319,6 +476,94 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
           json: args.json !== false,
         });
         return rpcOk(id, toolText({ job_id: jobId, ...response }, response.exit_code !== 0));
+      }
+
+      if (toolName === "spock_cloud_campaign_create") {
+        const repo = typeof args.repo === "string" ? args.repo.trim() : "";
+        const baseSha = typeof args.base_sha === "string" ? args.base_sha.trim() : "";
+        if (!repo || !baseSha) {
+          return rpcOk(id, toolText({ error: "repo and base_sha are required" }, true));
+        }
+        const campaign = await deps.storage.createCampaign({
+          id: crypto.randomUUID(),
+          repo,
+          baseSha,
+          visibility: args.visibility === "private" ? "private" : "public",
+          ecosystem: typeof args.ecosystem === "string" ? args.ecosystem : undefined,
+          durationMs: typeof args.duration_ms === "number" ? args.duration_ms : undefined,
+          budgetUsd: typeof args.budget_usd === "number" ? args.budget_usd : undefined,
+          notes: typeof args.notes === "string" ? args.notes : undefined,
+          user: deps.user,
+        });
+        return rpcOk(id, toolText({ campaign }));
+      }
+
+      if (toolName === "spock_cloud_campaign_list") {
+        const limit = Math.min(100, Math.max(1, Number(args.limit ?? 25) || 25));
+        const campaigns = await deps.storage.listCampaigns(limit);
+        return rpcOk(id, toolText({ count: campaigns.length, campaigns }));
+      }
+
+      if (toolName === "spock_cloud_finding_submit") {
+        if (!deps.submitFinding) {
+          return rpcOk(id, toolText({ error: "finding submission not configured" }, true));
+        }
+        const out = await deps.submitFinding(args as unknown as McpFindingSubmitInput);
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_cloud_finding_list") {
+        const limit = Math.min(100, Math.max(1, Number(args.limit ?? 25) || 25));
+        const findings = await deps.storage.listFindings({
+          status: typeof args.status === "string" ? (args.status as FindingStatus) : undefined,
+          repo: typeof args.repo === "string" ? args.repo : undefined,
+          campaignId: typeof args.campaign_id === "string" ? args.campaign_id : undefined,
+          limit,
+        });
+        return rpcOk(id, toolText({ count: findings.length, findings }));
+      }
+
+      if (toolName === "spock_cloud_finding_get") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id : "";
+        if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        const detail = deps.getFindingDetail
+          ? await deps.getFindingDetail(fid)
+          : await deps.storage.getFinding(fid);
+        if (!detail) return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
+        return rpcOk(id, toolText(detail));
+      }
+
+      if (toolName === "spock_cloud_finding_verify") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id : "";
+        if (!fid) return rpcOk(id, toolText({ error: "finding_id is required" }, true));
+        if (!deps.verifyFinding) {
+          return rpcOk(id, toolText({ error: "verifier not configured" }, true));
+        }
+        const res = await deps.verifyFinding(fid, {
+          instanceType: typeof args.instance_type === "string" ? args.instance_type : undefined,
+        });
+        return rpcOk(id, toolText(res));
+      }
+
+      if (toolName === "spock_cloud_finding_triage") {
+        const fid = typeof args.finding_id === "string" ? args.finding_id : "";
+        const status = typeof args.status === "string" ? (args.status as FindingStatus) : undefined;
+        if (!fid || !status) {
+          return rpcOk(id, toolText({ error: "finding_id and status are required" }, true));
+        }
+        const updated = deps.triageFinding
+          ? await deps.triageFinding(fid, {
+              status,
+              summary: typeof args.summary === "string" ? args.summary : undefined,
+              prUrl: typeof args.pr_url === "string" ? args.pr_url : undefined,
+            })
+          : await deps.storage.updateFinding(fid, {
+              status,
+              ...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+              ...(typeof args.pr_url === "string" ? { prUrl: args.pr_url } : {}),
+            });
+        if (!updated) return rpcOk(id, toolText({ error: `finding not found: ${fid}` }, true));
+        return rpcOk(id, toolText({ finding: updated }));
       }
 
       return rpcErr(id, -32601, `unknown tool: ${toolName}`);
