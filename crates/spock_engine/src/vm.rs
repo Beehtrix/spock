@@ -547,6 +547,12 @@ impl<'c, 's> Vm<'c, 's> {
         Ok(heap.as_bool(self.regs[entry.result as usize]))
     }
 
+    /// Evaluates a 1-state function (such as `view = State::view`) on `cur` and returns its word.
+    pub fn eval(&mut self, heap: &mut Heap<'s>, entry: &Entry, cur: &[Word]) -> Result<Word> {
+        self.run(heap, entry, cur, &mut |_, _, _| Ok(true))?;
+        Ok(self.regs[entry.result as usize])
+    }
+
     /// The value of `param` with `args` in its parameters: in `cur`, or on the step from `cur`
     /// to `next`. A domain reads no state; `cur` is then any state.
     pub fn value_with(

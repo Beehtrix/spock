@@ -121,18 +121,32 @@ struct Keys {
 }
 
 impl Keys {
-    fn entry<'e>(
+    fn entry<'e, 's>(
         &'e mut self,
         compiled: &Compiled,
-        heap: &mut Heap,
+        checks: &mut Vm<'_, 's>,
+        heap: &mut Heap<'s>,
         state: &'e [Word],
-    ) -> &'e [Word] {
-        let Some(symmetry) = &compiled.symmetry else { return state };
-        let key = self.renamer.key(symmetry, heap, state);
-        self.entry.clear();
-        self.entry.extend_from_slice(state);
-        self.entry.extend_from_slice(key);
-        &self.entry
+    ) -> Result<&'e [Word], Error> {
+        if !compiled.keyed() {
+            return Ok(state);
+        }
+        // RFD0007: key is view(least_renaming(state)), view(state), or least_renaming(state).
+        let target = match &compiled.symmetry {
+            Some(symmetry) => self.renamer.key(symmetry, heap, state),
+            None => state,
+        };
+        if let Some(view) = &compiled.view {
+            let v = checks.eval(heap, &view.entry, target).map_err(|e| e.context(&view.name))?;
+            self.entry.clear();
+            self.entry.extend_from_slice(state);
+            self.entry.push(v);
+        } else {
+            self.entry.clear();
+            self.entry.extend_from_slice(state);
+            self.entry.extend_from_slice(target);
+        }
+        Ok(&self.entry)
     }
 }
 
@@ -1033,7 +1047,11 @@ fn seed_here<R: Send>(
         .collect();
 
     let vars = compiled.vars;
-    let seen = SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1);
+    let (seen, key_at) = if compiled.keyed() {
+        (SeenSet::keyed(2 * compiled.entry_words().max(1), 2 * vars, FIRST_LOG2, workers + 1), 2 * vars)
+    } else {
+        (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0)
+    };
     let shared = Shared {
         workers,
         program,
@@ -1052,7 +1070,7 @@ fn seed_here<R: Send>(
         },
         done: AtomicBool::new(false),
         record: false,
-        key_at: 0,
+        key_at,
     };
     std::thread::scope(|s| {
         let mut search = Search {
@@ -1211,6 +1229,8 @@ fn run(
     if !branch.formulas.is_empty() {
         let why = if !program.model.symmetry.is_empty() {
             Some("symmetry")
+        } else if program.model.view.is_some() {
+            Some("views")
         } else if !program.model.fairness.is_empty() && branch.uses_ordinary_paths() {
             Some(
                 "model fairness on ordinary path operators (use possibly_fair for fair reachability)",
@@ -1230,10 +1250,11 @@ fn run(
         }
     }
     let vars = compiled.vars;
-    // Under a symmetry, an entry is the state and then its key, of the same width.
-    let (seen, key_at) = match &compiled.symmetry {
-        Some(_) => (SeenSet::keyed(4 * vars, 2 * vars, 20, workers + 1), 2 * vars),
-        None => (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0),
+    // Under a symmetry or view, an entry is the state and then its key (RFD0007).
+    let (seen, key_at) = if compiled.keyed() {
+        (SeenSet::keyed(2 * compiled.entry_words().max(1), 2 * vars, 20, workers + 1), 2 * vars)
+    } else {
+        (SeenSet::new(2 * vars.max(1), FIRST_LOG2, workers + 1), 0)
     };
     let shared = Shared {
         workers,
@@ -2321,22 +2342,22 @@ fn find_initial<'c, 's>(
             }
             return Ok(true);
         }
-        let words = as_u32(keys.entry(compiled, heap, state));
+        let words = as_u32(keys.entry(compiled, checks, heap, state)?);
         match writer.insert(words, hash::words(&words[shared.key_at..]), emit.pos) {
             Inserted::New(id) => {
                 found.new.push(id);
                 let checked = violated(checks, heap, compiled, state, None, Fields::ALL);
                 if !matches!(checked, Ok(None)) {
                     found.violations.push((id, checked.map(|v| v.expect("a violation"))));
-                    // Under a symmetry, a state found later may replace this one.
-                    if compiled.symmetry.is_none() {
+                    // Under a symmetry or view, a state found later may replace this one.
+                    if !compiled.keyed() {
                         cut.fetch_min(emit.pos >> 32, Ordering::Relaxed);
                         return Ok(false);
                     }
                 }
             }
             Inserted::Seen(id) => {
-                if seen.lower_mark(id, emit.pos) && compiled.symmetry.is_some() {
+                if seen.lower_mark(id, emit.pos) && compiled.keyed() {
                     found.kept.push((id, emit.pos, state.to_vec()));
                 }
             }
@@ -2509,9 +2530,9 @@ impl<'s> Look<'_, '_, '_, 's> {
         let changed = || *changed.get_or_init(|| changes(compiled, succ, Some(cur)));
         // A state already seen held the constraints, without an error, when it was stored,
         // and they read only the state: most successors are seen, so this saves running them.
-        // Under a symmetry the state stored is a renaming of this one, which may not hold
-        // them.
-        let known = (compiled.symmetry.is_none() && !compiled.constraints.is_empty())
+        // Under a symmetry or view, the state stored may differ from this one and may not
+        // hold the constraints in the same way.
+        let known = (!compiled.keyed() && !compiled.constraints.is_empty())
             .then(|| seen.find(as_u32(entry), hash))
             .flatten();
         let in_model = (known.is_some()
@@ -2542,9 +2563,9 @@ impl<'s> Look<'_, '_, '_, 's> {
                     let checked = violated(checks, heap, compiled, succ, Some(cur), changed());
                     if !matches!(checked, Ok(None)) {
                         found.violations.push((id, checked.map(|v| v.expect("a violation"))));
-                        // Under a symmetry, a state found later in the level may replace this
-                        // one, so the level goes on.
-                        if compiled.symmetry.is_none() {
+                        // Under a symmetry or view, a state found later in the level may replace
+                        // this one, so the level goes on.
+                        if !compiled.keyed() {
                             level.cut.fetch_min(p, Ordering::Relaxed);
                             // Nothing after it in this state's successors comes first.
                             return Ok(Flow::Stop);
@@ -2554,7 +2575,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                 Inserted::Seen(id) => {
                     if id.index() >= level.watermarks[id.worker()]
                         && seen.lower_mark(id, pos)
-                        && compiled.symmetry.is_some()
+                        && compiled.keyed()
                     {
                         found.kept.push((id, pos, succ.to_vec()));
                     }
@@ -2591,8 +2612,8 @@ fn expand_level<'s>(
     let (compiled, seen) = (shared.compiled, shared.seen);
     let vars = compiled.vars;
     let n = level.frontier.len();
-    // Under a symmetry, an entry is the state and then its key, of the same width.
-    let batch = &mut Batch::new(if compiled.symmetry.is_some() { 2 * vars } else { vars });
+    // Under a symmetry or view, an entry is the state and then its key (RFD0007).
+    let batch = &mut Batch::new(compiled.entry_words());
     let mut por_succs: Vec<Vec<Word>> = Vec::new();
     loop {
         let start = level.claim.fetch_add(CLAIM, Ordering::Relaxed);
@@ -2617,7 +2638,15 @@ fn expand_level<'s>(
                 for succ in &por_succs {
                     let at = k as u32;
                     k += 1;
-                    let entry = look.keys.entry(compiled, heap, succ);
+                    let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            stop = look.flush(heap, batch).or(Some(Stop {
+                                event: Some((at, Problem::Error(err))),
+                            }));
+                            break;
+                        }
+                    };
                     let hash = hash::words(&as_u32(entry)[shared.key_at..]);
                     seen.prefetch(hash);
                     batch.push(at, entry, hash);
@@ -2663,7 +2692,15 @@ fn expand_level<'s>(
                     }
                     // Its slot starts loading now, and the batch looks it up after more
                     // successors are found.
-                    let entry = look.keys.entry(compiled, heap, succ);
+                    let entry = match look.keys.entry(compiled, look.checks, heap, succ) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            stop = look.flush(heap, batch).or(Some(Stop {
+                                event: Some((at, Problem::Error(err))),
+                            }));
+                            return Ok(false);
+                        }
+                    };
                     let hash = hash::words(&as_u32(entry)[shared.key_at..]);
                     seen.prefetch(hash);
                     batch.push(at, entry, hash);
@@ -2771,7 +2808,10 @@ fn try_por_ample<'s>(
                     }
                 }
             }
-            let entry = look.keys.entry(compiled, heap, succ);
+            let Ok(entry) = look.keys.entry(compiled, look.checks, heap, succ) else {
+                ok = false;
+                return Ok(false);
+            };
             let h = hash::words(&as_u32(entry)[shared.key_at..]);
             if seen.find(as_u32(entry), h).is_some() {
                 // C3-BFS proviso: hits an existing state (potential cycle) -> fall back.

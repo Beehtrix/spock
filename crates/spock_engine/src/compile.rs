@@ -344,13 +344,6 @@ pub(crate) fn compile_with_options(
     arms: bool,
 ) -> R<Compiled> {
     let model = &program.model;
-    let unsupported = |what: &str| -> R<Compiled> {
-        Err(Error::new(format!("the engine doesn't check {what} yet")).at(model.span))
-    };
-    // A view changes which states count, so a check without it would give other answers.
-    if model.view.is_some() {
-        return unsupported("views");
-    }
     for def in &program.types {
         if matches!(def.kind, TypeDefKind::Abstract) {
             return Err(Error::new(format!(
@@ -428,6 +421,13 @@ pub(crate) fn compile_with_options(
             Ok(Predicate { name: program.fns[f.index()].name.clone(), entry, reads })
         })
         .transpose()?;
+    let view = model
+        .view
+        .map(|f| {
+            let (entry, reads) = c.predicate(f, &[Src::Cur])?;
+            Ok(Predicate { name: program.fns[f.index()].name.clone(), entry, reads })
+        })
+        .transpose()?;
     let mut params = HashMap::new();
     for &(f, states, extra) in live {
         let param = c.parametric(f, &[Src::Cur, Src::Next][..states], extra)?;
@@ -445,6 +445,7 @@ pub(crate) fn compile_with_options(
         )
         .chain(predicates.into_iter().flatten().map(|p| p.entry))
         .chain(terminal.iter().map(|p| p.entry))
+        .chain(view.iter().map(|p| p.entry))
         .chain(params.values().map(|p| p.entry))
         .map(|e| c.code.pos(e.at))
         .collect::<Vec<_>>();
@@ -465,6 +466,7 @@ pub(crate) fn compile_with_options(
         params,
         consts: std::mem::take(&mut c.consts),
         symmetry: None,
+        view,
         deadlock: model.deadlock,
         terminal,
         por_candidates,

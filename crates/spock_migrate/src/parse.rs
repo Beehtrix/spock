@@ -761,6 +761,44 @@ pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
     let existing_names: HashSet<String> = module.defs.iter().map(|d| d.name.clone()).collect();
     let mut used_names = existing_names;
     for d in &mut module.defs {
+        // Hoist top-level recursive function defs `f[x \in S] == ... f[y] ...` (e.g.
+        // `nat2node[i \in 0..N-1]` in `EWD998ChanID`) into `f_rec(x)` + `f == [x \in S |-> f_rec(x)]`.
+        if d.params.is_empty()
+            && let ExprKind::FuncLit { bounds, body: fbody } = &d.body.kind
+            && bounds.len() == 1
+            && bounds[0].pats.len() == 1
+            && let BoundPat::Ident(pname) = &bounds[0].pats[0]
+            && expr_mentions_ident(fbody, &d.name)
+        {
+            let mut fn_name = format!("{}_rec", d.name);
+            let mut idx = 2;
+            while !used_names.insert(fn_name.clone()) {
+                fn_name = format!("{}_rec_{idx}", d.name);
+                idx += 1;
+            }
+            let new_fbody = rewrite_func_apply_to_call(fbody, &d.name, &fn_name, &[]);
+            hoisted.push(OpDef {
+                name: fn_name.clone(),
+                params: vec![OpParam { name: pname.clone(), arity: 0 }],
+                body: new_fbody,
+                is_local: d.is_local,
+                is_recursive: true,
+                span: d.span,
+            });
+            d.body = Expr::new(
+                ExprKind::FuncLit {
+                    bounds: bounds.clone(),
+                    body: Box::new(Expr::new(
+                        ExprKind::Apply {
+                            callee: Box::new(Expr::new(ExprKind::Ident(fn_name), d.span)),
+                            args: vec![Expr::new(ExprKind::Ident(pname.clone()), d.span)],
+                        },
+                        d.span,
+                    )),
+                },
+                d.span,
+            );
+        }
         let outer_params: Vec<String> = d.params.iter().map(|p| p.name.clone()).collect();
         d.body = hoist_rec_let_in_expr(&d.body, &d.name, &outer_params, &mut used_names, &mut hoisted);
     }

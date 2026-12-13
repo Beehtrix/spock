@@ -624,10 +624,31 @@ pub(crate) struct Compiled {
     /// The model's symmetry, if it has one: then a state's key is its least renaming
     /// (RFD0007). The search makes it once the assumptions hold.
     pub symmetry: Option<crate::symmetry::Symmetry>,
+    /// The model's view, if it has one: then a state's key is the 1-word value of `view(state)`
+    /// (or `view(least_renaming(state))` under symmetry, RFD0007).
+    pub view: Option<Predicate>,
     /// Whether a state without successors is a deadlock.
     pub deadlock: bool,
     /// A state without successors where this holds is not a deadlock.
     pub terminal: Option<Predicate>,
     /// Static ample-set candidates for safety + deadlock BFS POR (`Options::por`).
     pub por_candidates: Vec<PorCandidate>,
+}
+
+impl Compiled {
+    /// Whether the seen set stores a separate key after each state (symmetry or view, RFD0007).
+    pub(crate) fn keyed(&self) -> bool {
+        self.symmetry.is_some() || self.view.is_some()
+    }
+
+    /// Number of `Word`s stored per seen-set entry (state + optional key).
+    pub(crate) fn entry_words(&self) -> usize {
+        if self.view.is_some() {
+            self.vars + 1
+        } else if self.symmetry.is_some() {
+            2 * self.vars
+        } else {
+            self.vars
+        }
+    }
 }

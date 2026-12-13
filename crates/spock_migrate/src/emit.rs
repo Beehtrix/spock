@@ -53,6 +53,9 @@ struct Emitter<'a> {
     split_vars: HashMap<String, SplitTagVar>,
     /// TLA+ op name -> Spock method/fn name.
     op_names: HashMap<String, String>,
+    /// Expensive constant-level 0-arg pure TLA+ ops hoisted to Spock `const` (evaluated once at
+    /// startup instead of re-running `choose r in maps(...)` on every state!).
+    const_hoisted_ops: HashMap<String, String>,
     /// TLA+ var name -> Spock State field name.
     var_names: HashMap<String, String>,
     /// Optimizations log for user visibility.
@@ -197,6 +200,7 @@ pub fn emit_spock(
         inline_subactions,
         split_vars,
         op_names,
+        const_hoisted_ops: HashMap::new(),
         var_names,
         opts_applied,
         diagnostics: env.diagnostics.clone(),
@@ -375,6 +379,63 @@ impl<'a> Emitter<'a> {
 
         // Pure helper operators (don't use state, not actions, not temporal, not types/MC wrappers/vars/Spec).
         let skip_ops = self.compute_skipped_ops();
+        // Hoist expensive constant-level 0-arg pure ops (e.g. `CHOOSE r \in [Node -> Node] : ...`
+        // or top-level recursive function builders like `nat2node`) to `const` so they evaluate
+        // once at startup rather than on every state transition (skipped under `SYMMETRY` so we
+        // never trip RFD0007's symmetry-constant check!).
+        if self.cfg.symmetry.is_none() {
+            let mut used_consts: HashSet<String> =
+                self.env.consts.values().map(|c| c.spock_name.clone()).collect();
+            fn has_unknown(t: &Ty) -> bool {
+                match t {
+                    Ty::Unknown(_) | Ty::Var(_) => true,
+                    Ty::Set(x) | Ty::Seq(x) | Ty::Option(x) => has_unknown(x),
+                    Ty::Map(k, v) => has_unknown(k) || has_unknown(v),
+                    Ty::Tuple(ts) => ts.iter().any(has_unknown),
+                    _ => false,
+                }
+            }
+            fn is_expensive_const_expr(e: &Expr) -> bool {
+                match &e.kind {
+                    ExprKind::Choose { domain: Some(d), .. } => {
+                        matches!(d.kind, ExprKind::FuncSet { .. } | ExprKind::Prefix(PrefixOp::Powerset, _))
+                    }
+                    ExprKind::FuncLit { body, .. } => matches!(
+                        &body.kind,
+                        ExprKind::Apply { callee, .. }
+                            if matches!(&callee.kind, ExprKind::Ident(n) if n.ends_with("_rec"))
+                    ),
+                    _ => false,
+                }
+            }
+            for def in &self.module.defs {
+                if !def.params.is_empty()
+                    || def.is_recursive
+                    || skip_ops.contains(&def.name)
+                    || self.env.polymorphic_ops.contains(&def.name)
+                    || self.env.cfg_overrides.values().any(|v| v == &def.name)
+                {
+                    continue;
+                }
+                if let Some(sig) = self.env.ops.get(&def.name)
+                    && !sig.uses_state
+                    && !sig.is_action
+                    && !sig.is_temporal
+                    && !sig.is_step_prop
+                    && !has_unknown(&sig.ret)
+                    && is_expensive_const_expr(&def.body)
+                {
+                    let base = to_snake(&def.name).to_ascii_uppercase();
+                    let mut cname = base.clone();
+                    let mut idx = 2;
+                    while !used_consts.insert(cname.clone()) {
+                        cname = format!("{base}_{idx}");
+                        idx += 1;
+                    }
+                    self.const_hoisted_ops.insert(def.name.clone(), cname);
+                }
+            }
+        }
         for def in &self.module.defs {
             if skip_ops.contains(&def.name)
                 || self.env.polymorphic_ops.contains(&def.name)
@@ -398,7 +459,15 @@ impl<'a> Emitter<'a> {
                 continue;
             };
             if !sig.uses_state && !sig.is_action && !sig.is_temporal {
-                self.emit_fn(def, sig, false, &mut out);
+                if let Some(cname) = self.const_hoisted_ops.get(&def.name).cloned() {
+                    let scope = Scope::new(false);
+                    let body = self.emit_expr(&def.body, &scope, Some(&sig.ret));
+                    out.push_str(&format!("const {cname}: {} = {body};
+
+", sig.ret.render()));
+                } else {
+                    self.emit_fn(def, sig, false, &mut out);
+                }
             }
         }
 
@@ -4759,6 +4828,9 @@ impl<'a> Emitter<'a> {
         if let Some(ty) = self.env.set_def_types.get(name) {
             return self.set_expr_for_type(ty);
         }
+        if let Some(cname) = self.const_hoisted_ops.get(name) {
+            return cname.clone();
+        }
         if let Some(sig) = self.env.ops.get(name)
             && let Some(sp) = self.op_names.get(name)
         {
@@ -5749,6 +5821,40 @@ impl<'a> Emitter<'a> {
                 let check = format!("(all _e in {l_recv}.elements() {{ _e in {s_dom} }})");
                 return if matches!(op, InfixOp::NotIn) { format!("!{check}") } else { check };
             }
+            // Optimization: `x \in ZSeq(S)` (or a 0-arg alias like `Corpus == ZSeq(CharacterSet)`):
+            // avoid materializing all `|S|^0 + ... + |S|^k` maps on every invariant check!
+            {
+                let mut cur_rhs = rhs;
+                for _ in 0..4 {
+                    if let ExprKind::Ident(n) = &cur_rhs.kind
+                        && let Some(def) = self.defs.get(n.as_str())
+                        && def.params.is_empty()
+                    {
+                        cur_rhs = &def.body;
+                    } else {
+                        break;
+                    }
+                }
+                if let ExprKind::Apply { callee, args } = &cur_rhs.kind
+                    && args.len() == 1
+                    && let ExprKind::Ident(sn) = &callee.kind
+                    && sn == "ZSeq"
+                    && let Some(zdef) = self.defs.get("ZSeq")
+                    && zdef.params.len() == 1
+                    && matches!(zdef.body.kind, ExprKind::Prefix(PrefixOp::Union, _))
+                {
+                    let l = self.emit_expr(lhs, scope, None);
+                    let s_dom = self.emit_set_value(&args[0], scope);
+                    let len_check = match &self.env.nat_override {
+                        Some(ty) => format!("_zs.keys().len() in {}", ty.render()),
+                        None => "_zs.keys().len() >= 0".into(),
+                    };
+                    let check = format!(
+                        "{{ let _zs = {l}; _zs.keys() == 0.._zs.keys().len() && {len_check} && all _zk in _zs.keys() {{ _zs[_zk] in {s_dom} }} }}"
+                    );
+                    return if matches!(op, InfixOp::NotIn) { format!("!({check})") } else { check };
+                }
+            }
             // `x \in Op` or `x \in { y \in D : P(y) }` where `D` is `SUBSET ...` or `[...]`
             // (e.g. `UV \in DomainPartitions` in Quicksort where `DomainPartitions` filters
             // `SUBSET (SUBSET (1..Len(seq0)))` = 2^16 sets!): inline as `{ let y = x; y in D && P }`!
@@ -6237,12 +6343,12 @@ impl<'a> Emitter<'a> {
                 }
                 "AntiFunction" if args.len() == 1 => {
                     let f = self.emit_expr(&args[0], scope, None);
-                    let fr = wrap_recv(&f, &args[0]);
+                    let af = fresh_local_name("_af", scope);
                     let v = fresh_local_name("_av", scope);
                     let k1 = fresh_local_name("_ak1", scope);
                     let k2 = fresh_local_name("_ak2", scope);
                     return format!(
-                        "{{ {v} -> (choose {k1} in {fr}.keys() {{ {fr}[{k1}] == {v} }}) for {v} in {{ {fr}[{k2}] for {k2} in {fr}.keys() }} }}"
+                        "{{ let {af} = {f}; {{ {v} -> (choose {k1} in {af}.keys() {{ {af}[{k1}] == {v} }}) for {v} in {{ {af}[{k2}] for {k2} in {af}.keys() }} }} }}"
                     );
                 }
                 "IsStrictlyTotallyOrderedUnder" if args.len() == 2 => {
