@@ -9,11 +9,15 @@ description = "Universal deterministic WASI sandbox host with VFS, virtual net, 
 [dependencies]
 anyhow = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rand_core = "0.6"
 rusqlite = { version = "0.43", features = ["bundled", "functions", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime"] }
+tokio = { version = "1", features = ["rt", "time"] }
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "component-model", "async"] }
+wasmtime-wasi = "29"
+wasmtime-wasi-http = "29"
 
 [profile.release]
 opt-level = 3

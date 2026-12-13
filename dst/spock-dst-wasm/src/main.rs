@@ -16,6 +16,7 @@ mod snapshot;
 mod sqlite_dev;
 mod vfs;
 mod warm;
+mod wasi_p2;
 
 use std::{
     collections::BTreeMap,
@@ -38,6 +39,7 @@ use crate::{
         EBADF, EINVAL, ESUCCESS, FILETYPE_CHARACTER_DEVICE, FILETYPE_DIRECTORY, ROOT_FD, VirtualFs,
     },
     warm::{WARM_DEV_FD, WARM_DEV_PATH, WarmCtrl, WarmRunner, warm_read, warm_write},
+    wasi_p2::{ComponentRunner, is_wasm_component},
 };
 
 const ENOSYS: i32 = 52;
@@ -51,7 +53,7 @@ const EVENTTYPE_CLOCK: u8 = 0;
 const SUBCLOCKFLAGS_ABSTIME: u16 = 1;
 
 // Fixed deterministic wall-clock epoch: 2025-01-01T00:00:00Z in nanoseconds.
-const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
+pub(crate) const VIRTUAL_EPOCH_NS: u64 = 1_735_689_600_000_000_000;
 pub(crate) const DEFAULT_FUEL_LIMIT: u64 = 50_000_000_000;
 
 /// Load a pre-compiled `.cwasm` cache (invalidated automatically when mtime or file size changes),
@@ -1352,10 +1354,19 @@ pub(crate) struct RunOutput {
     pub(crate) used_snapshot: bool,
 }
 
+struct HostFlags {
+    vfs: VirtualFs,
+    preopen_dirs: Vec<(PathBuf, String)>,
+    warm: bool,
+    guest_args: Vec<String>,
+}
+
 /// Extract host-side `--vfs-dir=<path>`, `--vfs-mount=<host>:<guest>`, and `--warm` flags from argv,
-/// preloading them into a Copy-on-Write `VirtualFs` and returning `(vfs, warm_mode, guest_args)`.
-fn parse_host_flags(raw_args: &[String]) -> Result<(VirtualFs, bool, Vec<String>)> {
+/// preloading them into a Copy-on-Write `VirtualFs` (for WASI P1) and recording read-only
+/// preopen dirs (for WASI P2 components).
+fn parse_host_flags(raw_args: &[String], skip_vfs_preload: bool) -> Result<HostFlags> {
     let mut vfs = VirtualFs::new();
+    let mut preopen_dirs = Vec::new();
     let mut guest_args = Vec::with_capacity(raw_args.len());
     let mut has_mounts = false;
     let mut warm = false;
@@ -1363,7 +1374,10 @@ fn parse_host_flags(raw_args: &[String]) -> Result<(VirtualFs, bool, Vec<String>
     if let Ok(env_dir) = std::env::var("SPOCK_VFS_DIR")
         && !env_dir.is_empty()
     {
-        vfs.mount_host_dir(Path::new(&env_dir), "/")?;
+        if !skip_vfs_preload {
+            vfs.mount_host_dir(Path::new(&env_dir), "/")?;
+        }
+        preopen_dirs.push((PathBuf::from(&env_dir), "/".to_owned()));
         has_mounts = true;
     }
 
@@ -1373,18 +1387,27 @@ fn parse_host_flags(raw_args: &[String]) -> Result<(VirtualFs, bool, Vec<String>
         if arg == "--warm" {
             warm = true;
         } else if let Some(dir) = arg.strip_prefix("--vfs-dir=") {
-            vfs.mount_host_dir(Path::new(dir), "/")?;
+            if !skip_vfs_preload {
+                vfs.mount_host_dir(Path::new(dir), "/")?;
+            }
+            preopen_dirs.push((PathBuf::from(dir), "/".to_owned()));
             has_mounts = true;
         } else if arg == "--vfs-dir" && i + 1 < raw_args.len() {
             i += 1;
-            vfs.mount_host_dir(Path::new(&raw_args[i]), "/")?;
+            if !skip_vfs_preload {
+                vfs.mount_host_dir(Path::new(&raw_args[i]), "/")?;
+            }
+            preopen_dirs.push((PathBuf::from(&raw_args[i]), "/".to_owned()));
             has_mounts = true;
         } else if let Some(spec) = arg.strip_prefix("--vfs-mount=") {
             let (host, guest) = spec.rsplit_once(':').with_context(|| {
                 format!("--vfs-mount expects <host_dir>:<guest_dir>, got {spec}")
             })?;
             let guest = if guest.starts_with('/') { guest.to_owned() } else { format!("/{guest}") };
-            vfs.mount_host_dir(Path::new(host), &guest)?;
+            if !skip_vfs_preload {
+                vfs.mount_host_dir(Path::new(host), &guest)?;
+            }
+            preopen_dirs.push((PathBuf::from(host), guest));
             has_mounts = true;
         } else {
             guest_args.push(arg.clone());
@@ -1392,13 +1415,13 @@ fn parse_host_flags(raw_args: &[String]) -> Result<(VirtualFs, bool, Vec<String>
         i += 1;
     }
 
-    if has_mounts {
+    if has_mounts && !skip_vfs_preload {
         // Ensure `/tmp` exists for interpreters like Ruby/Python/Rails.
         let _ = vfs.create_dir(ROOT_FD, "/tmp", 1_735_689_600_000_000_000);
         vfs.sync_all();
     }
 
-    Ok((vfs, warm, guest_args))
+    Ok(HostFlags { vfs, preopen_dirs, warm, guest_args })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1450,6 +1473,7 @@ enum CachedRunner {
     Fresh(Module),
     Snapshot(Box<SnapshotRunner>),
     Warm(Box<WarmRunner>),
+    Component(Box<ComponentRunner>),
 }
 
 impl CachedRunner {
@@ -1459,8 +1483,13 @@ impl CachedRunner {
         wasm_path: &Path,
         extra_args: &[String],
         base_vfs: &VirtualFs,
+        preopen_dirs: &[(PathBuf, String)],
         warm: bool,
     ) -> Result<(Self, bool)> {
+        if is_wasm_component(wasm_path) {
+            let (runner, cache_hit) = ComponentRunner::open(wasm_path, preopen_dirs.to_vec())?;
+            return Ok((Self::Component(Box::new(runner)), cache_hit));
+        }
         let (module, cache_hit) = load_or_compile_module(engine, wasm_path)?;
         if warm {
             let runner = WarmRunner::spawn(
@@ -1497,6 +1526,7 @@ impl CachedRunner {
             }
             Self::Snapshot(s) => s.run_seed(seed, steps, faults, extra_args),
             Self::Warm(w) => w.run_seed(seed, steps, faults),
+            Self::Component(c) => c.run_seed(seed, steps, faults, extra_args),
         }
     }
 }
@@ -1543,15 +1573,22 @@ fn main() -> Result<()> {
         let seeds: u64 = argv[2].parse().context("parse SEEDS")?;
         let steps: u64 = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(50);
         let tail = if argv.len() > 4 { &argv[4..] } else { &[] };
-        let (base_vfs, warm, guest_args) = parse_host_flags(tail)?;
+        let flags = parse_host_flags(tail, is_wasm_component(&wasm_path))?;
         let t_compile = Instant::now();
-        let (mut runner, cache_hit) =
-            CachedRunner::open(&engine, &linker, &wasm_path, &guest_args, &base_vfs, warm)?;
+        let (mut runner, cache_hit) = CachedRunner::open(
+            &engine,
+            &linker,
+            &wasm_path,
+            &flags.guest_args,
+            &flags.vfs,
+            &flags.preopen_dirs,
+            flags.warm,
+        )?;
         let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
         let (snapshot_mode, boot_fuel, snap_kb) = match &runner {
             CachedRunner::Snapshot(s) => (true, s.boot_fuel(), s.snapshot_bytes() / 1024),
             CachedRunner::Warm(_) => (true, 0, 0),
-            CachedRunner::Fresh(_) => (false, 0, 0),
+            CachedRunner::Fresh(_) | CachedRunner::Component(_) => (false, 0, 0),
         };
 
         let faults = BTreeMap::new();
@@ -1561,8 +1598,15 @@ fn main() -> Result<()> {
         let mut total_fuel = 0u64;
         let mut first_out = String::new();
         for seed in 0..seeds {
-            let out =
-                runner.run_seed(&engine, &linker, seed, steps, &faults, &guest_args, &base_vfs)?;
+            let out = runner.run_seed(
+                &engine,
+                &linker,
+                seed,
+                steps,
+                &faults,
+                &flags.guest_args,
+                &flags.vfs,
+            )?;
             if out.exit_code != 0 {
                 bail!("seed {seed} exited with {}: {}", out.exit_code, out.stderr);
             }
@@ -1575,7 +1619,7 @@ fn main() -> Result<()> {
         }
         let elapsed = t_run.elapsed().as_secs_f64();
         let replay =
-            runner.run_seed(&engine, &linker, 0, steps, &faults, &guest_args, &base_vfs)?;
+            runner.run_seed(&engine, &linker, 0, steps, &faults, &flags.guest_args, &flags.vfs)?;
         let deterministic = replay.stdout == first_out;
         println!(
             "{}",
@@ -1604,7 +1648,7 @@ fn main() -> Result<()> {
 
     // Persistent `spock test` (`mode = dst`) worker mode.
     let default_wasm = PathBuf::from(&argv[0]);
-    let (base_vfs, warm, extra_args) = parse_host_flags(&argv[1..])?;
+    let flags = parse_host_flags(&argv[1..], is_wasm_component(&default_wasm))?;
     let mut cached: Option<(PathBuf, CachedRunner)> = None;
 
     let stdin = io::stdin();
@@ -1628,24 +1672,29 @@ fn main() -> Result<()> {
             req.entry.as_deref().map(PathBuf::from).unwrap_or_else(|| default_wasm.clone());
         let runner = match &mut cached {
             Some((p, r)) if *p == wasm_path => r,
-            _ => {
-                match CachedRunner::open(&engine, &linker, &wasm_path, &extra_args, &base_vfs, warm)
-                {
-                    Ok((r, _)) => {
-                        cached = Some((wasm_path, r));
-                        &mut cached.as_mut().expect("cached").1
-                    }
-                    Err(e) => {
-                        writeln!(
-                            stdout,
-                            "{}",
-                            json!({ "__spock_error": format!("failed to load wasm {}: {e:#}", wasm_path.display()) })
-                        )?;
-                        stdout.flush()?;
-                        continue;
-                    }
+            _ => match CachedRunner::open(
+                &engine,
+                &linker,
+                &wasm_path,
+                &flags.guest_args,
+                &flags.vfs,
+                &flags.preopen_dirs,
+                flags.warm,
+            ) {
+                Ok((r, _)) => {
+                    cached = Some((wasm_path, r));
+                    &mut cached.as_mut().expect("cached").1
                 }
-            }
+                Err(e) => {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        json!({ "__spock_error": format!("failed to load wasm {}: {e:#}", wasm_path.display()) })
+                    )?;
+                    stdout.flush()?;
+                    continue;
+                }
+            },
         };
 
         match runner.run_seed(
@@ -1654,8 +1703,8 @@ fn main() -> Result<()> {
             req.seed,
             req.steps,
             &req.faults,
-            &extra_args,
-            &base_vfs,
+            &flags.guest_args,
+            &flags.vfs,
         ) {
             Ok(out) if out.exit_code == 0 => {
                 let _ = out.used_snapshot;
