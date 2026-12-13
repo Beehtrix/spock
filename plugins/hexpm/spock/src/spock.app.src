@@ -4,7 +4,7 @@
     {registered, []},
     {applications, [kernel, stdlib]},
     {env, []},
-    {modules, [spock, spock_collector, spock_drive, spock_gen_event, spock_runner]},
+    {modules, [spock, spock_collector, spock_drive, spock_dst, spock_gen_event, spock_runner]},
     {licenses, ["MIT"]},
     {files, ["src", "include", "examples", "rebar.config", "README.md", "LICENSE"]},
     {links, [

@@ -87,7 +87,25 @@ test ledger_drive {
 }
 ```
 
-### 4. Options (`?SPOCK/4`, `spock:expect/4`, `spock:assert_conforms/3`)
+### 4. Deterministic Simulation Testing (`spock_dst`, `mode = dst`)
+
+`spock_dst` is a zero-dependency Erlang DST guest SDK compatible with both **AtomVM WASI** (`spock-dst-wasm`) and **standard Erlang/OTP**:
+
+- **PRNG**: `rng_from_env/0`, `rng_from_seed/1` (SplitMix64), `rng_from_atomvm/0`, `rng_int/2`, `rng_range/3`, `rng_chance_pct/2`, `rng_choose/2`, `rng_shuffle/2`.
+- **JSONL Trace Emitter**: `emit_init/1,2`, `emit_step/2,3,4`, `emitter_stdout/0`, `emitter_new/1` (zero external JSON dependency, sorted object keys).
+- **`/dev/spock_ctl` Host Control Plane**: `ctl_connect/0,1`, `ctl_try_connect/0,1`, `ctl_vfs_*`, `ctl_time_*`, `ctl_net_*`, `ctl_faults_chaos/3`, `ctl_faults_clear/1`, `ctl_trace_*`, `ctl_snapshot_*` (uses `atomvm:posix_open/2` on AtomVM WASI and `file:open/2` on OTP).
+- **Concurrency helpers**: process-based `spy_*` and cyclic deterministic `barrier_*`.
+
+```erlang
+R0 = spock_dst:rng_from_env(),
+Ctl = spock_dst:ctl_try_connect(),
+ok = spock_dst:emit_init(#{holder => -1, epoch => 0, held => false}),
+{Wid, _R1} = spock_dst:rng_int(R0, 3),
+ok = spock_dst:emit_step(<<"BeamLease::acquire">>, [Wid], #{holder => Wid, epoch => 1, held => true}),
+case Ctl of undefined -> ok; _ -> spock_dst:ctl_close(Ctl) end.
+```
+
+### 5. Options (`?SPOCK/4`, `spock:expect/4`, `spock:assert_conforms/3`)
 
 | Option | Default | Meaning |
 | --- | --- | --- |
