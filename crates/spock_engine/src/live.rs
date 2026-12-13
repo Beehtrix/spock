@@ -1527,8 +1527,8 @@ impl<'v> Product<'v> {
             return None;
         }
         let nearest = *self.path(roots, |n| of.contains_key(&n), None).last().expect("a node");
-        let FairCycle { component, witnesses } = &fair[of[&nearest]];
-        Some(self.lasso(roots, component, witnesses))
+        let FairCycle { component } = &fair[of[&nearest]];
+        Some(self.lasso(roots, component))
     }
 
     /// Tarjan's algorithm from `root`, within the sorted `within` if given, calling `emit` on
@@ -1597,7 +1597,8 @@ impl<'v> Product<'v> {
     }
 
     /// `component`, sorted, if it has a cycle that meets every acceptance set and satisfies
-    /// the fairness, with what the cycle must go through; or such a component inside it.
+    /// the fairness; or such a component inside it. Witness selection is deferred to
+    /// [`Product::lasso`] so the constructed cycle avoids unnecessary detours.
     fn fair_component(&mut self, component: Vec<u32>) -> Option<FairCycle> {
         // The component's steps, which each fairness may look through: gathered once while
         // the product keeps its successors, and walked again each time once it doesn't, when
@@ -1612,10 +1613,8 @@ impl<'v> Product<'v> {
         });
         let gathered = gathered.as_deref();
         self.step_inside(gathered, &component, |_, _| true)?;
-        let mut witnesses = Vec::new();
         for set in &self.automaton.accepting {
-            let n = component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
-            witnesses.push(Witness::Node(*n));
+            component.iter().find(|&&n| set[self.nodes[n as usize].1 as usize])?;
         }
         let values = self.values;
         for instance in self.fair {
@@ -1624,8 +1623,7 @@ impl<'v> Product<'v> {
                     && values.holds(Atom { step: true, pred: instance.taken }, self.state(n), e)
                         == instance.taken_positive
             });
-            if let Some((n, m, _)) = taken {
-                witnesses.push(Witness::Edge(n, m));
+            if taken.is_some() {
                 continue;
             }
             let enabled = |n: &u32| {
@@ -1636,8 +1634,7 @@ impl<'v> Product<'v> {
                 continue;
             }
             if !instance.strong {
-                let disabled = component.iter().find(|n| !enabled(n))?;
-                witnesses.push(Witness::Node(*disabled));
+                component.iter().find(|n| !enabled(n))?;
                 continue;
             }
             // Strong fairness: a fair cycle must avoid every state where the action is enabled.
@@ -1656,7 +1653,7 @@ impl<'v> Product<'v> {
             }
             return found;
         }
-        Some(FairCycle { component, witnesses })
+        Some(FairCycle { component })
     }
 
     fn state(&self, n: u32) -> u32 {
@@ -1686,32 +1683,93 @@ impl<'v> Product<'v> {
             .filter(move |(_, m, _)| component.binary_search(m).is_ok())
     }
 
-    /// A shortest path from a root to `component`, then a cycle in it through every witness,
-    /// as graph states without stutters, and the index the last steps back to.
-    fn lasso(&self, roots: &[u32], component: &[u32], witnesses: &[Witness]) -> (Vec<u32>, usize) {
-        let within = Some(component);
+    /// A shortest path from a root to `component`, then a cycle in it that meets every
+    /// acceptance set and satisfies every fairness clause without forcing witnesses that the
+    /// cycle already satisfies, as graph states without stutters, and the index the last steps
+    /// back to.
+    fn lasso(&self, roots: &[u32], component: &[u32]) -> (Vec<u32>, usize) {
         let prefix = self.path(roots, |n| component.binary_search(&n).is_ok(), None);
         let entry = *prefix.last().expect("a path to the component");
-        let mut cycle = vec![entry];
-        for witness in witnesses {
-            let at = *cycle.last().expect("a node");
-            match *witness {
-                Witness::Node(n) => cycle.extend(&self.path(&[at], |m| m == n, within)[1..]),
-                Witness::Edge(n, m) => {
-                    cycle.extend(&self.path(&[at], |k| k == n, within)[1..]);
-                    cycle.push(m);
-                }
+        let mut cycle_nodes = vec![entry];
+        let mut cycle_edges: Vec<(u32, u32, u32)> = Vec::new();
+        let values = self.values;
+
+        let is_enabled = |instance: &FairInstance, n: u32| {
+            values.holds(Atom { step: false, pred: instance.enabled }, self.state(n), STUTTER)
+                == instance.enabled_positive
+        };
+        let is_taken = |instance: &FairInstance, n: u32, e: u32| {
+            e != STUTTER
+                && values.holds(Atom { step: true, pred: instance.taken }, self.state(n), e)
+                    == instance.taken_positive
+        };
+
+        // 1. Acceptance sets (monotone): only extend if not already visited by the cycle so far.
+        for set in &self.automaton.accepting {
+            if !cycle_nodes.iter().any(|&n| set[self.nodes[n as usize].1 as usize]) {
+                let at = *cycle_nodes.last().expect("a node");
+                let (nodes, edges) =
+                    self.walk_to_edge(at, component, |_, m, _| set[self.nodes[m as usize].1 as usize]);
+                cycle_nodes.extend(nodes);
+                cycle_edges.extend(edges);
             }
         }
-        // Back to the entry, by at least one step.
-        let at = *cycle.last().expect("a node");
-        let starts: Vec<u32> = self
-            .successors(at)
-            .map(|(m, _)| m)
-            .filter(|m| component.binary_search(m).is_ok())
-            .collect();
-        let back = self.path(&starts, |m| m == entry, within);
-        cycle.extend(&back[..back.len() - 1]);
+
+        // 2. Weak fairness (monotone): satisfied by either a disabled state or a taken step.
+        //    Skip if already satisfied; otherwise BFS to whichever witness is closer.
+        for instance in self.fair.iter().filter(|f| !f.strong) {
+            let satisfied = cycle_nodes.iter().any(|&n| !is_enabled(instance, n))
+                || cycle_edges.iter().any(|&(n, _, e)| is_taken(instance, n, e));
+            if !satisfied {
+                let at = *cycle_nodes.last().expect("a node");
+                let (nodes, edges) = self.walk_to_edge(at, component, |n, m, e| {
+                    !is_enabled(instance, m) || is_taken(instance, n, e)
+                });
+                cycle_nodes.extend(nodes);
+                cycle_edges.extend(edges);
+            }
+        }
+
+        // 3. Close back to `entry` by at least one edge.
+        let at = *cycle_nodes.last().expect("a node");
+        if cycle_edges.is_empty() || at != entry {
+            let (nodes, edges) = self.walk_to_edge(at, component, |_, m, _| m == entry);
+            cycle_nodes.extend(nodes);
+            cycle_edges.extend(edges);
+        }
+
+        // 4. Strong fairness (non-monotone: extending the cycle can touch an enabled state of
+        //    another clause). Re-check until every strong clause holds; each extension permanently
+        //    satisfies one clause by taking it, so this terminates within `|strong|` passes.
+        loop {
+            let mut extended = false;
+            for instance in self.fair.iter().filter(|f| f.strong) {
+                let enabled_in_cycle = cycle_nodes.iter().any(|&n| is_enabled(instance, n));
+                if !enabled_in_cycle {
+                    continue;
+                }
+                if cycle_edges.iter().any(|&(n, _, e)| is_taken(instance, n, e)) {
+                    continue;
+                }
+                let at = *cycle_nodes.last().expect("a node");
+                let (nodes, edges) =
+                    self.walk_to_edge(at, component, |n, _, e| is_taken(instance, n, e));
+                cycle_nodes.extend(nodes);
+                cycle_edges.extend(edges);
+                let now = *cycle_nodes.last().expect("a node");
+                if now != entry {
+                    let (back_nodes, back_edges) =
+                        self.walk_to_edge(now, component, |_, m, _| m == entry);
+                    cycle_nodes.extend(back_nodes);
+                    cycle_edges.extend(back_edges);
+                }
+                extended = true;
+            }
+            if !extended {
+                break;
+            }
+        }
+
         let mut states: Vec<u32> = Vec::new();
         for &n in &prefix {
             if states.last() != Some(&self.state(n)) {
@@ -1719,7 +1777,7 @@ impl<'v> Product<'v> {
             }
         }
         let back_to = states.len() - 1;
-        for &n in &cycle[1..] {
+        for &n in &cycle_nodes[1..] {
             if states.last() != Some(&self.state(n)) {
                 states.push(self.state(n));
             }
@@ -1729,6 +1787,42 @@ impl<'v> Product<'v> {
             states.pop();
         }
         shortest(&mut states, back_to)
+    }
+
+    /// Shortest non-empty walk inside sorted `component` starting at `from` and ending with
+    /// the first edge `(n, m, e)` that `accepts(n, m, e)` accepts.
+    /// Returns `(nodes_after_from, edges)`.
+    fn walk_to_edge(
+        &self,
+        from: u32,
+        component: &[u32],
+        accepts: impl Fn(u32, u32, u32) -> bool,
+    ) -> (Vec<u32>, Vec<(u32, u32, u32)>) {
+        let mut parent: HashMap<u32, (u32, u32)> = HashMap::new();
+        let mut queue = VecDeque::new();
+        parent.insert(from, (from, STUTTER));
+        queue.push_back(from);
+        while let Some(n) = queue.pop_front() {
+            if !self.expanded[n as usize] {
+                continue;
+            }
+            for (m, e) in self.successors(n) {
+                if component.binary_search(&m).is_err() {
+                    continue;
+                }
+                if accepts(n, m, e) {
+                    let (mut nodes, mut edges) = reconstruct_walk(from, n, &parent);
+                    nodes.push(m);
+                    edges.push((n, m, e));
+                    return (nodes, edges);
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) = parent.entry(m) {
+                    slot.insert((n, e));
+                    queue.push_back(m);
+                }
+            }
+        }
+        unreachable!("the target edge is in the strongly connected component")
     }
 
     /// A shortest path of expanded nodes from one of `from` to a node `to` accepts, within the
@@ -1850,17 +1944,30 @@ fn shortest(states: &mut Vec<u32>, mut back_to: usize) -> (Vec<u32>, usize) {
     (std::mem::take(states), back_to)
 }
 
+/// Reconstructs `(nodes_after_from, edges)` from `from` to `end` via a BFS parent map.
+fn reconstruct_walk(
+    from: u32,
+    end: u32,
+    parent: &HashMap<u32, (u32, u32)>,
+) -> (Vec<u32>, Vec<(u32, u32, u32)>) {
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut at = end;
+    while at != from {
+        let (prev, e) = parent[&at];
+        nodes.push(at);
+        edges.push((prev, at, e));
+        at = prev;
+    }
+    nodes.reverse();
+    edges.reverse();
+    (nodes, edges)
+}
+
 /// What Tarjan's algorithm calls with each component: true stops it.
 type Emit<'a, P> = dyn FnMut(&mut P, Vec<u32>) -> bool + 'a;
 
-/// A component with a fair cycle that meets every acceptance set, and what it goes through.
+/// A component with a fair cycle that meets every acceptance set.
 struct FairCycle {
     component: Vec<u32>,
-    witnesses: Vec<Witness>,
-}
-
-/// What a fair cycle must go through.
-enum Witness {
-    Node(u32),
-    Edge(u32, u32),
 }

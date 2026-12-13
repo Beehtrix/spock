@@ -450,3 +450,155 @@ model m {
     assert!(matches!(report.outcome, Outcome::TemporalViolated { .. }));
     assert_eq!(report.distinct, 3);
 }
+
+#[test]
+fn weak_fairness_lasso_skips_already_satisfied_witnesses() {
+    // Reproducer from #59: three processes and one lock with weak fairness on acquire & release.
+    // A minimal 4-state lasso exists: init -> request(a) -> request(b) -> acquire(b),
+    // looping back to state 2 (index 1) via release(b).
+    let spec = r#"
+type Proc;
+
+type Pc = | Idle | Waiting | Critical
+
+struct State {
+    pc: Map<Proc, Pc>,
+    lock: Option<Proc>,
+}
+
+impl State {
+    action init() -> State {
+        State { pc: { p -> Idle for p: Proc }, lock: None }
+    }
+
+    action request(self, p: Proc) -> State {
+        require self.pc[p] == Idle;
+        Self { ..self, pc: self.pc.update(p, Waiting) }
+    }
+
+    action acquire(self, p: Proc) -> State {
+        require self.pc[p] == Waiting;
+        require self.lock == None;
+        Self { ..self, pc: self.pc.update(p, Critical), lock: Some(p) }
+    }
+
+    action release(self, p: Proc) -> State {
+        require self.pc[p] == Critical;
+        Self { ..self, pc: self.pc.update(p, Idle), lock: None }
+    }
+
+    action next(self) -> State {
+        any p: Proc { self.request(p), self.acquire(p), self.release(p) }
+    }
+
+    fn progress() -> Temporal {
+        all p: Proc {
+            leads_to(fn(s: State) { s.pc[p] == Waiting }, fn(s: State) { s.pc[p] == Critical })
+        }
+    }
+}
+
+model three_weak {
+    type Proc = {a, b, c};
+    init = State::init;
+    next = State::next;
+    properties = [State::progress];
+    fairness = [
+        all p: Proc { weakly_fair(fn(s: State) { s.acquire(p) }) },
+        all p: Proc { weakly_fair(fn(s: State) { s.release(p) }) },
+    ];
+}
+"#;
+    let prog = load(spec, "three_weak");
+    let report = check_both(&prog);
+    let Outcome::TemporalViolated { name, trace, ending } = &report.outcome else {
+        panic!("expected temporal violation, got {:?}", report.outcome);
+    };
+    assert_eq!(name, "State::progress");
+    assert_eq!(trace.len(), 4, "expected minimal 4-state lasso, got {} states: {trace:?}", trace.len());
+    let Ending::Back { to: 1, step } = ending else {
+        panic!("expected loop back to state index 1, got {ending:?}");
+    };
+    let action_name = |a: Option<ActionId>| a.map(|id| prog.actions[id.0 as usize].name.as_str());
+    let names: Vec<Option<&str>> = trace.iter().map(|s| action_name(s.action)).collect();
+    assert_eq!(
+        names,
+        vec![None, Some("State::request"), Some("State::request"), Some("State::acquire")]
+    );
+    assert_eq!(action_name(step.action), Some("State::release"));
+}
+
+#[test]
+fn weak_fairness_lasso_picks_closer_taken_over_detour_disabled() {
+    // At x == 0 -> x == 1 -> x == 0, `tick` is taken in 1 step; disabling `tick` requires a
+    // 2-step detour through x == 2 -> x == 3 -> x == 0. The cycle should take `tick` (2 states).
+    let spec = r#"
+struct State { x: 0..=3 }
+impl State {
+    action init() -> State { State { x: 0 } }
+    action tick(self) -> State { require self.x == 0; Self { x: 1 } }
+    action back(self) -> State { require self.x == 1; Self { x: 0 } }
+    action detour1(self) -> State { require self.x == 0; Self { x: 2 } }
+    action detour2(self) -> State { require self.x == 2; Self { x: 3 } }
+    action detour_back(self) -> State { require self.x == 3; Self { x: 0 } }
+    action next(self) -> State {
+        any { self.tick(), self.back(), self.detour1(), self.detour2(), self.detour_back() }
+    }
+    fn reaches_three() -> Temporal { eventually(fn(s: State) { s.x == 3 }) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::reaches_three];
+    fairness = [weakly_fair(State::tick)];
+}
+"#;
+    let report = check_both(&load(spec, "m"));
+    let Outcome::TemporalViolated { trace, ending, .. } = &report.outcome else {
+        panic!("expected temporal violation, got {:?}", report.outcome);
+    };
+    assert_eq!(trace.len(), 2, "expected 2-state cycle taking `tick`, got {trace:?}");
+    assert!(matches!(ending, Ending::Back { to: 0, .. }));
+}
+
+#[test]
+fn mixed_weak_and_strong_fairness_lasso_extends_when_closing_enables_strong() {
+    // `a` is weakly fair and enabled at x==0,1; `b` is strongly fair and enabled ONLY at x==2.
+    // Cycle 0 -> 1 -> 2 -> 0 disables `a` at x==2, which touches `b`'s enabled state (x==2),
+    // so strong fairness on `b` forces taking `b` (2 -> 3 -> 0) before closing cleanly.
+    let spec = r#"
+struct State { x: 0..=3, done: Bool }
+impl State {
+    action init() -> State { State { x: 0, done: false } }
+    action s01(self) -> State { require self.x == 0; Self { ..self, x: 1 } }
+    action s12(self) -> State { require self.x == 1; Self { ..self, x: 2 } }
+    action s20(self) -> State { require self.x == 2; Self { ..self, x: 0 } }
+    action b(self) -> State { require self.x == 2; Self { ..self, x: 3 } }
+    action s30(self) -> State { require self.x == 3; Self { ..self, x: 0 } }
+    action a(self) -> State { require self.x <= 1; Self { x: 0, done: true } }
+    action next(self) -> State {
+        any { self.s01(), self.s12(), self.s20(), self.b(), self.s30(), self.a() }
+    }
+    fn finishes() -> Temporal { eventually(fn(s: State) { s.done }) }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    properties = [State::finishes];
+    fairness = [weakly_fair(State::a), strongly_fair(State::b)];
+}
+"#;
+    let prog = load(spec, "m");
+    let report = check_both(&prog);
+    let Outcome::TemporalViolated { trace, ending, .. } = &report.outcome else {
+        panic!("expected temporal violation, got {:?}", report.outcome);
+    };
+    let xs: Vec<i64> = trace
+        .iter()
+        .map(|s| match s.fields[0] {
+            Value::Int(n) => n,
+            ref other => panic!("expected int, got {other:?}"),
+        })
+        .collect();
+    assert!(xs.contains(&3), "strong fairness on `b` must be taken in cycle: {xs:?}, {ending:?}");
+}
