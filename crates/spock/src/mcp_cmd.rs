@@ -432,14 +432,36 @@ impl SpockMcpServer {
                     return Err(problem.detail.clone());
                 }
                 crate::suite::select::Subject::Model(model_name) => {
-                    let (source, program) = crate::load_with_root(
-                        &case.spec,
-                        Some(model_name),
+                    let (loaded, unbounded) = match crate::suite::load::load(
+                        case,
+                        model_name,
+                        crate::suite::load::Binding::Concrete,
                         root_path.as_deref(),
                         false,
-                    )
-                    .map_err(|not| not.text)?;
-                    let report = spock_lint::lint(&case.spec, &source, &program, &options);
+                    ) {
+                        Ok(loaded) => (loaded, false),
+                        Err(concrete_err) => match crate::suite::load::load(
+                            case,
+                            model_name,
+                            crate::suite::load::Binding::AllowAbstract,
+                            root_path.as_deref(),
+                            false,
+                        ) {
+                            Ok(loaded) => (loaded, true),
+                            Err(_) => return Err(concrete_err.detail),
+                        },
+                    };
+                    let is_negative_test = loaded.expect != spock_types::Expect::Ok;
+                    let model_opts = spock_lint::LintOptions {
+                        measure: if unbounded || is_negative_test { None } else { options.measure },
+                        max_distinct: options.max_distinct,
+                        no_search: options.no_search || unbounded || is_negative_test,
+                    };
+                    let mut report =
+                        spock_lint::lint(&case.spec, &case.source, &loaded.program, &model_opts);
+                    if is_negative_test || unbounded {
+                        report.lints.retain(|l| l.code != "symmetry-undeclared");
+                    }
                     reports.push(spock_lint::to_json(&report));
                 }
             }
