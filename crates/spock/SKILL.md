@@ -650,8 +650,9 @@ test ledger_drive {
     steps = 30;
     faults = { drop: 10, reorder: 20 }; // percentages 0..=100
     shrink = true;              // ddmin counterexample shrinking (default true in mode = drive)
+    disabled_every = 4;         // optional: probe strictly-disabled inputs every N steps (F0022)
     coverage = strict;          // `strict` (all actions + non-ghost fields) or `partial`
-    expect = ok;                // ok | diverges | coverage | invariant(Name) | property(Name)
+    expect = ok;                // ok | diverges | refused_enabled | coverage | invariant(Name) | property(Name)
 }
 ```
 
@@ -664,12 +665,17 @@ one JSON object per line on stdin/stdout:
 -> {"op":"reset","run":0,"seed":0,"faults":{}}
 <- {"state":{"free":2,"held":0}}
 -> {"op":"step","action":"State::reserve","args":[]}
-<- {"state":{"free":1,"held":1}}
+<- {"outcome":"took","state":{"free":1,"held":1},"saw":[]}
 -> {"op":"quit"}
 ```
 
 - `action` is the **qualified** spec action name (e.g. `"State::reserve"`; drivers may match on
   the short suffix after `"::"`).
+- `outcome` is optional (default `"took"`): `"took"` applied the step, `"refused"` rejected it
+  (must leave `state` unchanged; refusing an `All`-enabled step fails with `refused_enabled`),
+  and `"unsupported"` drops that `(action, args)` for the rest of the run.
+- `saw` is optional: intermediate states observed mid-call (via callbacks/hooks). Spock checks
+  every intermediate state and that the final `state` follows from the last one via `mark`/`rewind`.
 - Return `{"error":"..."}` if an operation fails unexpectedly. During `ddmin` shrinking, Spock
   only replays model-enabled actions (`require` guards hold) and truncates to the minimal
   failing prefix preserving the original failure class.

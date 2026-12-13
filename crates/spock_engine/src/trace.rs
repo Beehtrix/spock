@@ -112,6 +112,48 @@ pub struct GenerateReport {
     pub elapsed: Duration,
 }
 
+/// Three-valued enablement of an input across a [`Session`]'s current candidate frontier
+/// (inspired by F0022): `All` means every candidate state allows the action, `Some` means at
+/// least one candidate state allows it (partial observation), and `None` means no candidate
+/// state allows it (strictly disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Enablement {
+    All,
+    Some,
+    None,
+}
+
+/// An enabled step from a [`Session`]'s frontier annotated with its [`Enablement`] across
+/// all current candidate states.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifiedStep {
+    pub action: ActionId,
+    pub action_name: String,
+    pub args: Vec<Value>,
+    pub next_state: State,
+    pub enablement: Enablement,
+}
+
+/// A concrete `(action, args)` input discovered in the compiled model's reachable transitions,
+/// used to pick strictly-disabled (`Enablement::None`) refusal probes in `mode = drive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSpec {
+    pub action: ActionId,
+    pub action_name: String,
+    pub args: Vec<Value>,
+}
+
+/// Opaque checkpoint returned by [`Session::mark`] and restored by [`Session::rewind`].
+#[derive(Debug, Clone)]
+pub struct SessionMark {
+    events: usize,
+    matched: usize,
+    nodes: usize,
+    states: Vec<u32>,
+    generated: u64,
+    most: usize,
+}
+
 /// What checking a trace found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
@@ -595,6 +637,35 @@ impl Session {
         self.progress.matched
     }
 
+    /// Whether the model declares any `hidden` actions.
+    pub fn has_hidden(&self) -> bool {
+        self.model.any_hidden
+    }
+
+    /// Captures an O(frontier) checkpoint of the session so speculative checks (such as
+    /// verifying mid-call `saw` observations) can be rolled back via [`Session::rewind`].
+    pub fn mark(&self) -> SessionMark {
+        SessionMark {
+            events: self.progress.events.len(),
+            matched: self.progress.matched,
+            nodes: self.progress.nodes.len(),
+            states: self.progress.states.clone(),
+            generated: self.progress.generated,
+            most: self.progress.most,
+        }
+    }
+
+    /// Restores the session to a checkpoint previously captured with [`Session::mark`].
+    pub fn rewind(&mut self, mark: SessionMark) {
+        self.progress.events.truncate(mark.events);
+        self.progress.lines.truncate(mark.events);
+        self.progress.matched = mark.matched;
+        self.progress.nodes.truncate(mark.nodes);
+        self.progress.states = mark.states;
+        self.progress.generated = mark.generated;
+        self.progress.most = mark.most;
+    }
+
     /// A behavior that matches the events so far, from its initial state to the state after
     /// the last, hidden steps included. Empty before the first event. An error only where
     /// there was no stack to find it on.
@@ -647,6 +718,30 @@ impl Session {
         let Session { model, progress } = self;
         let limit = limit.max(1);
         threads::on_session_stack(|| progress.enabled_steps(model, limit))
+            .map_err(|no| no_stack(no, None))?
+    }
+
+    /// Like [`Session::enabled_steps`], but classifies each `(action, args)` as [`Enablement::All`]
+    /// (enabled in EVERY current frontier state) or [`Enablement::Some`] (enabled in at least one
+    /// frontier state). When `has_hidden()` is false and a driver refuses an `All`-enabled input,
+    /// the driver has falsely rejected a legal operation (`RefusedEnabled`).
+    pub fn enabled_steps_classified(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<ClassifiedStep>, Outcome> {
+        let Session { model, progress } = self;
+        let limit = limit.max(1);
+        threads::on_session_stack(|| progress.enabled_steps_classified(model, limit))
+            .map_err(|no| no_stack(no, None))?
+    }
+
+    /// Performs a fast bounded BFS (up to `max_states`) on the compiled model to catalog concrete
+    /// `(action, args)` inputs from the model's domain. Used by `mode = drive` (`disabled_every`)
+    /// to pick genuine model-disabled (`Enablement::None`) refusal probes.
+    pub fn input_catalog(&mut self, max_states: usize) -> Result<Vec<InputSpec>, Outcome> {
+        let Session { model, .. } = self;
+        let max_states = max_states.clamp(1, 4096);
+        threads::on_session_stack(|| model.input_catalog_inner(max_states))
             .map_err(|no| no_stack(no, None))?
     }
 
@@ -1072,6 +1167,48 @@ impl Model {
             elapsed: started.elapsed(),
         })
     }
+
+    fn input_catalog_inner(&self, max_states: usize) -> Result<Vec<InputSpec>, Outcome> {
+        let mut machines = Machines::new(self);
+        let inits = self.initial_slots(&mut machines, 64)?;
+        let mut seen_states: FxHashSet<Box<[Word]>> = FxHashSet::default();
+        let mut queue: VecDeque<Vec<Word>> = VecDeque::new();
+        for init in inits {
+            if seen_states.insert(Box::from(init.as_slice())) {
+                queue.push_back(init);
+            }
+        }
+        let mut seen_inputs: FxHashSet<(u32, Vec<Word>)> = FxHashSet::default();
+        let mut out = Vec::new();
+        while let Some(cur) = queue.pop_front() {
+            let succs = self.next_succs(&mut machines, &cur, 256, false)?;
+            for s in succs {
+                if seen_inputs.insert((s.action, s.args.clone())) {
+                    let decoded = self.decode_state(&s.slots, Some((s.site, &s.args, &cur)));
+                    let action_name = self
+                        .program
+                        .actions
+                        .get(s.action as usize)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| format!("action_{}", s.action));
+                    out.push(InputSpec {
+                        action: ActionId(s.action),
+                        action_name,
+                        args: decoded.args,
+                    });
+                    if out.len() >= 256 {
+                        return Ok(out);
+                    }
+                }
+                if seen_states.len() < max_states
+                    && seen_states.insert(Box::from(s.slots.as_slice()))
+                {
+                    queue.push_back(s.slots);
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// The error of a session's call that found no stack to run on, at the event `at` for a push.
@@ -1145,6 +1282,71 @@ impl Progress {
                     return Ok(out);
                 }
             }
+        }
+        Ok(out)
+    }
+
+    fn enabled_steps_classified(
+        &self,
+        model: &Model,
+        limit: usize,
+    ) -> Result<Vec<ClassifiedStep>, Outcome> {
+        let mut machines = Machines::new(model);
+        let frontier: Vec<Vec<Word>> = if self.states.is_empty() {
+            model.initial_slots(&mut machines, limit.min(64))?
+        } else {
+            self.states.iter().take(64).map(|&id| self.nodes.slots(id).to_vec()).collect()
+        };
+        if frontier.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Only treat an input as `All` when we inspected the entire frontier (not truncated).
+        let complete_frontier = self.states.len() <= 64;
+        let frontier_len = frontier.len();
+        type InputKey = (u32, Vec<Word>);
+        type FirstStep = (u32, Vec<Word>, Vec<Word>);
+        let mut per_input_states: FxHashMap<InputKey, usize> = FxHashMap::default();
+        let mut first_step: FxHashMap<InputKey, FirstStep> = FxHashMap::default();
+        let mut order: Vec<InputKey> = Vec::new();
+
+        for cur in &frontier {
+            let succs = model.next_succs(&mut machines, cur, limit.max(64), false)?;
+            let mut seen_in_cur: FxHashSet<(u32, Vec<Word>)> = FxHashSet::default();
+            for s in succs {
+                let key = (s.action, s.args.clone());
+                if seen_in_cur.insert(key.clone()) {
+                    *per_input_states.entry(key.clone()).or_insert(0) += 1;
+                    if !first_step.contains_key(&key) {
+                        first_step.insert(key.clone(), (s.site, s.slots, cur.clone()));
+                        order.push(key);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(order.len().min(limit));
+        for key in order.into_iter().take(limit) {
+            let count = per_input_states.get(&key).copied().unwrap_or(0);
+            let enablement = if complete_frontier && count == frontier_len {
+                Enablement::All
+            } else {
+                Enablement::Some
+            };
+            let (site, next_slots, from_cur) = first_step.remove(&key).expect("step");
+            let next_state = model.decode_state(&next_slots, Some((site, &key.1, &from_cur)));
+            let action_name = model
+                .program
+                .actions
+                .get(key.0 as usize)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| format!("action_{}", key.0));
+            out.push(ClassifiedStep {
+                action: ActionId(key.0),
+                action_name,
+                args: next_state.args.clone(),
+                next_state,
+                enablement,
+            });
         }
         Ok(out)
     }

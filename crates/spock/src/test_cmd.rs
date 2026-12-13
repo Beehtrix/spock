@@ -20,7 +20,7 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use spock_engine::trace::{Options, Outcome, Session};
+use spock_engine::trace::{Enablement, Options, Outcome, Session};
 use spock_ir::Program;
 use spock_report::{Sources, TraceFile, json::TraceCoverage};
 use spock_types::{CoverageMode, DriveStrategy, ResolvedTest, TestExpect, TestMode};
@@ -84,6 +84,8 @@ pub(crate) struct ListedTest {
     pub mode: &'static str,
     pub strategy: &'static str,
     pub shrink: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_every: Option<u64>,
     pub seeds: u64,
     pub steps: u64,
     pub faults: BTreeMap<&'static str, u8>,
@@ -104,6 +106,7 @@ impl From<&DiscoveredTest> for ListedTest {
             mode: d.test.mode.as_str(),
             strategy: d.test.strategy.as_str(),
             shrink: d.test.shrink,
+            disabled_every: d.test.disabled_every,
             seeds: d.test.seeds,
             steps: d.test.steps,
             faults: d.test.faults.as_map(),
@@ -761,6 +764,11 @@ fn run_drive_mode(
     let mut action_hits: HashMap<String, usize> = HashMap::new();
     let mut state_action_hits: HashMap<(u64, String), usize> = HashMap::new();
     let mut seeds_run = 0u64;
+    let input_catalog = if test.disabled_every.is_some() {
+        session.input_catalog(512).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let sources = Sources { spec: spec_str, source, program, files: &spock_report::Disk, color };
 
@@ -770,6 +778,7 @@ fn run_drive_mode(
         session.reset();
         let mut ndjson_lines: Vec<String> = Vec::new();
         let mut taken_steps: Vec<DrivenStep> = Vec::new();
+        let mut unsupported: BTreeSet<(String, String)> = BTreeSet::new();
 
         let init_resp = match driver.exchange(&json!({
             "op": "reset",
@@ -844,7 +853,7 @@ fn run_drive_mode(
             None;
 
         for step_idx in 0..steps {
-            let candidates = match session.enabled_steps(128) {
+            let all_candidates = match session.enabled_steps_classified(128) {
                 Ok(c) => c,
                 Err(err) => {
                     driver.quit();
@@ -859,6 +868,132 @@ fn run_drive_mode(
                     );
                 }
             };
+
+            // F0022 refusal probe: roughly every `disabled_every` steps, send a strictly-disabled
+            // (`Enablement::None`) input and verify the driver refuses it without mutating state.
+            if let Some(every) = test.disabled_every
+                && every > 0
+                && splitmix64(&mut rng).is_multiple_of(every)
+                && !input_catalog.is_empty()
+            {
+                let enabled_keys: BTreeSet<(String, String)> = all_candidates
+                    .iter()
+                    .map(|c| {
+                        let wire: Vec<Value> = c
+                            .args
+                            .iter()
+                            .map(|v| spock_report::json::value_json(program, v))
+                            .collect();
+                        (c.action_name.clone(), serde_json::to_string(&wire).unwrap_or_default())
+                    })
+                    .collect();
+                let disabled_cands: Vec<(&str, Vec<Value>, String)> = input_catalog
+                    .iter()
+                    .filter_map(|inp| {
+                        let wire: Vec<Value> = inp
+                            .args
+                            .iter()
+                            .map(|v| spock_report::json::value_json(program, v))
+                            .collect();
+                        let key_args = serde_json::to_string(&wire).unwrap_or_default();
+                        let key = (inp.action_name.clone(), key_args.clone());
+                        if !enabled_keys.contains(&key) && !unsupported.contains(&key) {
+                            Some((inp.action_name.as_str(), wire, key_args))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if !disabled_cands.is_empty() {
+                    let pick = (splitmix64(&mut rng) as usize) % disabled_cands.len();
+                    let (probe_action, probe_args, probe_key_args) = &disabled_cands[pick];
+                    let probe_resp = match driver.exchange(&json!({
+                        "op": "step",
+                        "action": probe_action,
+                        "args": probe_args,
+                    })) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            driver.quit();
+                            return make_err(
+                                spec_str,
+                                test,
+                                "error",
+                                err,
+                                Some(seed),
+                                seeds_run,
+                                started,
+                            );
+                        }
+                    };
+                    let outcome = step_outcome(&probe_resp);
+                    if outcome == "unsupported" {
+                        unsupported.insert(((*probe_action).to_owned(), probe_key_args.clone()));
+                        continue;
+                    }
+                    if outcome == "refused" || probe_resp.get("error").is_some() {
+                        // Refusal accepted: if driver returned state, verify refusal changed nothing.
+                        if let Some(st) = probe_resp.get("state") {
+                            let mark = session.mark();
+                            let stutter_line = json!({ "state": st }).to_string();
+                            let ev = spock_types::trace_json_event(
+                                program,
+                                "<drive>",
+                                &stutter_line,
+                                (step_idx + 2) as u32,
+                                false,
+                            );
+                            if let Ok(ev) = ev
+                                && let Err(rep) = session.push(&ev)
+                            {
+                                session.rewind(mark);
+                                let mut fail_lines = ndjson_lines.clone();
+                                fail_lines.push(stutter_line);
+                                failed_outcome =
+                                    Some((taken_steps.clone(), fail_lines.join("\n"), rep));
+                                break;
+                            }
+                            session.rewind(mark);
+                        }
+                        continue;
+                    }
+                    // Driver accepted (`took`) a strictly-disabled action! Push to fail with diverges.
+                    let event_json = build_drive_event(
+                        program,
+                        Some(probe_action),
+                        Some(probe_args),
+                        &probe_resp,
+                    );
+                    ndjson_lines.push(event_json.clone());
+                    taken_steps.push(DrivenStep {
+                        action: (*probe_action).to_owned(),
+                        args: probe_args.clone(),
+                    });
+                    if let Ok(ev) = spock_types::trace_json_event(
+                        program,
+                        "<drive>",
+                        &event_json,
+                        (step_idx + 2) as u32,
+                        false,
+                    ) && let Err(rep) = session.push(&ev)
+                    {
+                        failed_outcome = Some((taken_steps.clone(), ndjson_lines.join("\n"), rep));
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let candidates: Vec<_> = all_candidates
+                .into_iter()
+                .filter(|c| {
+                    let wire: Vec<Value> =
+                        c.args.iter().map(|v| spock_report::json::value_json(program, v)).collect();
+                    let key =
+                        (c.action_name.clone(), serde_json::to_string(&wire).unwrap_or_default());
+                    !unsupported.contains(&key)
+                })
+                .collect();
             if candidates.is_empty() {
                 break;
             }
@@ -911,6 +1046,7 @@ fn run_drive_mode(
 
             let step_args: Vec<Value> =
                 chosen.args.iter().map(|v| spock_report::json::value_json(program, v)).collect();
+            let step_args_key = serde_json::to_string(&step_args).unwrap_or_default();
             let driver_resp = match driver.exchange(&json!({
                 "op": "step",
                 "action": chosen.action_name,
@@ -922,6 +1058,70 @@ fn run_drive_mode(
                     return make_err(spec_str, test, "error", err, Some(seed), seeds_run, started);
                 }
             };
+            let outcome = step_outcome(&driver_resp);
+            if outcome == "unsupported" {
+                unsupported.insert((chosen.action_name.clone(), step_args_key));
+                continue;
+            }
+            if outcome == "refused" {
+                if !session.has_hidden() && chosen.enablement == Enablement::All {
+                    let prefix_ndjson = ndjson_lines.join("\n");
+                    record_prefix_coverage(
+                        program,
+                        session,
+                        &prefix_ndjson,
+                        &mut seen_actions,
+                        &mut seen_fields,
+                    );
+                    driver.quit();
+                    let actual = "refused_enabled".to_owned();
+                    let passed = matches_expect(&test.expect, &actual, None, None);
+                    let detail = if passed {
+                        None
+                    } else {
+                        Some(format!(
+                            "driver refused `{}`({}) which is enabled in every candidate model state",
+                            chosen.action_name, step_args_key
+                        ))
+                    };
+                    return finish_result(
+                        spec_str.to_owned(),
+                        test,
+                        passed,
+                        actual,
+                        seeds_run,
+                        Some(seed),
+                        None,
+                        None,
+                        started,
+                        &seen_actions,
+                        &leaf_actions,
+                        &seen_fields,
+                        &spec_fields,
+                        detail,
+                    );
+                }
+                if let Some(st) = driver_resp.get("state") {
+                    let mark = session.mark();
+                    let stutter_line = json!({ "state": st }).to_string();
+                    if let Ok(ev) = spock_types::trace_json_event(
+                        program,
+                        "<drive>",
+                        &stutter_line,
+                        (step_idx + 2) as u32,
+                        false,
+                    ) && let Err(rep) = session.push(&ev)
+                    {
+                        session.rewind(mark);
+                        let mut fail_lines = ndjson_lines.clone();
+                        fail_lines.push(stutter_line);
+                        failed_outcome = Some((taken_steps.clone(), fail_lines.join("\n"), rep));
+                        break;
+                    }
+                    session.rewind(mark);
+                }
+                continue;
+            }
             if let Some(err_msg) = driver_resp.get("error").and_then(Value::as_str) {
                 driver.quit();
                 return make_err(
@@ -935,6 +1135,66 @@ fn run_drive_mode(
                 );
             }
             cur_state_hash = state_json_hash(&driver_resp);
+
+            // F0022 mid-call `saw` check: verify every intermediate state observed mid-call and
+            // that the final post-call state follows from the last intermediate state.
+            if let Some(saw_states) = driver_resp.get("saw").and_then(Value::as_array)
+                && !saw_states.is_empty()
+            {
+                let mark = session.mark();
+                let mut saw_lines = ndjson_lines.clone();
+                let mut saw_rep = None;
+                for (mid_idx, mid) in saw_states.iter().enumerate() {
+                    let mid_line = json!({ "state": mid }).to_string();
+                    saw_lines.push(mid_line.clone());
+                    let line_no = (step_idx as usize + 2 + mid_idx) as u32;
+                    match spock_types::trace_json_event(
+                        program, "<drive>", &mid_line, line_no, false,
+                    ) {
+                        Ok(ev) => {
+                            if let Err(rep) = session.push(&ev) {
+                                saw_rep = Some((saw_lines.join("\n"), rep));
+                                break;
+                            }
+                        }
+                        Err(diag) => {
+                            session.rewind(mark);
+                            driver.quit();
+                            let rendered =
+                                spock_report::diagnostics(&[diag], "drive", &mid_line, color);
+                            return make_err(
+                                spec_str,
+                                test,
+                                "error",
+                                rendered,
+                                Some(seed),
+                                seeds_run,
+                                started,
+                            );
+                        }
+                    }
+                }
+                if saw_rep.is_none()
+                    && let Some(post_state) = driver_resp.get("state")
+                {
+                    let post_line = json!({ "state": post_state }).to_string();
+                    saw_lines.push(post_line.clone());
+                    let line_no = (step_idx as usize + 2 + saw_states.len()) as u32;
+                    if let Ok(ev) = spock_types::trace_json_event(
+                        program, "<drive>", &post_line, line_no, false,
+                    ) && let Err(rep) = session.push(&ev)
+                    {
+                        saw_rep = Some((saw_lines.join("\n"), rep));
+                    }
+                }
+                session.rewind(mark);
+                if let Some((saw_ndjson, rep)) = saw_rep {
+                    taken_steps
+                        .push(DrivenStep { action: chosen.action_name.clone(), args: step_args });
+                    failed_outcome = Some((taken_steps.clone(), saw_ndjson, rep));
+                    break;
+                }
+            }
 
             let event_json = build_drive_event(
                 program,
@@ -1066,6 +1326,10 @@ fn record_prefix_coverage(
             seen_fields.extend(cov.observed_fields);
         }
     }
+}
+
+fn step_outcome(resp: &Value) -> &str {
+    resp.get("outcome").and_then(Value::as_str).unwrap_or("took")
 }
 
 fn state_json_hash(resp: &Value) -> u64 {
@@ -1449,6 +1713,7 @@ fn matches_expect(
     match expect {
         TestExpect::Ok => actual == "ok",
         TestExpect::Diverges => actual == "diverges",
+        TestExpect::RefusedEnabled => actual == "refused_enabled",
         TestExpect::Coverage => actual == "coverage",
         TestExpect::Invariant(None) => actual.starts_with("invariant("),
         TestExpect::Invariant(Some(want)) => {

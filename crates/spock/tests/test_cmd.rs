@@ -437,3 +437,131 @@ test js_good {{
     assert_eq!(results[0]["seeds_run"], 10);
     assert_eq!(results[0]["actions_covered"], 2);
 }
+
+const PY_F0022_DRIVER: &str = r#"
+import json, sys
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "good"
+avail = 4
+res = 0
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    op = msg["op"]
+    if op == "quit":
+        break
+    if op == "reset":
+        avail = 4
+        res = 0
+        print(json.dumps({"state": {"available": avail, "reserved": res}}), flush=True)
+    elif op == "step":
+        action = msg["action"].split("::")[-1]
+        if mode == "refuse_enabled" and action == "reserve" and avail == 4:
+            print(json.dumps({"outcome": "refused", "state": {"available": avail, "reserved": res}}), flush=True)
+            continue
+        if action == "reserve":
+            if avail <= 0:
+                if mode == "accept_disabled":
+                    avail -= 1
+                    res += 1
+                    print(json.dumps({"outcome": "took", "state": {"available": avail, "reserved": res}}), flush=True)
+                elif mode == "mutate_on_refuse":
+                    avail -= 1
+                    print(json.dumps({"outcome": "refused", "state": {"available": avail, "reserved": res}}), flush=True)
+                else:
+                    print(json.dumps({"outcome": "refused", "state": {"available": avail, "reserved": res}}), flush=True)
+                continue
+            avail -= 1
+            res += 1
+            if mode == "bad_saw":
+                # Final state is legal, but transient mid-call state drops a unit!
+                print(json.dumps({
+                    "outcome": "took",
+                    "state": {"available": avail, "reserved": res},
+                    "saw": [{"available": avail, "reserved": res - 1}],
+                }), flush=True)
+            else:
+                print(json.dumps({"outcome": "took", "state": {"available": avail, "reserved": res}}), flush=True)
+        elif action == "release":
+            if res <= 0:
+                if mode == "accept_disabled":
+                    avail += 1
+                    res -= 1
+                    print(json.dumps({"outcome": "took", "state": {"available": avail, "reserved": res}}), flush=True)
+                elif mode == "mutate_on_refuse":
+                    avail += 1
+                    print(json.dumps({"outcome": "refused", "state": {"available": avail, "reserved": res}}), flush=True)
+                else:
+                    print(json.dumps({"outcome": "refused", "state": {"available": avail, "reserved": res}}), flush=True)
+                continue
+            avail += 1
+            res -= 1
+            print(json.dumps({"outcome": "took", "state": {"available": avail, "reserved": res}}), flush=True)
+"#;
+
+#[test]
+fn spock_test_f0022_refusal_probes_refused_enabled_and_midcall_saw() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("spec")).unwrap();
+    fs::write(dir.path().join("f0022_driver.py"), PY_F0022_DRIVER).unwrap();
+
+    let spec = format!(
+        r#"{LEDGER_BASE}
+test f0022_good {{
+    model = ledger;
+    mode = drive;
+    runtime = python;
+    entry = "f0022_driver.py";
+    args = ["good"];
+    disabled_every = 2;
+    seeds = 8;
+    steps = 16;
+    coverage = strict;
+}}
+
+test f0022_accepts_disabled {{
+    ..f0022_good;
+    args = ["accept_disabled"];
+    expect = diverges;
+}}
+
+test f0022_mutates_on_refuse {{
+    ..f0022_good;
+    args = ["mutate_on_refuse"];
+    expect = diverges;
+}}
+
+test f0022_refuses_enabled {{
+    ..f0022_good;
+    args = ["refuse_enabled"];
+    expect = refused_enabled;
+}}
+
+test f0022_bad_midcall_saw {{
+    ..f0022_good;
+    args = ["bad_saw"];
+    disabled_every = 0;
+    expect = diverges;
+}}
+"#
+    );
+    fs::write(dir.path().join("spec/f0022.spock"), &spec).unwrap();
+
+    let run = run_spock(dir.path(), &["test", "spec/f0022.spock", "--json"]);
+    assert_eq!(run.code, 0, "F0022 suite failed:\n{}\n{}", run.stdout, run.stderr);
+    let results: Vec<Value> = serde_json::from_str(&run.stdout).expect("f0022 json");
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0]["name"], "f0022_good");
+    assert_eq!(results[0]["passed"], true);
+    assert_eq!(results[1]["actual"], "diverges");
+    assert_eq!(results[1]["passed"], true);
+    assert_eq!(results[2]["actual"], "diverges");
+    assert_eq!(results[2]["passed"], true);
+    assert_eq!(results[3]["actual"], "refused_enabled");
+    assert_eq!(results[3]["passed"], true);
+    assert_eq!(results[4]["actual"], "diverges");
+    assert_eq!(results[4]["passed"], true);
+}

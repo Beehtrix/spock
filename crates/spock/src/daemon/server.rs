@@ -1263,6 +1263,25 @@ fn coverage_to_summary(c: TraceCoverage) -> CoverageSummary {
     }
 }
 
+fn field_is_observed(cov: &TraceCoverage, wanted: &str) -> bool {
+    if cov.observed_fields.iter().any(|f| f == wanted) {
+        return true;
+    }
+    let prefix = format!("{wanted}.");
+    let matching: Vec<&String> =
+        cov.spec_fields.iter().filter(|f| f.starts_with(&prefix)).collect();
+    !matching.is_empty()
+        && matching.iter().all(|leaf| cov.observed_fields.iter().any(|obs| obs == *leaf))
+}
+
+fn action_matches(observed: &[String], req: &str) -> bool {
+    if observed.iter().any(|name| name == req) {
+        return true;
+    }
+    let suffix = format!("::{req}");
+    observed.iter().any(|name| name.ends_with(&suffix))
+}
+
 pub fn evaluate_coverage_gates(
     cov: &TraceCoverage,
     require_all_actions: bool,
@@ -1272,31 +1291,54 @@ pub fn evaluate_coverage_gates(
     max_stutters: Option<usize>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    if require_all_actions && !cov.missing_actions.is_empty() {
-        errors.push(format!("missing required actions: {}", cov.missing_actions.join(", ")));
-    }
-    for want in require_actions {
-        let hit =
-            cov.actions.iter().any(|a| a == want || a.rsplit("::").next() == Some(want.as_str()));
-        if !hit {
-            errors.push(format!("required action `{want}` was not exercised"));
+    let mut missing_actions = Vec::new();
+    if require_all_actions {
+        for a in &cov.missing_actions {
+            if !missing_actions.contains(a) {
+                missing_actions.push(a.clone());
+            }
         }
     }
-    if require_all_fields && !cov.missing_fields.is_empty() {
-        errors.push(format!("missing required State fields: {}", cov.missing_fields.join(", ")));
-    }
-    for want in require_fields {
-        if !cov.observed_fields.iter().any(|f| f == want) {
-            errors.push(format!("required State field `{want}` was never observed"));
+    for wanted in require_actions {
+        if !action_matches(&cov.actions, wanted) && !missing_actions.contains(wanted) {
+            missing_actions.push(wanted.clone());
         }
     }
+    if !missing_actions.is_empty() {
+        let covered = cov.leaf_actions.len().saturating_sub(cov.missing_actions.len());
+        errors.push(format!(
+            "actions covered {covered}/{}: missing {}",
+            cov.leaf_actions.len(),
+            missing_actions.join(", ")
+        ));
+    }
+
+    let mut missing_fields = Vec::new();
+    if require_all_fields {
+        for f in &cov.missing_fields {
+            if !missing_fields.contains(f) {
+                missing_fields.push(f.clone());
+            }
+        }
+    }
+    for wanted in require_fields {
+        if !field_is_observed(cov, wanted) && !missing_fields.contains(wanted) {
+            missing_fields.push(wanted.clone());
+        }
+    }
+    if !missing_fields.is_empty() {
+        let covered = cov.spec_fields.len().saturating_sub(cov.missing_fields.len());
+        errors.push(format!(
+            "state fields observed {covered}/{}: never observed {}",
+            cov.spec_fields.len(),
+            missing_fields.join(", ")
+        ));
+    }
+
     if let Some(max) = max_stutters
         && cov.stutters > max
     {
-        errors.push(format!(
-            "observed {} stutter step(s), exceeding --max-stutters {max}",
-            cov.stutters
-        ));
+        errors.push(format!("stutters {} exceeded --max-stutters {max}", cov.stutters));
     }
     errors
 }

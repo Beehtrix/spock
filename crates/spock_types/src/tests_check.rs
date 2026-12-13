@@ -75,6 +75,7 @@ pub enum TestExpect {
     Invariant(Option<String>),
     Property(Option<String>),
     Diverges,
+    RefusedEnabled,
     Coverage,
 }
 
@@ -87,6 +88,7 @@ impl TestExpect {
             TestExpect::Property(None) => "property".to_owned(),
             TestExpect::Property(Some(n)) => format!("property({n})"),
             TestExpect::Diverges => "diverges".to_owned(),
+            TestExpect::RefusedEnabled => "refused_enabled".to_owned(),
             TestExpect::Coverage => "coverage".to_owned(),
         }
     }
@@ -137,6 +139,10 @@ pub struct ResolvedTest {
     pub mode: TestMode,
     pub strategy: DriveStrategy,
     pub shrink: bool,
+    /// When `Some(n)` (`n >= 1`) in `mode = drive`, roughly every `n` steps send a
+    /// strictly-disabled (`Enablement::None`) input to verify the driver refuses it without
+    /// mutating state (F0022).
+    pub disabled_every: Option<u64>,
     pub seeds: u64,
     pub steps: u64,
     pub faults: FaultProfile,
@@ -245,6 +251,7 @@ fn resolve_one<'a>(
     let mut mode = TestMode::Dst;
     let mut strategy = DriveStrategy::Coverage;
     let mut shrink = true;
+    let mut disabled_every: Option<u64> = None;
     let mut seeds: u64 = 100;
     let mut steps: u64 = 100;
     let mut faults = FaultProfile::default();
@@ -369,6 +376,16 @@ fn resolve_one<'a>(
                     ));
                 }
             },
+            "disabled_every" => match &e.value {
+                TestValue::Int(0, _) => disabled_every = None,
+                TestValue::Int(n, _) if *n >= 1 => disabled_every = Some(*n as u64),
+                _ => {
+                    return Err(Diagnostic::new(
+                        e.value.span(),
+                        "`disabled_every` expects a non-negative integer (0 disables refusal probing)",
+                    ));
+                }
+            },
             "seeds" => match &e.value {
                 TestValue::Int(n, _) if *n >= 1 => seeds = *n as u64,
                 _ => {
@@ -425,7 +442,7 @@ fn resolve_one<'a>(
                 return Err(Diagnostic::new(
                     e.key.span,
                     format!(
-                        "unknown test setting `{other}`; expected `model`, `runtime`, `entry`, `args`, `mode`, `strategy`, `shrink`, `seeds`, `steps`, `faults`, `coverage` or `expect`"
+                        "unknown test setting `{other}`; expected `model`, `runtime`, `entry`, `args`, `mode`, `strategy`, `shrink`, `disabled_every`, `seeds`, `steps`, `faults`, `coverage` or `expect`"
                     ),
                 ));
             }
@@ -462,6 +479,7 @@ fn resolve_one<'a>(
         mode,
         strategy,
         shrink,
+        disabled_every,
         seeds,
         steps,
         faults,
@@ -512,11 +530,12 @@ fn parse_expect(value: &TestValue) -> Result<TestExpect, Diagnostic> {
             "invariant" => Ok(TestExpect::Invariant(None)),
             "property" => Ok(TestExpect::Property(None)),
             "diverges" => Ok(TestExpect::Diverges),
+            "refused_enabled" => Ok(TestExpect::RefusedEnabled),
             "coverage" => Ok(TestExpect::Coverage),
             other => Err(Diagnostic::new(
                 p.span,
                 format!(
-                    "unknown test expectation `{other}`; expected `ok`, `invariant`, `invariant(Name)`, `property`, `property(Name)`, `diverges` or `coverage`"
+                    "unknown test expectation `{other}`; expected `ok`, `invariant`, `invariant(Name)`, `property`, `property(Name)`, `diverges`, `refused_enabled` or `coverage`"
                 ),
             )),
         },
