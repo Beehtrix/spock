@@ -822,22 +822,28 @@ impl EngineState {
         )?;
         let report = entry.session.validate(&trace);
 
-        let coverage = match &report.outcome {
-            TraceOutcome::Matches { behavior } => {
-                Some(TraceCoverage::of(&entry.program, &trace, behavior))
-            }
-            _ => None,
+        let behavior = match &report.outcome {
+            TraceOutcome::Matches { behavior }
+            | TraceOutcome::InvariantViolated { behavior, .. }
+            | TraceOutcome::PropertyViolated { behavior, .. }
+            | TraceOutcome::Diverges { behavior, .. }
+            | TraceOutcome::Error { behavior, .. } => behavior,
         };
-        let coverage_errors = coverage.as_ref().map_or_else(Vec::new, |cov| {
-            evaluate_coverage_gates(
-                cov,
-                p.require_all_actions,
-                &p.require_actions,
-                p.require_all_fields,
-                &p.require_fields,
-                p.max_stutters,
-            )
-        });
+        let coverage = Some(TraceCoverage::of(&entry.program, &trace, behavior));
+        let coverage_errors = if matches!(report.outcome, TraceOutcome::Matches { .. }) {
+            coverage.as_ref().map_or_else(Vec::new, |cov| {
+                evaluate_coverage_gates(
+                    cov,
+                    p.require_all_actions,
+                    &p.require_actions,
+                    p.require_all_fields,
+                    &p.require_fields,
+                    p.max_stutters,
+                )
+            })
+        } else {
+            Vec::new()
+        };
 
         let (outcome_str, exit_code) = match &report.outcome {
             TraceOutcome::Matches { .. } if coverage_errors.is_empty() => ("matches".to_owned(), 0),

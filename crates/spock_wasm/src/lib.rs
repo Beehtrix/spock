@@ -324,12 +324,14 @@ pub fn trace_report(source: &str, text: &str, options: &TraceOptions) -> String 
     let started = clock::Started::now();
     let mut report = spock_engine::validate(&program, &trace, &engine);
     report.elapsed = started.elapsed_or(report.elapsed);
-    let coverage = match &report.outcome {
-        engine_trace::Outcome::Matches { behavior } => {
-            Some(TraceCoverage::of(&program, &trace, behavior))
-        }
-        _ => None,
+    let behavior = match &report.outcome {
+        engine_trace::Outcome::Matches { behavior }
+        | engine_trace::Outcome::InvariantViolated { behavior, .. }
+        | engine_trace::Outcome::PropertyViolated { behavior, .. }
+        | engine_trace::Outcome::Diverges { behavior, .. }
+        | engine_trace::Outcome::Error { behavior, .. } => behavior,
     };
+    let coverage = Some(TraceCoverage::of(&program, &trace, behavior));
     let sources =
         Sources { spec: path, source, program: &program, files: &spock_report::Disk, color: false };
     let file = TraceFile { path: trace_path, text, trace: &trace };

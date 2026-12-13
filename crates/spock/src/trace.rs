@@ -346,12 +346,19 @@ fn run_check(args: TraceCheckArgs) -> ExitCode {
     let options =
         Options { max_states: args.max_states.map_or(defaults.max_states, |n| n as usize) };
     let report = spock_engine::validate(&program, &trace, &options);
-    let coverage = match &report.outcome {
-        Outcome::Matches { behavior } => Some(TraceCoverage::of(&program, &trace, behavior)),
-        _ => None,
+    let behavior = match &report.outcome {
+        Outcome::Matches { behavior }
+        | Outcome::InvariantViolated { behavior, .. }
+        | Outcome::PropertyViolated { behavior, .. }
+        | Outcome::Diverges { behavior, .. }
+        | Outcome::Error { behavior, .. } => behavior,
     };
-    let coverage_errors =
-        coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args));
+    let coverage = Some(TraceCoverage::of(&program, &trace, behavior));
+    let coverage_errors = if matches!(report.outcome, Outcome::Matches { .. }) {
+        coverage.as_ref().map_or_else(Vec::new, |cov| check_coverage_gates(cov, &args))
+    } else {
+        Vec::new()
+    };
     let color = in_color(&std::io::stdout());
     let sources =
         Sources { spec, source: &source, program: &program, files: &spock_report::Disk, color };

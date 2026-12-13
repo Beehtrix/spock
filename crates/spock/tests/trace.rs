@@ -621,3 +621,36 @@ model m { init = State::init; next = State::next; deadlock = false; }
     assert_eq!(v["outcome"]["kind"], "matches");
     assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
 }
+
+#[test]
+fn divergent_trace_json_includes_prefix_coverage() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(
+        d.path().join("counter.spock"),
+        r#"
+struct State { n: 0..=1 }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action inc(self) -> State { require self.n == 0; Self { n: 1 } }
+    action next(self) -> State { self.inc() }
+}
+model m { init = State::init; next = State::next; deadlock = false; }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("div.jsonl"),
+        "{\"state\":{\"n\":0}}\n{\"action\":\"State::inc\",\"state\":{\"n\":1}}\n{\"action\":\"State::inc\",\"state\":{\"n\":1}}\n",
+    )
+    .unwrap();
+    let (code, v) = json(
+        d.path(),
+        &["trace", "--no-daemon", "counter.spock", "div.jsonl", "--require-all-actions"],
+    );
+    assert_eq!(code, 14, "{v}");
+    assert_eq!(v["outcome"]["kind"], "diverges");
+    assert_eq!(v["coverage"]["actions"], serde_json::json!(["State::inc"]));
+    assert_eq!(v["coverage"]["missing_actions"], serde_json::json!([]));
+    assert_eq!(v["coverage"]["observed_fields"], serde_json::json!(["n"]));
+    assert_eq!(v["coverage"]["missing_fields"], serde_json::json!([]));
+}

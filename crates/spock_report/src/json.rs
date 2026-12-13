@@ -50,7 +50,7 @@ impl TraceCoverage {
         let state_ty = program.tys.iter().position(|t| *t == Type::Def(program.state));
         if let Some(ty_idx) = state_ty {
             let state_ty = Ty(ty_idx as u32);
-            for ev in &trace.events {
+            for ev in behavior.iter().filter_map(|step| step.event.and_then(|i| trace.events.get(i))) {
                 collect_observed_paths(program, state_ty, "", &ev.state, &mut observed);
             }
         }
