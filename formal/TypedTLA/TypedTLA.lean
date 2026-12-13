@@ -24,6 +24,7 @@ import TypedTLA.Float
 import TypedTLA.Rational
 import TypedTLA.Ghost
 import TypedTLA.TraitsSROA
+import TypedTLA.Views
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -228,3 +229,12 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.sroa_temporal_iff
 #print axioms TypedTLA.sroa_fairness_iff
 #print axioms TypedTLA.sroa_trace_unflatten_iff
+-- v0.16-v0.17: RFD0007 State Views (`view = ..`)
+#print axioms TypedTLA.view_explorer_concrete_trace_sound
+#print axioms TypedTLA.view_congruence_reach_iff
+#print axioms TypedTLA.view_congruence_safety_sound_and_complete
+#print axioms TypedTLA.view_congruence_shortest_depth_exact
+#print axioms TypedTLA.view_symmetry_equivariant_congruence
+#print axioms TypedTLA.view_symmetry_commuting_rep_congruence
+#print axioms TypedTLA.view_noncongruent_drops_violation_counterexample
+#print axioms TypedTLA.view_noncongruent_breaks_liveness_counterexample
