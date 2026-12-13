@@ -430,10 +430,16 @@ impl<'a> Emitter<'a> {
         if stateless_dummy {
             out.push_str("    action init() -> State {\n        State { _dummy: true }\n    }\n\n");
             out.push_str("    action next(self) -> State {\n        self\n    }\n\n");
-        } else if let Some(init_name) = self.spec.init_op.clone()
-            && let Some(&init_def) = self.defs.get(init_name.as_str())
-        {
-            self.emit_init_action(init_def, &mut out);
+        } else if let Some(init_name) = self.spec.init_op.clone() {
+            let eff_init = self
+                .env
+                .cfg_overrides
+                .get(&init_name)
+                .cloned()
+                .unwrap_or(init_name);
+            if let Some(&init_def) = self.defs.get(eff_init.as_str()) {
+                self.emit_init_action(init_def, &mut out);
+            }
         }
 
         // Compute actions reachable from `Next` and `spec.fairness` so abstract refinement
@@ -634,8 +640,10 @@ impl<'a> Emitter<'a> {
 
         // Dead-operator elimination when a `.cfg` root exists: keep only ops reachable from
         // Init, Next, Fairness, ASSUMEs, invariants, constraints, action_constraints, properties, view.
-        let has_cfg_roots =
-            self.cfg.specification.is_some() || self.cfg.init.is_some() || self.cfg.next.is_some();
+        let has_cfg_roots = self.cfg.specification.is_some()
+            || self.cfg.init.is_some()
+            || self.cfg.next.is_some()
+            || !self.module.assumes.is_empty();
         if has_cfg_roots {
             let reachable = self.compute_reachable_ops(&skip);
             for d in &self.module.defs {
@@ -774,7 +782,7 @@ impl<'a> Emitter<'a> {
             param_strs.push("self".to_string());
         }
         for (pname, pty) in &sig.params {
-            let sp = to_snake(pname);
+            let sp = fresh_local_name(pname, &scope);
             scope.locals.insert(pname.clone(), sp.clone());
             scope.local_tys.insert(pname.clone(), pty.clone());
             param_strs.push(format!("{sp}: {}", pty.render()));
@@ -976,7 +984,7 @@ impl<'a> Emitter<'a> {
                 expr.clone()
             }
             ExprKind::Prefix(op, inner) => Expr::new(
-                ExprKind::Prefix(*op, Box::new(self.inline_step_action(inner, depth - 1))),
+                ExprKind::Prefix(*op, Box::new(self.inline_step_action(inner, depth))),
                 expr.span,
             ),
             ExprKind::Apply { callee, args } => {
@@ -998,21 +1006,21 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::ConjList(xs) => Expr::new(
                 ExprKind::ConjList(
-                    xs.iter().map(|x| self.inline_step_action(x, depth - 1)).collect(),
+                    xs.iter().map(|x| self.inline_step_action(x, depth)).collect(),
                 ),
                 expr.span,
             ),
             ExprKind::DisjList(xs) => Expr::new(
                 ExprKind::DisjList(
-                    xs.iter().map(|x| self.inline_step_action(x, depth - 1)).collect(),
+                    xs.iter().map(|x| self.inline_step_action(x, depth)).collect(),
                 ),
                 expr.span,
             ),
             ExprKind::Infix(op, a, b) => Expr::new(
                 ExprKind::Infix(
                     op.clone(),
-                    Box::new(self.inline_step_action(a, depth - 1)),
-                    Box::new(self.inline_step_action(b, depth - 1)),
+                    Box::new(self.inline_step_action(a, depth)),
+                    Box::new(self.inline_step_action(b, depth)),
                 ),
                 expr.span,
             ),
@@ -1020,22 +1028,22 @@ impl<'a> Emitter<'a> {
                 ExprKind::Quant {
                     kind: *kind,
                     bounds: bounds.clone(),
-                    body: Box::new(self.inline_step_action(body, depth - 1)),
+                    body: Box::new(self.inline_step_action(body, depth)),
                 },
                 expr.span,
             ),
             ExprKind::If { cond, then_br, else_br } => Expr::new(
                 ExprKind::If {
                     cond: cond.clone(),
-                    then_br: Box::new(self.inline_step_action(then_br, depth - 1)),
-                    else_br: Box::new(self.inline_step_action(else_br, depth - 1)),
+                    then_br: Box::new(self.inline_step_action(then_br, depth)),
+                    else_br: Box::new(self.inline_step_action(else_br, depth)),
                 },
                 expr.span,
             ),
             ExprKind::Let { defs, body } => Expr::new(
                 ExprKind::Let {
                     defs: defs.clone(),
-                    body: Box::new(self.inline_step_action(body, depth - 1)),
+                    body: Box::new(self.inline_step_action(body, depth)),
                 },
                 expr.span,
             ),
@@ -1217,9 +1225,20 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_step_temporal_arg(&mut self, action: &Expr, vars: &Expr, non_stutter: bool) -> String {
-        // Compute stuttering equality on `vars` (`t == s` if `vars` is the main spec's `vars`,
-        // otherwise compare the mapped abstract `vars` expression in `t` vs `s`!).
-        let stutter_eq = if matches!(&vars.kind, ExprKind::Ident(vn) if vn == "vars") {
+        // Compute stuttering equality on `vars` (`t == s` ONLY if `vars` actually covers ALL
+        // state variables of the spec, otherwise compare the mapped `vars` expression in `t` vs `s`
+        // — e.g. LockHS has `vars == <<pc, lock>>` while State also has auxiliary `s, h_turn`!).
+        let covers_all_vars = if let ExprKind::Ident(vn) = &vars.kind
+            && let Some(&vd) = self.defs.get(vn.as_str())
+            && vd.params.is_empty()
+        {
+            let mut vrefs = HashSet::new();
+            free_idents(&vd.body, &mut vrefs);
+            self.module.variables.iter().all(|v| vrefs.contains(v))
+        } else {
+            false
+        };
+        let stutter_eq = if covers_all_vars {
             if non_stutter { "_t != _s".to_string() } else { "_t == _s".to_string() }
         } else {
             let vars_expr = if let ExprKind::Ident(vn) = &vars.kind
@@ -1760,6 +1779,36 @@ impl<'a> Emitter<'a> {
         ));
     }
 
+    /// Extract named sub-actions forbidden by `ACTION_CONSTRAINT` definitions of the form
+    /// `~ \E ... : Op1(...) \/ Op2(...) \/ ...` (e.g. `SingleActiveOpen` in `MCtcp`).
+    fn forbidden_action_constraint_ops(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for ac in &self.cfg.action_constraints {
+            if let Some(&def) = self.defs.get(ac.as_str())
+                && let ExprKind::Prefix(PrefixOp::Not, inner) = &def.body.kind
+            {
+                let mut cur: &Expr = inner;
+                while let ExprKind::Quant { kind: QuantKind::Exists, body, .. } = &cur.kind {
+                    cur = body;
+                }
+                for d in split_disjuncts(cur) {
+                    match &d.kind {
+                        ExprKind::Ident(n) => {
+                            out.insert(n.clone());
+                        }
+                        ExprKind::Apply { callee, .. } => {
+                            if let ExprKind::Ident(n) = &callee.kind {
+                                out.insert(n.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn emit_action_expr(&mut self, expr: &Expr, scope: &Scope) -> String {
         // Unwrap single-element ConjList/DisjList (e.g. `Next == \/ \E t \in Threads : ...`).
         if let ExprKind::DisjList(xs) | ExprKind::ConjList(xs) = &expr.kind
@@ -1769,7 +1818,22 @@ impl<'a> Emitter<'a> {
         }
         // Disjunction of actions -> `any { ... }` (wrap multi-statement arms in `{ ... }`).
         if is_action_disjunction(expr, self.env) {
-            let arms: Vec<String> = split_disjuncts(expr)
+            let forbidden = self.forbidden_action_constraint_ops();
+            let filtered: Vec<&Expr> = split_disjuncts(expr)
+                .into_iter()
+                .filter(|a| {
+                    let cname = match &a.kind {
+                        ExprKind::Ident(n) => Some(n.as_str()),
+                        ExprKind::Apply { callee, .. } => match &callee.kind {
+                            ExprKind::Ident(n) => Some(n.as_str()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    cname.is_none_or(|n| !forbidden.contains(n))
+                })
+                .collect();
+            let arms: Vec<String> = filtered
                 .into_iter()
                 .map(|a| {
                     let s = self.emit_action_expr(a, scope);
@@ -1784,6 +1848,12 @@ impl<'a> Emitter<'a> {
                     }
                 })
                 .collect();
+            if arms.is_empty() {
+                return "require false; self".into();
+            }
+            if arms.len() == 1 {
+                return arms.into_iter().next().unwrap();
+            }
             return format!("any {{ {} }}", arms.join(", "));
         }
 
@@ -2766,7 +2836,7 @@ impl<'a> Emitter<'a> {
                 && let Some((ctor, _)) = self.env.find_sum_variant(sn, &et)
             {
                 let fq = self.env.format_ctor(sn, &ctor);
-                return format!("{fq} {{ val: {raw} }}");
+                return format!("({fq} {{ val: {raw} }})");
             }
         } else if let Some(Ty::Option(inner)) = expected
             && let Ty::Sum(sn) = inner.as_ref()
@@ -2797,10 +2867,17 @@ impl<'a> Emitter<'a> {
             && let Some((ctor, vty)) = self.env.find_sum_variant(&sn, exp_ty)
         {
             let fq = self.env.format_ctor(&sn, &ctor);
-            return format!(
-                "(match {raw} {{ {fq} {{ val }} => val, _ => choose _d: {} {{ false }} }})",
-                vty.render()
-            );
+            let def_s = self.emit_default_val(&vty);
+            return format!("(match {raw} {{ {fq} {{ val }} => val, _ => {def_s} }})");
+        } else if let Some(exp_ty) = expected
+            && !matches!(exp_ty, Ty::Unknown(_) | Ty::Sum(_) | Ty::Option(_))
+            && let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
+            && let Ty::Sum(sn) = inner.as_ref()
+            && let Some((ctor, vty)) = self.env.find_sum_variant(sn, exp_ty)
+        {
+            let fq = self.env.format_ctor(sn, &ctor);
+            let def_s = self.emit_default_val(&vty);
+            return format!("(match {raw} {{ Some({fq} {{ val }}) => val, _ => {def_s} }})");
         }
 
         // Coerce a homogeneous tuple `(T, T, ...)` into `Seq<T>` when `Seq<_>` is expected
@@ -3685,12 +3762,11 @@ impl<'a> Emitter<'a> {
                         }
                         if let Some(sd) = self.env.structs.get(stn)
                             && let Some((_, fty)) = sd.fields.iter().find(|(k, _)| k == field)
-                            && fty.is_finite_type(self.env)
                         {
+                            let def_s = self.emit_default_val(fty);
                             return format!(
-                                "(match {b} {{ Some(_ov) => _ov.{}, None => choose _d: {} {{ false }} }})",
+                                "(match {b} {{ Some(_ov) => _ov.{}, None => {def_s} }})",
                                 to_snake(field),
-                                fty.render()
                             );
                         }
                     } else if let Ty::TaggedEnum(tn) = inner.as_ref()
@@ -4077,6 +4153,15 @@ impl<'a> Emitter<'a> {
     /// Render a Spock set expression for a TLA+ domain/set expression (converting type names
     /// like `RM` or `Node` into valid Spock set expressions `{ x for x: RM }` / `0..N`).
     fn emit_set_value(&mut self, expr: &Expr, scope: &Scope) -> String {
+        if let Some(Ty::Option(inner)) = self.guess_expr_ty(expr, scope)
+            && let Ty::Sum(sn) = inner.as_ref()
+            && let Some(sd) = self.env.sums.get(sn)
+            && let Some((ctor, _)) = sd.variants.iter().find(|(_, vt)| matches!(vt, Ty::Set(_)))
+        {
+            let fq = self.env.format_ctor(sn, ctor);
+            let raw = self.emit_expr(expr, scope, None);
+            return format!("(match {raw} {{ Some({fq} {{ val }}) => val, _ => ({{}}) }})");
+        }
         match &expr.kind {
             ExprKind::Ident(n) => {
                 if let Some(ty) = self.env.set_def_types.get(n) {
@@ -4246,8 +4331,12 @@ impl<'a> Emitter<'a> {
                         format!("!exists {bs} {{ {f} }}")
                     };
                 }
-                let os = self.emit_expr(other, scope, None);
-                let base_call = format!("{}.is_empty()", wrap_recv(&os, other));
+                let os = self.emit_set_value(other, scope);
+                let base_call = if os.starts_with('(') {
+                    format!("{os}.is_empty()")
+                } else {
+                    format!("{}.is_empty()", wrap_recv(&os, other))
+                };
                 return if is_neq { format!("!{base_call}") } else { base_call };
             }
         }
@@ -4715,9 +4804,14 @@ impl<'a> Emitter<'a> {
                 None
             } else {
                 expected
+                    .filter(|t| matches!(t, Ty::Set(_)))
                     .cloned()
-                    .or_else(|| self.guess_expr_ty(lhs, scope))
-                    .or_else(|| self.guess_expr_ty(rhs, scope))
+                    .or_else(|| {
+                        self.guess_expr_ty(lhs, scope).filter(|t| matches!(t, Ty::Set(_)))
+                    })
+                    .or_else(|| {
+                        self.guess_expr_ty(rhs, scope).filter(|t| matches!(t, Ty::Set(_)))
+                    })
             };
             let l = if matches!(lhs.kind, ExprKind::SetLit(_)) && set_exp.is_some() {
                 self.emit_expr(lhs, scope, set_exp.as_ref())
@@ -5503,14 +5597,16 @@ impl<'a> Emitter<'a> {
                     return format!("{helper}({s}, {pred})");
                 }
                 "IsStrictPrefix" if args.len() == 2 => {
-                    let a = self.emit_expr(&args[0], scope, None);
+                    let b_ty = self.guess_expr_ty(&args[1], scope);
+                    let a = self.emit_expr(&args[0], scope, b_ty.as_ref());
                     let b = self.emit_expr(&args[1], scope, None);
                     let ar = wrap_recv(&a, &args[0]);
                     let br = wrap_recv(&b, &args[1]);
                     return format!("({ar}.len() < {br}.len() && {br}.slice(0, {ar}.len()) == {a})");
                 }
                 "IsPrefix" if args.len() == 2 => {
-                    let a = self.emit_expr(&args[0], scope, None);
+                    let b_ty = self.guess_expr_ty(&args[1], scope);
+                    let a = self.emit_expr(&args[0], scope, b_ty.as_ref());
                     let b = self.emit_expr(&args[1], scope, None);
                     let ar = wrap_recv(&a, &args[0]);
                     let br = wrap_recv(&b, &args[1]);
@@ -5897,7 +5993,10 @@ impl<'a> Emitter<'a> {
                     inner.locals.get(n).cloned().unwrap_or_else(|| to_snake(n))
                 }
                 Some(BoundPat::Tuple(ns)) => {
-                    let xs: Vec<_> = ns.iter().map(|n| to_snake(n)).collect();
+                    let xs: Vec<_> = ns
+                        .iter()
+                        .map(|n| inner.locals.get(n).cloned().unwrap_or_else(|| to_snake(n)))
+                        .collect();
                     format!("({})", xs.join(", "))
                 }
                 None => "_".into(),
@@ -5910,7 +6009,10 @@ impl<'a> Emitter<'a> {
         let pat_str = match bound.pats.first() {
             Some(BoundPat::Ident(n)) => inner.locals.get(n).cloned().unwrap_or_else(|| to_snake(n)),
             Some(BoundPat::Tuple(ns)) => {
-                let xs: Vec<_> = ns.iter().map(|n| to_snake(n)).collect();
+                let xs: Vec<_> = ns
+                    .iter()
+                    .map(|n| inner.locals.get(n).cloned().unwrap_or_else(|| to_snake(n)))
+                    .collect();
                 format!("({})", xs.join(", "))
             }
             None => "_".into(),
@@ -5962,6 +6064,15 @@ impl<'a> Emitter<'a> {
             let dom_ty = self.guess_expr_ty(&b.domain, outer);
             let elem_ty = match dom_ty {
                 Some(Ty::Set(e)) => Some(*e),
+                Some(Ty::Option(inner)) => match inner.as_ref() {
+                    Ty::Sum(sn) => self.env.sums.get(sn).and_then(|sd| {
+                        sd.variants.iter().find_map(|(_, vt)| match vt {
+                            Ty::Set(e) => Some((**e).clone()),
+                            _ => None,
+                        })
+                    }),
+                    _ => None,
+                },
                 _ => None,
             };
             let d_str = self.emit_set_value(&b.domain, outer);
@@ -6119,6 +6230,7 @@ impl<'a> Emitter<'a> {
         }
         // If `base_ty` is still unknown and updates touch record fields, infer the struct from
         // the updated field names (or `base`'s RecordLit fields)!
+        let option_rewrap = matches!(expected, Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Struct(_)));
         if !matches!(base_ty, Some(Ty::Struct(_))) {
             let upd_fields: Vec<&str> = updates
                 .iter()
@@ -6172,6 +6284,8 @@ impl<'a> Emitter<'a> {
             let updated = format!("{sname} {{ ..{base_str}, {} }}", field_assigns.join(", "));
             return if let Some((fq, _, _)) = sum_rewrap {
                 format!("{fq} {{ val: {updated} }}")
+            } else if option_rewrap {
+                format!("Some({updated})")
             } else {
                 updated
             };
@@ -6183,6 +6297,8 @@ impl<'a> Emitter<'a> {
         }
         if let Some((fq, _, _)) = sum_rewrap {
             format!("{fq} {{ val: {cur} }}")
+        } else if option_rewrap {
+            format!("Some({cur})")
         } else {
             cur
         }
@@ -6520,6 +6636,73 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn emit_default_val(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Bool => "false".into(),
+            Ty::Int | Ty::Nat => "0".into(),
+            Ty::Str => "\"\"".into(),
+            Ty::Option(_) => "None".into(),
+            Ty::Set(_) => "{}".into(),
+            Ty::Seq(_) => "[]".into(),
+            Ty::Map(k, v) => {
+                let dv = self.emit_default_val(v);
+                if k.is_finite_type(self.env) {
+                    format!("{{_dk -> {dv} for _dk: {}}}", k.render())
+                } else {
+                    format!("{{ let _ek: Set<{}> = {{}}; {{_dk -> {dv} for _dk in _ek}} }}", k.render())
+                }
+            }
+            Ty::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| self.emit_default_val(t)).collect();
+                format!("({})", parts.join(", "))
+            }
+            Ty::Range { lo, .. } => lo.clone(),
+            Ty::Struct(sn) => {
+                if let Some(sd) = self.env.structs.get(sn) {
+                    let fs: Vec<String> = sd
+                        .fields
+                        .iter()
+                        .map(|(k, ft)| format!("{}: {}", to_snake(k), self.emit_default_val(ft)))
+                        .collect();
+                    format!("{sn} {{ {} }}", fs.join(", "))
+                } else {
+                    "0".into()
+                }
+            }
+            Ty::TaggedEnum(tn) => {
+                if let Some(te) = self.env.tagged_enums.get(tn)
+                    && let Some(v) = te.variants.first()
+                {
+                    let ctor = self.env.format_ctor(tn, &v.ctor_name);
+                    if v.fields.is_empty() {
+                        ctor
+                    } else {
+                        let fs: Vec<String> = v
+                            .fields
+                            .iter()
+                            .map(|(k, ft)| format!("{}: {}", to_snake(k), self.emit_default_val(ft)))
+                            .collect();
+                        format!("{ctor} {{ {} }}", fs.join(", "))
+                    }
+                } else {
+                    "0".into()
+                }
+            }
+            Ty::Sum(sn) => {
+                if let Some(sd) = self.env.sums.get(sn)
+                    && let Some((ctor, vt)) = sd.variants.first()
+                {
+                    let fq = self.env.format_ctor(sn, ctor);
+                    format!("{fq} {{ val: {} }}", self.emit_default_val(vt))
+                } else {
+                    "0".into()
+                }
+            }
+            _ if ty.is_finite_type(self.env) => format!("choose _d: {} {{ false }}", ty.render()),
+            _ => "0".into(),
+        }
+    }
+
     fn guess_expr_ty(&self, expr: &Expr, scope: &Scope) -> Option<Ty> {
         match &expr.kind {
             ExprKind::Bool(_) => Some(Ty::Bool),
@@ -6696,10 +6879,28 @@ impl<'a> Emitter<'a> {
                 {
                     return Some(Ty::Set(Box::new(Ty::Option(et))));
                 }
-                self.guess_expr_ty(a, scope).or_else(|| self.guess_expr_ty(b, scope))
+                let at = self.guess_expr_ty(a, scope);
+                let bt = self.guess_expr_ty(b, scope);
+                if let (Some(Ty::Set(le)), Some(Ty::Set(re))) = (&at, &bt)
+                    && le != re
+                    && let Some((sn, _)) = self.env.sums.iter().find(|(sn, _)| {
+                        (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
+                            || self.env.find_sum_variant(sn, le).is_some())
+                            && (matches!(re.as_ref(), Ty::Sum(s) if s == *sn)
+                                || self.env.find_sum_variant(sn, re).is_some())
+                    })
+                {
+                    return Some(Ty::Set(Box::new(Ty::Sum(sn.clone()))));
+                }
+                at.or(bt)
             }
             ExprKind::Infix(InfixOp::SetMinus | InfixOp::Cap, a, b) => {
-                self.guess_expr_ty(a, scope).or_else(|| self.guess_expr_ty(b, scope))
+                let at = self.guess_expr_ty(a, scope);
+                if matches!(at, Some(Ty::Set(_))) {
+                    at
+                } else {
+                    self.guess_expr_ty(b, scope).or(at)
+                }
             }
             ExprKind::FieldAccess(base, field) => {
                 match self.guess_expr_ty(base, scope) {
@@ -6737,6 +6938,26 @@ impl<'a> Emitter<'a> {
                             }
                         }
                     }
+                    Some(Ty::Option(inner)) => {
+                        if let Ty::Struct(stn) = inner.as_ref()
+                            && let Some(sd) = self.env.structs.get(stn)
+                            && let Some((_, ft)) = sd.fields.iter().find(|(k, _)| k == field)
+                        {
+                            return Some(ft.clone());
+                        }
+                        if let Ty::TaggedEnum(tn) = inner.as_ref()
+                            && let Some(te) = self.env.tagged_enums.get(tn)
+                        {
+                            if field == &te.tag_field {
+                                return Some(Ty::Str);
+                            }
+                            for v in &te.variants {
+                                if let Some((_, ft)) = v.fields.iter().find(|(k, _)| k == field) {
+                                    return Some(ft.clone());
+                                }
+                            }
+                        }
+                    }
                     Some(Ty::TaggedEnum(tn)) => {
                         if let Some(te) = self.env.tagged_enums.get(&tn) {
                             if field == &te.tag_field {
@@ -6764,6 +6985,25 @@ impl<'a> Emitter<'a> {
             ExprKind::Prefix(PrefixOp::Powerset, inner) => {
                 let inner_ty = self.guess_expr_ty(inner, scope).unwrap_or(Ty::Set(Box::new(Ty::Int)));
                 Some(Ty::Set(Box::new(inner_ty)))
+            }
+            ExprKind::Prefix(PrefixOp::Union, inner) => {
+                if let ExprKind::SetMap { expr: body, .. } = &inner.kind
+                    && let ExprKind::FuncSet { domain, codomain } = &body.kind
+                    && matches!(
+                        &domain.kind,
+                        ExprKind::Infix(InfixOp::Range, lo, _) if matches!(lo.kind, ExprKind::Int(1))
+                    )
+                {
+                    let elem = match self.guess_expr_ty(codomain, scope) {
+                        Some(Ty::Set(e)) => *e,
+                        _ => Ty::Int,
+                    };
+                    return Some(Ty::Set(Box::new(Ty::Seq(Box::new(elem)))));
+                }
+                match self.guess_expr_ty(inner, scope) {
+                    Some(Ty::Set(inner_set)) => Some(*inner_set),
+                    _ => None,
+                }
             }
             ExprKind::Infix(InfixOp::CartProd, a, b) => {
                 let mut factors = Vec::new();
@@ -7010,7 +7250,9 @@ impl<'a> Emitter<'a> {
         }
 
         // Deadlock.
-        if let Some(false) = self.cfg.check_deadlock {
+        if matches!(self.cfg.check_deadlock, Some(false))
+            || !self.forbidden_action_constraint_ops().is_empty()
+        {
             out.push_str("    deadlock = false;\n");
         }
 

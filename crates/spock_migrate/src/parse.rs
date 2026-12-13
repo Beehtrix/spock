@@ -210,6 +210,24 @@ fn expand_aliased_instances_rec(
         for (lhs, rhs) in &inst.substitutions {
             sub_map.insert(lhs.clone(), rhs.clone());
         }
+        // Also resolve aliased references to constants/variables of the instanced module
+        // (e.g. `N!NoBlock` in MCNano where `NoBlock` is a CONSTANT of `Nano.tla`)!
+        if let Some(alias) = &inst.alias {
+            for c in &sub.constants {
+                let target = match sub_map.get(&c.name) {
+                    Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
+                    _ => c.name.clone(),
+                };
+                alias_renames.insert((alias.clone(), c.name.clone()), target);
+            }
+            for v in &sub.variables {
+                let target = match sub_map.get(v) {
+                    Some(Expr { kind: ExprKind::Ident(n), .. }) => n.clone(),
+                    _ => v.clone(),
+                };
+                alias_renames.insert((alias.clone(), v.clone()), target);
+            }
+        }
 
         // Map internal operator definitions of the instanced module to `{alias}_{name}` (or
         // unprefixed `{name}` for unaliased `INSTANCE Mod WITH ...`), unless explicitly substituted
@@ -269,8 +287,8 @@ fn expand_aliased_instances_rec(
     // `LET f[x \in S] == ... f[y] ...` definitions into top-level recursive functions, and inline
     // non-recursive parameterized `LET F(x, y) == body IN tail` definitions.
     inline_higher_order_ops(merged);
-    hoist_recursive_let_funcs(merged);
     inline_let_op_defs(merged);
+    hoist_recursive_let_funcs(merged);
 }
 
 /// Inline non-recursive operator calls whose arguments contain primed expressions (e.g.
@@ -637,6 +655,10 @@ pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
         let outer_params: Vec<String> = d.params.iter().map(|p| p.name.clone()).collect();
         d.body = hoist_rec_let_in_expr(&d.body, &d.name, &outer_params, &mut used_names, &mut hoisted);
     }
+    for (ai, a) in module.assumes.iter_mut().enumerate() {
+        let pname = format!("assume_{}", ai + 1);
+        a.expr = hoist_rec_let_in_expr(&a.expr, &pname, &[], &mut used_names, &mut hoisted);
+    }
     if !hoisted.is_empty() {
         let mut existing = std::mem::take(&mut module.defs);
         hoisted.append(&mut existing);
@@ -770,7 +792,14 @@ fn hoist_rec_let_in_expr(
                 remaining_defs.push(nd);
             }
         }
-        let mut new_body = hoist_rec_let_in_expr(body, parent_name, outer_params, used_names, hoisted);
+        let mut body_outer = outer_params.to_vec();
+        for rd in &remaining_defs {
+            if rd.params.is_empty() && !body_outer.iter().any(|x| x == &rd.name) {
+                body_outer.push(rd.name.clone());
+            }
+        }
+        let mut new_body =
+            hoist_rec_let_in_expr(body, parent_name, &body_outer, used_names, hoisted);
         for (old_f, new_f, cap) in &rewrites {
             new_body = rewrite_func_apply_to_call(&new_body, old_f, new_f, cap);
         }
@@ -781,6 +810,36 @@ fn hoist_rec_let_in_expr(
             return new_body;
         }
         return Expr::new(ExprKind::Let { defs: remaining_defs, body: Box::new(new_body) }, sp);
+    }
+    if let ExprKind::Quant { kind, bounds, body } = &expr.kind {
+        let new_bounds: Vec<QuantBound> = bounds
+            .iter()
+            .map(|b| QuantBound {
+                pats: b.pats.clone(),
+                domain: hoist_rec_let_in_expr(
+                    &b.domain,
+                    parent_name,
+                    outer_params,
+                    used_names,
+                    hoisted,
+                ),
+            })
+            .collect();
+        let mut inner_params = outer_params.to_vec();
+        for b in bounds {
+            for p in &b.pats {
+                for n in p.names() {
+                    if !inner_params.iter().any(|x| x == n) {
+                        inner_params.push(n.to_string());
+                    }
+                }
+            }
+        }
+        let new_body = hoist_rec_let_in_expr(body, parent_name, &inner_params, used_names, hoisted);
+        return Expr::new(
+            ExprKind::Quant { kind: *kind, bounds: new_bounds, body: Box::new(new_body) },
+            sp,
+        );
     }
     map_expr_children_mut(expr, &mut |c| {
         hoist_rec_let_in_expr(c, parent_name, outer_params, used_names, hoisted)
@@ -1097,158 +1156,38 @@ fn find_module_file(mod_name: &str, dir: &Path) -> Option<PathBuf> {
 
 fn rewrite_alias_refs(expr: &Expr, renames: &HashMap<(String, String), String>) -> Expr {
     let sp = expr.span;
-    let kind = match &expr.kind {
-        ExprKind::ModuleRef { prefix, op } if prefix.len() == 1 => {
-            let alias = &prefix[0];
-            match &op.kind {
-                ExprKind::Ident(name) => {
-                    if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
-                        return Expr::new(ExprKind::Ident(prefixed.clone()), sp);
-                    }
+    if let ExprKind::ModuleRef { prefix, op } = &expr.kind
+        && prefix.len() == 1
+    {
+        let alias = &prefix[0];
+        match &op.kind {
+            ExprKind::Ident(name) => {
+                if let Some(prefixed) = renames.get(&(alias.clone(), name.clone())) {
+                    return Expr::new(ExprKind::Ident(prefixed.clone()), sp);
                 }
-                ExprKind::Apply { callee, args } => {
-                    if let ExprKind::Ident(name) = &callee.kind
-                        && let Some(prefixed) = renames.get(&(alias.clone(), name.clone()))
-                    {
-                        let new_args =
-                            args.iter().map(|a| rewrite_alias_refs(a, renames)).collect();
-                        return Expr::new(
-                            ExprKind::Apply {
-                                callee: Box::new(Expr::new(
-                                    ExprKind::Ident(prefixed.clone()),
-                                    callee.span,
-                                )),
-                                args: new_args,
-                            },
-                            sp,
-                        );
-                    }
+            }
+            ExprKind::Apply { callee, args } => {
+                if let ExprKind::Ident(name) = &callee.kind
+                    && let Some(prefixed) = renames.get(&(alias.clone(), name.clone()))
+                {
+                    let new_args =
+                        args.iter().map(|a| rewrite_alias_refs(a, renames)).collect();
+                    return Expr::new(
+                        ExprKind::Apply {
+                            callee: Box::new(Expr::new(
+                                ExprKind::Ident(prefixed.clone()),
+                                callee.span,
+                            )),
+                            args: new_args,
+                        },
+                        sp,
+                    );
                 }
-                _ => {}
             }
-            ExprKind::ModuleRef {
-                prefix: prefix.clone(),
-                op: Box::new(rewrite_alias_refs(op, renames)),
-            }
+            _ => {}
         }
-        ExprKind::Prefix(op, e) => ExprKind::Prefix(*op, Box::new(rewrite_alias_refs(e, renames))),
-        ExprKind::Postfix(op, e) => {
-            ExprKind::Postfix(*op, Box::new(rewrite_alias_refs(e, renames)))
-        }
-        ExprKind::Infix(op, a, b) => ExprKind::Infix(
-            op.clone(),
-            Box::new(rewrite_alias_refs(a, renames)),
-            Box::new(rewrite_alias_refs(b, renames)),
-        ),
-        ExprKind::ConjList(xs) => {
-            ExprKind::ConjList(xs.iter().map(|x| rewrite_alias_refs(x, renames)).collect())
-        }
-        ExprKind::DisjList(xs) => {
-            ExprKind::DisjList(xs.iter().map(|x| rewrite_alias_refs(x, renames)).collect())
-        }
-        ExprKind::Apply { callee, args } => ExprKind::Apply {
-            callee: Box::new(rewrite_alias_refs(callee, renames)),
-            args: args.iter().map(|a| rewrite_alias_refs(a, renames)).collect(),
-        },
-        ExprKind::Quant { kind, bounds, body } => ExprKind::Quant {
-            kind: *kind,
-            bounds: bounds
-                .iter()
-                .map(|b| QuantBound {
-                    pats: b.pats.clone(),
-                    domain: rewrite_alias_refs(&b.domain, renames),
-                })
-                .collect(),
-            body: Box::new(rewrite_alias_refs(body, renames)),
-        },
-        ExprKind::If { cond, then_br, else_br } => ExprKind::If {
-            cond: Box::new(rewrite_alias_refs(cond, renames)),
-            then_br: Box::new(rewrite_alias_refs(then_br, renames)),
-            else_br: Box::new(rewrite_alias_refs(else_br, renames)),
-        },
-        ExprKind::Case { arms, other } => ExprKind::Case {
-            arms: arms
-                .iter()
-                .map(|(g, v)| (rewrite_alias_refs(g, renames), rewrite_alias_refs(v, renames)))
-                .collect(),
-            other: other.as_deref().map(|o| Box::new(rewrite_alias_refs(o, renames))),
-        },
-        ExprKind::Let { defs, body } => ExprKind::Let {
-            defs: defs
-                .iter()
-                .map(|d| {
-                    let mut nd = d.clone();
-                    nd.body = rewrite_alias_refs(&d.body, renames);
-                    nd
-                })
-                .collect(),
-            body: Box::new(rewrite_alias_refs(body, renames)),
-        },
-        ExprKind::SetLit(xs) => {
-            ExprKind::SetLit(xs.iter().map(|x| rewrite_alias_refs(x, renames)).collect())
-        }
-        ExprKind::TupleLit(xs) => {
-            ExprKind::TupleLit(xs.iter().map(|x| rewrite_alias_refs(x, renames)).collect())
-        }
-        ExprKind::SetFilter { bound, filter } => ExprKind::SetFilter {
-            bound: Box::new(QuantBound {
-                pats: bound.pats.clone(),
-                domain: rewrite_alias_refs(&bound.domain, renames),
-            }),
-            filter: Box::new(rewrite_alias_refs(filter, renames)),
-        },
-        ExprKind::SetMap { expr: e, bounds } => ExprKind::SetMap {
-            expr: Box::new(rewrite_alias_refs(e, renames)),
-            bounds: bounds
-                .iter()
-                .map(|b| QuantBound {
-                    pats: b.pats.clone(),
-                    domain: rewrite_alias_refs(&b.domain, renames),
-                })
-                .collect(),
-        },
-        ExprKind::FuncLit { bounds, body } => ExprKind::FuncLit {
-            bounds: bounds
-                .iter()
-                .map(|b| QuantBound {
-                    pats: b.pats.clone(),
-                    domain: rewrite_alias_refs(&b.domain, renames),
-                })
-                .collect(),
-            body: Box::new(rewrite_alias_refs(body, renames)),
-        },
-        ExprKind::FuncApply { base, args } => ExprKind::FuncApply {
-            base: Box::new(rewrite_alias_refs(base, renames)),
-            args: args.iter().map(|a| rewrite_alias_refs(a, renames)).collect(),
-        },
-        ExprKind::RecordLit(fs) => ExprKind::RecordLit(
-            fs.iter().map(|(k, v)| (k.clone(), rewrite_alias_refs(v, renames))).collect(),
-        ),
-        ExprKind::FieldAccess(b, f) => {
-            ExprKind::FieldAccess(Box::new(rewrite_alias_refs(b, renames)), f.clone())
-        }
-        ExprKind::Except { base, updates } => ExprKind::Except {
-            base: Box::new(rewrite_alias_refs(base, renames)),
-            updates: updates
-                .iter()
-                .map(|u| ExceptUpdate {
-                    path: u
-                        .path
-                        .iter()
-                        .map(|s| match s {
-                            ExceptStep::Index(args) => ExceptStep::Index(
-                                args.iter().map(|a| rewrite_alias_refs(a, renames)).collect(),
-                            ),
-                            ExceptStep::Field(f) => ExceptStep::Field(f.clone()),
-                        })
-                        .collect(),
-                    value: rewrite_alias_refs(&u.value, renames),
-                })
-                .collect(),
-        },
-        other => other.clone(),
-    };
-    Expr::new(kind, sp)
+    }
+    map_expr_children(expr, &|c| rewrite_alias_refs(c, renames))
 }
 
 fn sanitize_custom_op_name(raw: &str) -> String {

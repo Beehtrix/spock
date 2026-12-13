@@ -486,18 +486,32 @@ fn subst_expr_inner(
         }
         ExprKind::Let { defs, body } => {
             let mut inner = bindings.clone();
+            let mut inner_frees = rhs_frees.clone();
             let new_defs = defs
                 .iter()
                 .map(|d| {
                     let mut nd = d.clone();
-                    nd.body = subst_expr_inner(&d.body, &inner, rhs_frees);
-                    inner.remove(&d.name);
+                    nd.body = subst_expr_inner(&d.body, &inner, &inner_frees);
+                    if inner_frees.contains(&d.name) {
+                        let mut fresh = format!("{}_", d.name);
+                        while inner_frees.contains(&fresh) || inner.contains_key(&fresh) {
+                            fresh.push('_');
+                        }
+                        inner.insert(
+                            d.name.clone(),
+                            Expr::new(ExprKind::Ident(fresh.clone()), d.span),
+                        );
+                        inner_frees.insert(fresh.clone());
+                        nd.name = fresh;
+                    } else {
+                        inner.remove(&d.name);
+                    }
                     nd
                 })
                 .collect();
             ExprKind::Let {
                 defs: new_defs,
-                body: Box::new(subst_expr_inner(body, &inner, rhs_frees)),
+                body: Box::new(subst_expr_inner(body, &inner, &inner_frees)),
             }
         }
         ExprKind::SetFilter { bound, filter } => {

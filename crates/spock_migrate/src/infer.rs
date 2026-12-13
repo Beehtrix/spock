@@ -361,11 +361,20 @@ struct Solver {
     /// Distinct `Ty::Struct(a)` vs `Ty::Struct(b)` pairs unified during inference (candidates
     /// for synthesizing a `TaggedEnum` when they share a string-literal tag field, e.g. EWD998PCal).
     struct_clashes: Vec<(String, String)>,
+    /// Value vs Set<Value> pairs unified during inference (e.g. `temp` in DijkstraMutex holding
+    /// both `Proc` and `Set<Proc>` -> synthesized `Ty::Sum`).
+    value_set_clashes: Vec<(Ty, Ty)>,
 }
 
 impl Solver {
     fn new() -> Self {
-        Self { next_var: 0, subst: HashMap::new(), pass: 0, struct_clashes: Vec::new() }
+        Self {
+            next_var: 0,
+            subst: HashMap::new(),
+            pass: 0,
+            struct_clashes: Vec::new(),
+            value_set_clashes: Vec::new(),
+        }
     }
 
     fn fresh(&mut self) -> Ty {
@@ -445,6 +454,14 @@ impl Solver {
             (Ty::Struct(a), Ty::Struct(b)) if a != b => {
                 self.struct_clashes.push((a.clone(), b.clone()));
                 Ty::Struct(a.clone())
+            }
+            (Ty::Atom(a), Ty::Set(inner)) | (Ty::Set(inner), Ty::Atom(a))
+                if matches!(self.resolve_head(inner), Ty::Atom(b) if b == *a) =>
+            {
+                let v = Ty::Atom(a.clone());
+                let s = Ty::Set(Box::new(v.clone()));
+                self.value_set_clashes.push((v.clone(), s));
+                v
             }
             (Ty::Struct(_), Ty::TaggedEnum(_)) => b.clone(),
             (Ty::Sum(_), _) => a.clone(),
@@ -678,6 +695,50 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         }
     }
 
+    // Also detect 1-field record sentinels unioned with a disjoint RecordSet in `TypeOK`
+    // (e.g. `top == [top |-> "top"]` in `s \in {top} \cup [id : {"l1"}, ctxt : {1, 2}, val : 1..2]`
+    // in LockHS / Stuttering.tla)!
+    for def in &module.defs {
+        if def.params.is_empty()
+            && let ExprKind::RecordLit(fs) = &def.body.kind
+            && fs.len() == 1
+            && matches!(fs[0].1.kind, ExprKind::Str(_))
+        {
+            let sf = &fs[0].0;
+            let is_disjoint_sentinel = module.defs.iter().any(|d| {
+                fn has_disjoint_cup(e: &Expr, op: &str, sf: &str) -> bool {
+                    match &e.kind {
+                        ExprKind::Infix(InfixOp::Cup, a, b) => {
+                            let is_op = |x: &Expr| {
+                                matches!(&x.kind, ExprKind::SetLit(xs) if xs.len() == 1 && matches!(&xs[0].kind, ExprKind::Ident(n) if n == op))
+                            };
+                            let is_disjoint_rec = |x: &Expr| {
+                                matches!(&x.kind, ExprKind::RecordSet(rfs) if !rfs.iter().any(|(k, _)| k == sf))
+                            };
+                            (is_op(a) && is_disjoint_rec(b))
+                                || (is_op(b) && is_disjoint_rec(a))
+                                || has_disjoint_cup(a, op, sf)
+                                || has_disjoint_cup(b, op, sf)
+                        }
+                        ExprKind::ConjList(xs) => xs.iter().any(|x| has_disjoint_cup(x, op, sf)),
+                        ExprKind::Infix(_, a, b) => {
+                            has_disjoint_cup(a, op, sf) || has_disjoint_cup(b, op, sf)
+                        }
+                        _ => false,
+                    }
+                }
+                has_disjoint_cup(&d.body, &def.name, sf)
+            });
+            if is_disjoint_sentinel {
+                let base_ty = solver.fresh();
+                env.sentinels.insert(
+                    def.name.clone(),
+                    SentinelInfo { tla_name: def.name.clone(), base_ty },
+                );
+            }
+        }
+    }
+
     // 3. Classify `.cfg` constants (atom types vs scalar/set constants).
     classify_constants(module, cfg, &defs_by_name, &mut env, &mut solver);
 
@@ -744,7 +805,15 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     for def in &module.defs {
         let params: Vec<(String, Ty)> =
             def.params.iter().map(|p| (p.name.clone(), solver.fresh())).collect();
-        let ret = if is_type_invariant_name(&def.name) { Ty::Bool } else { solver.fresh() };
+        let ret = if is_type_invariant_name(&def.name) {
+            Ty::Bool
+        } else if def.params.is_empty()
+            && let Some(st) = env.set_def_types.get(&def.name)
+        {
+            Ty::Set(Box::new(st.clone()))
+        } else {
+            solver.fresh()
+        };
         op_raw_sigs.insert(def.name.clone(), (params, ret));
     }
 
@@ -756,7 +825,7 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
     for pass in 0..4 {
         solver.pass = pass;
         for def in &module.defs {
-            if env.set_def_types.contains_key(&def.name) {
+            if env.set_def_types.contains_key(&def.name) || env.sentinels.contains_key(&def.name) {
                 continue;
             }
             if is_type_invariant_name(&def.name) {
@@ -807,10 +876,20 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
         // `mtype`) were unified (e.g. `[type |-> "tok", q |-> 0, color |-> "black"]` &
         // `[type |-> "pl"]` in EWD998PCal), synthesize a `Ty::TaggedEnum` and re-infer cleanly!
         let mut reset_needed = false;
+        let mut synthesized_sums: Vec<(Ty, Ty, String)> = Vec::new();
         if pass == 0 && !solver.struct_clashes.is_empty() {
             let clashes = std::mem::take(&mut solver.struct_clashes);
             if synthesize_tagged_enums_from_clashes(module, &clashes, &mut env) {
                 reset_needed = true;
+            }
+        }
+        if pass == 0 && !solver.value_set_clashes.is_empty() {
+            let vclashes = std::mem::take(&mut solver.value_set_clashes);
+            for (vty, sty) in vclashes {
+                if let Ty::Sum(sname) = find_or_create_sum_type(&vty, &sty, "TempVal", &mut env) {
+                    synthesized_sums.push((vty, sty, sname));
+                    reset_needed = true;
+                }
             }
         }
         // Detect polymorphic struct ops after passes 0 and 1 (fixed point: e.g. pass 0 finds
@@ -831,8 +910,47 @@ pub fn infer_module(module: &TlaModule, cfg: &TlcConfig) -> TypeEnv {
             }
         }
         if reset_needed {
+            // Snapshot pass-0 resolved var types before resetting `solver.subst` so we can spot
+            // vars whose pass-0 type collided on a synthesized value-vs-Set<value> sum (e.g. `temp`)!
+            let pre_reset_vars: HashMap<String, Ty> = env
+                .vars
+                .iter()
+                .map(|(k, v)| (k.clone(), solver.resolve(v)))
+                .collect();
             env.vars = saved_vars.clone();
             solver.subst = saved_subst.clone();
+            // If a new struct sentinel was synthesized (e.g. `top == [top |-> "top"]` for
+            // `S` in LockHS), refresh any `env.vars` holding `Ty::Struct(base_sn)` (or a
+            // removed sentinel struct!) to a fresh var so pass 1 upgrades `s` -> `Option<S>`.
+            let sent_bases: Vec<Ty> =
+                env.sentinels.values().map(|si| si.base_ty.clone()).collect();
+            for (vname, vty) in env.vars.iter_mut() {
+                let resolved = solver.resolve(vty);
+                let removed_struct = matches!(&resolved, Ty::Struct(sn) if !env.structs.contains_key(sn));
+                if sent_bases.contains(&resolved) || removed_struct {
+                    *vty = solver.fresh();
+                }
+                // Upgrade state variables involved in a synthesized value-vs-Set<value> sum
+                // (e.g. `temp: Map<Proc, Option<TempVal>>` in DijkstraMutex)!
+                if let Some(pre) = pre_reset_vars.get(vname) {
+                    for (vt, st, sname) in &synthesized_sums {
+                        match pre {
+                            Ty::Map(k, mv)
+                                if matches!(mv.as_ref(), Ty::Option(inn) if inn.as_ref() == vt || inn.as_ref() == st) =>
+                            {
+                                *vty = Ty::Map(
+                                    k.clone(),
+                                    Box::new(Ty::Option(Box::new(Ty::Sum(sname.clone())))),
+                                );
+                            }
+                            Ty::Option(inn) if inn.as_ref() == vt || inn.as_ref() == st => {
+                                *vty = Ty::Option(Box::new(Ty::Sum(sname.clone())));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             for def in &module.defs {
                 if !is_type_invariant_name(&def.name) && !env.set_def_types.contains_key(&def.name) {
                     let params: Vec<(String, Ty)> =
@@ -1159,6 +1277,19 @@ fn classify_constants(
                 handled.insert(a.name.clone());
             }
             AssignKind::Override(target) => {
+                // Stateful operator override in `.cfg` (`Init <- MCInit`, `Next <- MCNext`) where
+                // LHS is a defined operator and RHS references state variables: do not emit as `const`!
+                if !module.constants.iter().any(|c| c.name == a.name)
+                    && defs_by_name.contains_key(&a.name)
+                    && let Some(tdef) = defs_by_name.get(target)
+                {
+                    let mut trefs = HashSet::new();
+                    crate::action::free_idents(&tdef.body, &mut trefs);
+                    if trefs.iter().any(|r| module.variables.contains(r)) {
+                        handled.insert(a.name.clone());
+                        continue;
+                    }
+                }
                 // Inspect the target definition in MC wrapper!
                 if let Some(def) = defs_by_name.get(target) {
                     if !def.params.is_empty() {
@@ -1898,6 +2029,24 @@ fn type_from_set_expr(
         // `Value \cup {None}` -> `Option<Value>`!
         // `Ballot \cup {-1}` -> `-1..=MAX_BALLOT`!
         ExprKind::Infix(InfixOp::Cup, lhs, rhs) => {
+            // Pure string-set union (`{"SYN", "SYN,ACK", ...} \cup {"ACKofFIN"}` in MCtcp):
+            // synthesize ONE unified enum rather than splitting into Enum + Str!
+            if let Some(strs) = extract_string_set(expr, defs)
+                && strs.len() >= 2
+            {
+                let key_set: BTreeSet<&str> = strs.iter().map(String::as_str).collect();
+                for (ename, edef) in &env.enums {
+                    let existing: BTreeSet<&str> =
+                        edef.variants.iter().map(|(s, _)| s.as_str()).collect();
+                    if existing == key_set || key_set.is_subset(&existing) {
+                        return Ty::Enum(ename.clone());
+                    }
+                }
+                let ename = to_pascal(hint_name);
+                let variants = strs.into_iter().map(|s| (s.clone(), to_variant_name(&s))).collect();
+                env.enums.insert(ename.clone(), EnumDef { name: ename.clone(), variants });
+                return Ty::Enum(ename);
+            }
             if let Some(opt) = try_option_cup(lhs, rhs, defs, env, solver) {
                 return opt;
             }
@@ -1928,6 +2077,8 @@ fn type_from_set_expr(
                 (Ty::Int | Ty::Nat, Ty::Range { .. } | Ty::Int | Ty::Nat)
                 | (Ty::Range { .. }, Ty::Int | Ty::Nat) => return Ty::Int,
                 (Ty::Range { .. }, Ty::Range { .. }) if lt != rt => return Ty::Int,
+                (Ty::Sum(sn), other) if env.find_sum_variant(sn, other).is_some() => return lt,
+                (other, Ty::Sum(sn)) if env.find_sum_variant(sn, other).is_some() => return rt,
                 _ => {}
             }
             let is_heterogeneous_pair = |a: &Ty, b: &Ty| -> bool {
@@ -2145,13 +2296,22 @@ fn try_option_cup(
         let mut sentinel_name: Option<String> = None;
         let mut non_sentinels: Vec<&Expr> = Vec::new();
         for it in items {
-            if let ExprKind::Ident(sname) = &it.kind
-                && env.sentinels.contains_key(sname)
-            {
-                sentinel_name = Some(sname.clone());
-            } else {
-                non_sentinels.push(it);
+            if let ExprKind::Ident(sname) = &it.kind {
+                if env.sentinels.contains_key(sname) {
+                    sentinel_name = Some(sname.clone());
+                    continue;
+                }
+                // Follow 0-arg sentinel alias defs (e.g. `N_NoBlock == NoBlockVal` in MCNano)!
+                if let Some(d) = defs.get(sname.as_str())
+                    && d.params.is_empty()
+                    && let ExprKind::Ident(inner) = &d.body.kind
+                    && env.sentinels.contains_key(inner)
+                {
+                    sentinel_name = Some(inner.clone());
+                    continue;
+                }
             }
+            non_sentinels.push(it);
         }
         if let Some(sname) = sentinel_name {
             let mut inner = type_from_set_expr(base, &sname, defs, env, solver);
@@ -2317,8 +2477,8 @@ fn infer_expr(
             if let Some(t) = env.vars.get(name) {
                 return t.clone();
             }
-            if let Some(si) = env.sentinels.get(name) {
-                return Ty::Option(Box::new(si.base_ty.clone()));
+            if env.sentinels.contains_key(name) {
+                return Ty::Option(Box::new(solver.fresh()));
             }
             if let Some(at) = env.atom_members.get(name) {
                 return Ty::Atom(at.clone());
@@ -2484,6 +2644,20 @@ fn infer_expr(
                     solver.unify(&rt, &lu)
                 }
                 InfixOp::SubsetEq | InfixOp::Cup | InfixOp::Cap => {
+                    if matches!(op, InfixOp::Cup) {
+                        let lr = solver.resolve(&lt);
+                        let rr = solver.resolve(&rt);
+                        if let (Ty::Set(le), Ty::Set(re)) = (&lr, &rr)
+                            && let Some((sn, _)) = env.sums.iter().find(|(sn, _)| {
+                                (matches!(le.as_ref(), Ty::Sum(s) if s == *sn)
+                                    || env.find_sum_variant(sn, le).is_some())
+                                    && (matches!(re.as_ref(), Ty::Sum(s) if s == *sn)
+                                        || env.find_sum_variant(sn, re).is_some())
+                            })
+                        {
+                            return Ty::Set(Box::new(Ty::Sum(sn.clone())));
+                        }
+                    }
                     let elem = solver.fresh();
                     let s = Ty::Set(Box::new(elem));
                     let u = solver.unify(&lt, &s);
@@ -4461,6 +4635,7 @@ fn find_atom_unions(expr: &Expr, env: &TypeEnv, out: &mut Vec<(String, String)>)
 pub fn split_conjuncts(expr: &Expr) -> Vec<&Expr> {
     match &expr.kind {
         ExprKind::ConjList(xs) => xs.iter().flat_map(|e| split_conjuncts(e)).collect(),
+        ExprKind::DisjList(xs) if xs.len() == 1 => split_conjuncts(&xs[0]),
         ExprKind::Infix(InfixOp::And, a, b) => {
             let mut v = split_conjuncts(a);
             v.extend(split_conjuncts(b));
@@ -5314,6 +5489,48 @@ fn synthesize_tagged_enums_from_clashes(
             }
         }
         let Some(tag_field) = chosen_tag else {
+            // If two clashed structs do NOT share a tag field, check if one of them is a 1-field
+            // singleton sentinel record from a 0-arg op (e.g. `top == [top |-> "top"]` in
+            // Stuttering / LockHS unified with `S == [id, ctxt, val]`): promote it to `Option<S>`!
+            if comp.len() == 2 {
+                let s0 = &comp[0];
+                let s1 = &comp[1];
+                let find_sentinel_pair = |sent_sn: &str, base_sn: &str| -> Option<String> {
+                    let ssd = env.structs.get(sent_sn)?;
+                    let bsd = env.structs.get(base_sn)?;
+                    if ssd.fields.len() != 1 {
+                        return None;
+                    }
+                    let sf = &ssd.fields[0].0;
+                    if bsd.fields.iter().any(|(k, _)| k == sf) {
+                        return None;
+                    }
+                    // Find 0-arg def whose body is `[sf |-> "..."]`.
+                    module.defs.iter().find_map(|d| {
+                        if d.params.is_empty()
+                            && let ExprKind::RecordLit(fs) = &d.body.kind
+                            && fs.len() == 1
+                            && fs[0].0 == *sf
+                            && matches!(fs[0].1.kind, ExprKind::Str(_))
+                        {
+                            Some(d.name.clone())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let pair = find_sentinel_pair(s0, s1)
+                    .map(|op| (op, s0.clone(), s1.clone()))
+                    .or_else(|| find_sentinel_pair(s1, s0).map(|op| (op, s1.clone(), s0.clone())));
+                if let Some((sentinel_op, sent_sn, base_sn)) = pair {
+                    env.sentinels.insert(
+                        sentinel_op.clone(),
+                        SentinelInfo { tla_name: sentinel_op, base_ty: Ty::Struct(base_sn) },
+                    );
+                    env.structs.remove(&sent_sn);
+                    synthesized = true;
+                }
+            }
             continue;
         };
         let mut variants: Vec<TaggedVariant> = Vec::new();
