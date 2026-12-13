@@ -22,6 +22,7 @@ import TypedTLA.COI
 import TypedTLA.POR
 import TypedTLA.Float
 import TypedTLA.Rational
+import TypedTLA.Ghost
 
 /-!
 # Typed Temporal Logic of Actions — Lean 4 Mechanization
@@ -205,3 +206,11 @@ axiom usage across every main theorem to confirm zero `sorryAx` and zero custom 
 #print axioms TypedTLA.smallRat_roundtrip
 #print axioms TypedTLA.smallRat_inj
 #print axioms TypedTLA.smallRat_cross_mul_no_i64_overflow
+-- v0.16-v0.17: `#field` Ghost Fields & Non-Interference
+#print axioms TypedTLA.ghost_taint_expr_noninterf
+#print axioms TypedTLA.ghost_taint_check_sound
+#print axioms TypedTLA.ghost_erasure_safety_iff
+#print axioms TypedTLA.ghost_erasure_deadlock_iff
+#print axioms TypedTLA.ghost_erasure_ltl_iff
+#print axioms TypedTLA.ghost_erasure_fair_liveness_iff
+#print axioms TypedTLA.ghost_only_stutter_liveness_counterexample
