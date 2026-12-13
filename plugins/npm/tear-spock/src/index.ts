@@ -1,4 +1,11 @@
 export { findSpockBinary } from "./binary.js";
+export {
+  createDriveHandler,
+  hostToDriveDriver,
+  runDrive,
+  runHostDrive,
+  stripActionPrefix,
+} from "./drive.js";
 export { withSpock } from "./mbt.js";
 export {
   assertConforms,
@@ -17,19 +24,32 @@ export {
 } from "./trace.js";
 export type {
   CheckTraceOptions,
+  DriveCommand,
+  DriveDriver,
+  DriveHandlerOptions,
+  DriveHostOptions,
+  DriveResetContext,
+  DriveResponse,
+  DriveStdioOptions,
   FindBinaryOptions,
   MappedAction,
   SpockLocation,
   SpockRecorder,
   SpockStep,
   TearFailurePayload,
+  TearHostCtxLike,
+  TearHostLike,
   TearTestLike,
   TearWorldLike,
   TraceArgs,
+  TraceCoverageSummary,
+  TraceDifference,
   TraceInput,
   TraceLine,
+  TraceMiss,
   TraceOutcome,
   TraceReport,
   TraceState,
+  TraceWhy,
   WithSpockOptions,
 } from "./types.js";

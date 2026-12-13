@@ -81,7 +81,9 @@ module Spock
         strict: false,
         partial: false,
         fields: true,
-        actions: true
+        actions: true,
+        daemon: nil,
+        socket: nil
       )
         if strict
           strict_input = { partial: partial, fields: fields, actions: actions }
@@ -111,6 +113,10 @@ module Spock
         cmd.push("--require-all-fields") if require_all_fields
         cmd.push("--require-fields", Array(require_fields).map(&:to_s).join(",")) unless Array(require_fields).empty?
         cmd.push("--max-stutters", max_stutters.to_s) unless max_stutters.nil?
+        daemon_mode = resolve_daemon_mode(daemon)
+        cmd.push("--daemon") if daemon_mode == true
+        cmd.push("--no-daemon") if daemon_mode == false
+        cmd.push("--socket", socket.to_s) unless socket.nil? || socket.to_s.empty?
         cmd.push("--json")
 
         stdout, stderr, status = run_subprocess(cmd, ndjson, timeout)
@@ -134,6 +140,16 @@ module Spock
         return trace.to_ndjson if trace.respond_to?(:to_ndjson)
 
         trace.to_s
+      end
+
+      def resolve_daemon_mode(daemon)
+        return daemon unless daemon.nil?
+
+        env = ENV["SPOCK_DAEMON"].to_s.strip.downcase
+        return true if %w[1 true yes on].include?(env)
+        return false if %w[0 false no off].include?(env)
+
+        nil
       end
 
       def run_subprocess(cmd, ndjson, timeout)

@@ -7,7 +7,7 @@
 
 %% Intentionally failing EUnit tests to showcase Spock's failure reports.
 %% Run with:
-%%   rebar3 eunit --module=failing_examples
+%%   rebar3 as failing eunit --module=failing_examples
 
 divergence_buggy_cancel_test() ->
     ?SPOCK(?SPEC, <<"conserved">>, fun() ->

@@ -16,7 +16,7 @@ Or in your `Gemfile`:
 
 ```ruby
 group :test do
-  gem "minitest-spock", "~> 0.15"
+  gem "minitest-spock", "~> 0.17"
 end
 ```
 

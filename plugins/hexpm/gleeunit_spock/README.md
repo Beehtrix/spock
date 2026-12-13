@@ -1,9 +1,11 @@
 # gleeunit_spock (Gleam)
 
-Dual-target (Erlang & JavaScript) Gleam Hex package bridging `gleeunit` and [`spock trace`](https://github.com/leostera/spock), backed by the shared pure-Erlang [`:spock`](../spock/) BEAM core on Erlang and a zero-dep Node FFI on JavaScript.
+Zero-dependency, dual-target (Erlang & JavaScript) Gleam Hex package bridging `gleeunit` with [`spock trace`](https://github.com/leostera/spock) and [`spock test` (`mode = drive`)](https://github.com/leostera/spock).
 
-- **One-line tests**: `use <- spock.expect("spec/stock_ledger.spock", model: "conserved")`.
-- **BEAM `:telemetry` built in**: on Erlang, `spock.emit_init` / `spock.emit_step` forward to `:telemetry` via the shared `spock` core (and capture `:telemetry` events from Erlang/Elixir deps too).
+- **One-line trace tests**: `use <- spock.expect("spec/stock_ledger.spock", model: "conserved")`.
+- **Model-driven `mode = drive` stdio helper**: `spock.drive(spock.Driver(reset: ..., step: ...))` works on both Erlang (OTP 27+) and JavaScript (Node).
+- **Optional `spockd` daemon control**: `spock.defaults() |> spock.with_daemon()` (`--daemon`) or `spock.without_daemon()` (`--no-daemon`).
+- **Optional BEAM `:telemetry` forwarding**: on Erlang, `spock.emit_init` / `spock.emit_step` / `spock.emit_observe` forward to `:telemetry` when loaded without requiring `:telemetry` as a dependency.
 - **Strict coverage by default**: `require_all_actions: True`, `require_all_fields: True`, and `max_stutters: Some(0)` are on by default (opt out with `spock.defaults() |> spock.partial()`).
 
 ## Install
@@ -12,11 +14,11 @@ Dual-target (Erlang & JavaScript) Gleam Hex package bridging `gleeunit` and [`sp
 gleam add --dev gleeunit_spock
 ```
 
-Requires the `spock` CLI on `PATH`, via `SPOCK_BIN`, or `spock.with_spock_bin`.
+Requires the `spock` CLI on `PATH`, via `SPOCK_BIN`, or `spock.with_spock_bin` (and Erlang/OTP 27+ on the Erlang target for built-in `json`).
 
 ## Usage
 
-### 1. Emit observations from your module
+### 1. Emit observations from your module (`spock trace`)
 
 ```gleam
 import gleeunit_spock as spock
@@ -62,6 +64,36 @@ pub fn conforms_test() {
     |> ledger.reserve()
     |> ledger.cancel()
   Nil
+}
+```
+
+### 3. Model-driven testing (`spock test` with `mode = drive`)
+
+```gleam
+import gleam/list
+import gleam/result
+import gleeunit_spock as spock
+import ledger
+
+pub fn main() -> Nil {
+  let buggy = list.contains(spock.cli_args(), "--buggy")
+  spock.drive(spock.Driver(
+    reset: fn(_ctx) {
+      let l = ledger.new(2)
+      Ok(#(l, ledger.snapshot(l)))
+    },
+    step: fn(l, action, _args) {
+      let next = case action {
+        "reserve" -> Ok(ledger.reserve(l))
+        "cancel" -> Ok(case buggy {
+          True -> ledger.cancel_buggy(l)
+          False -> ledger.cancel(l)
+        })
+        other -> Error("unknown action: " <> other)
+      }
+      result.map(next, fn(n) { #(n, ledger.snapshot(n)) })
+    },
+  ))
 }
 ```
 

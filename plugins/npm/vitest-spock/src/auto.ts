@@ -45,6 +45,7 @@ export type AutoVerifyConsoleOptions = Readonly<{
 export function autoVerifyConsole(options: AutoVerifyConsoleOptions): void {
   const tracker = createCoverageTracker();
   let active: ConsoleCapture | undefined;
+  let sawAnyTrace = false;
 
   beforeEach(() => {
     active = captureConsole({
@@ -62,6 +63,7 @@ export function autoVerifyConsole(options: AutoVerifyConsoleOptions): void {
     const lines = cap.trace.lines();
     if (lines.length === 0) return;
 
+    sawAnyTrace = true;
     const report = await checkTrace(cap.trace, options.spec, {
       model: options.model,
       timeoutMs: options.timeoutMs,
@@ -75,7 +77,7 @@ export function autoVerifyConsole(options: AutoVerifyConsoleOptions): void {
 
   afterAll(() => {
     const snap = tracker.snapshot();
-    if (options.requireAnyTrace && snap.traces === 0) {
+    if (options.requireAnyTrace && !sawAnyTrace) {
       throw new Error(
         `vitest-spock autoVerifyConsole: zero tests emitted trace events for ${options.spec}`,
       );

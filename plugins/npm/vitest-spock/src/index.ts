@@ -24,6 +24,14 @@ export {
   evaluateCoverage,
   extractTraceCoverage,
 } from "./coverage.js";
+export {
+  createDriveDispatcher,
+  stripActionQualifier,
+  type DriveActionHandler,
+  type DriveDispatchResult,
+  type DriveResetContext,
+  type DriveSpec,
+} from "./drive.js";
 export { formatConformanceFailure } from "./format.js";
 export {
   checkTrace,

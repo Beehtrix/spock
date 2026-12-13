@@ -25,6 +25,10 @@ public struct ExpectOptions: Sendable {
     public var requireFields: [String]
     public var maxStutters: Int?
     public var coverage: CoverageTracker?
+    /// Controls `spockd` daemon usage: `true` passes `--daemon`, `false` passes `--no-daemon`, `nil` uses CLI default.
+    public var daemon: Bool?
+    /// Optional `spockd` Unix domain socket path (`--socket <PATH>`).
+    public var socket: String?
 
     public init(
         model: String? = nil,
@@ -38,7 +42,9 @@ public struct ExpectOptions: Sendable {
         requireActions: [String] = [],
         requireFields: [String] = [],
         maxStutters: Int? = nil,
-        coverage: CoverageTracker? = nil
+        coverage: CoverageTracker? = nil,
+        daemon: Bool? = nil,
+        socket: String? = nil
     ) {
         self.model = model
         self.root = root
@@ -52,6 +58,8 @@ public struct ExpectOptions: Sendable {
         self.requireFields = requireFields
         self.maxStutters = maxStutters
         self.coverage = coverage
+        self.daemon = daemon
+        self.socket = socket
     }
 
     /// Resolves this high-level configuration into concrete `Options` passed to `spock trace`.
@@ -77,7 +85,9 @@ public struct ExpectOptions: Sendable {
             requireAllFields: requireAllFields,
             requireFields: requireFields,
             maxStutters: resolvedMaxStutters,
-            coverage: coverage
+            coverage: coverage,
+            daemon: daemon,
+            socket: socket
         )
     }
 }
@@ -127,7 +137,9 @@ public final class SpockRecorder: @unchecked Sendable {
         root: String? = nil,
         spockBin: String? = nil,
         maxStates: Int? = nil,
-        timeoutSeconds: TimeInterval = 30
+        timeoutSeconds: TimeInterval = 30,
+        daemon: Bool? = nil,
+        socket: String? = nil
     ) {
         var opts = ExpectOptions(
             model: model,
@@ -140,7 +152,9 @@ public final class SpockRecorder: @unchecked Sendable {
             requireActions: requireActions,
             requireFields: requireFields,
             maxStutters: maxStutters,
-            coverage: coverage
+            coverage: coverage,
+            daemon: daemon,
+            socket: socket
         )
         var encodeErr: (any Error)?
         if fields {

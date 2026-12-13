@@ -62,10 +62,7 @@ final class XCTestSpockTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("examples/stock_ledger.spock")
+            .appendingPathComponent("examples/stock_ledger/spec/stock_ledger.spock")
             .path
     }
 
@@ -338,5 +335,133 @@ final class XCTestSpockTests: XCTestCase {
         ) { error in
             XCTAssertTrue(error is SpockProtocolError)
         }
+    }
+
+    // MARK: - JSONValue Decodable, CoverageTracker 0-trace guard, daemon option, SpockDrive
+
+    func testJSONValueCodableRoundTrip() throws {
+        let raw = #"{"bTrue":true,"bFalse":false,"n":42,"d":1.5,"s":"hi","nilVal":null,"arr":[1,"a",true],"obj":{"k":0}}"#
+        let decoded = try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+        guard let obj = decoded.objectValue else {
+            return XCTFail("expected JSON object")
+        }
+        XCTAssertEqual(obj["bTrue"], .bool(true))
+        XCTAssertEqual(obj["bFalse"], .bool(false))
+        XCTAssertEqual(obj["bTrue"]?.boolValue, true)
+        XCTAssertEqual(obj["n"], .int(42))
+        XCTAssertEqual(obj["n"]?.intValue, 42)
+        XCTAssertEqual(obj["d"], .double(1.5))
+        XCTAssertEqual(obj["s"]?.stringValue, "hi")
+        XCTAssertEqual(obj["nilVal"], .null)
+        XCTAssertEqual(obj["arr"]?.arrayValue, [.int(1), .string("a"), .bool(true)])
+        XCTAssertEqual(obj["obj"]?.objectValue?["k"]?.intValue, 0)
+
+        let reencoded = try JSONEncoder().encode(decoded)
+        let reparsed = try JSONDecoder().decode(JSONValue.self, from: reencoded)
+        XCTAssertEqual(reparsed, decoded)
+    }
+
+    func testCoverageTrackerFailsWhenZeroTracesRecorded() {
+        let tracker = CoverageTracker()
+        let result = tracker.check(CoverageRequirement(requireAllActions: true, requireAllFields: true))
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(result.message.contains("no matching traces"))
+
+        let explicitReq = tracker.check(CoverageRequirement(requireActions: ["reserve"]))
+        XCTAssertFalse(explicitReq.ok)
+        XCTAssertEqual(explicitReq.missingActions, ["reserve"])
+
+        let emptyReq = tracker.check(CoverageRequirement())
+        XCTAssertTrue(emptyReq.ok)
+    }
+
+    func testDaemonOptionPassedToSpockTrace() throws {
+        let trace = try Trace(initialState: WarehouseState(free: 2, held: 0))
+        try trace.step("reserve", state: WarehouseState(free: 1, held: 1))
+        try trace.step("cancel", state: WarehouseState(free: 2, held: 0))
+
+        let localReport = try SpockTrace.check(
+            trace,
+            spec: specPath,
+            options: Options(model: "conserved", daemon: false)
+        )
+        XCTAssertTrue(localReport.matches)
+    }
+
+    func testSpockDriveProtocolLoop() throws {
+        struct DriverState: Encodable {
+            let free: Int
+            let held: Int
+            let lastArg: String?
+        }
+
+        struct TestLedgerDriver: SpockDriver {
+            var free = 2
+            var held = 0
+            var seenContexts: [DriveResetContext] = []
+
+            mutating func reset(_ context: DriveResetContext) throws -> DriverState {
+                seenContexts.append(context)
+                free = 2
+                held = 0
+                return DriverState(free: free, held: held, lastArg: nil)
+            }
+
+            mutating func step(_ action: String, args: [JSONValue]) throws -> DriverState {
+                switch action {
+                case "reserve":
+                    free -= 1
+                    held += 1
+                    return DriverState(free: free, held: held, lastArg: args.first?.stringValue)
+                case "cancel":
+                    free += 1
+                    held -= 1
+                    return DriverState(free: free, held: held, lastArg: args.first?.stringValue)
+                default:
+                    throw SpockDriveError("unknown action: \(action)")
+                }
+            }
+        }
+
+        var driver = TestLedgerDriver()
+        let inputs = [
+            #"{"op":"reset","run":3,"seed":99,"faults":{"drop":true}}"#,
+            #"{"op":"step","action":"State::reserve","args":["w1"]}"#,
+            #"{"op":"step","action":"State::cancel","args":[]}"#,
+            #"{"op":"step","action":"State::bogus","args":[]}"#,
+            #"{"op":"unknown_op"}"#,
+            #"not-json"#,
+            #"{"op":"quit"}"#,
+            #"{"op":"step","action":"State::reserve","args":[]}"#,
+        ]
+        var idx = 0
+        var outputs: [String] = []
+
+        SpockDrive.serve(
+            driver: &driver,
+            readLine: {
+                guard idx < inputs.count else { return nil }
+                defer { idx += 1 }
+                return inputs[idx]
+            },
+            writeLine: { outputs.append($0) }
+        )
+
+        // Stops at quit (does not execute trailing step)
+        XCTAssertEqual(outputs.count, 6)
+        XCTAssertEqual(driver.seenContexts, [
+            DriveResetContext(run: 3, seed: 99, faults: .object(["drop": .bool(true)])),
+        ])
+
+        let decodedOutputs = try outputs.map { try JSONDecoder().decode(JSONValue.self, from: Data($0.utf8)) }
+        XCTAssertEqual(decodedOutputs[0], .object(["state": .object(["free": .int(2), "held": .int(0)])]))
+        XCTAssertEqual(
+            decodedOutputs[1],
+            .object(["state": .object(["free": .int(1), "held": .int(1), "lastArg": .string("w1")])])
+        )
+        XCTAssertEqual(decodedOutputs[2], .object(["state": .object(["free": .int(2), "held": .int(0)])]))
+        XCTAssertEqual(decodedOutputs[3], .object(["error": .string("unknown action: bogus")]))
+        XCTAssertEqual(decodedOutputs[4], .object(["error": .string("unknown op: unknown_op")]))
+        XCTAssertTrue(decodedOutputs[5].objectValue?["error"]?.stringValue?.contains("invalid JSON") == true)
     }
 }

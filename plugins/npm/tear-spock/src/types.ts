@@ -25,18 +25,58 @@ export type SpockLocation = Readonly<{
 
 /** A single state step in a `spock` JSON trace or matched behavior. */
 export type SpockStep = Readonly<{
+  line?: number | null | undefined;
   action: string | null;
   args: readonly unknown[];
   state: Readonly<Record<string, unknown>>;
 }>;
 
+/** A single field/path mismatch in a `differs` miss. */
+export type TraceDifference = Readonly<{
+  path: string;
+  seen: unknown;
+  spec: unknown;
+}>;
+
+/** Why a step failed to match from a reachable state. */
+export type TraceWhy =
+  | Readonly<{ kind: "not_enabled" }>
+  | Readonly<{ kind: "arguments"; arguments: readonly (readonly unknown[])[] }>
+  | Readonly<{
+      kind: "differs";
+      step: SpockStep | null;
+      differences: readonly TraceDifference[];
+    }>;
+
+/** One reachable-state failure explanation when a trace diverges. */
+export type TraceMiss = Readonly<{
+  from: SpockStep | null;
+  why: TraceWhy;
+}>;
+
+/** Coverage summary emitted by `spock trace --json`. */
+export type TraceCoverageSummary = Readonly<{
+  actions: readonly string[];
+  leaf_actions: readonly string[];
+  missing_actions: readonly string[];
+  observed_fields: readonly string[];
+  spec_fields: readonly string[];
+  missing_fields: readonly string[];
+  stutters: number;
+}>;
+
 /** Outcome union emitted by `spock trace --json` (version 1). */
 export type TraceOutcome =
   | Readonly<{ kind: "matches" }>
-  | Readonly<{ kind: "diverges"; line: number }>
+  | Readonly<{ kind: "diverges"; line: number; misses?: readonly TraceMiss[] | undefined }>
   | Readonly<{ kind: "invariant"; name: string; line: number }>
   | Readonly<{ kind: "step_property"; name: string; line: number }>
-  | Readonly<{ kind: "coverage"; line?: number | null | undefined; message?: string | undefined }>
+  | Readonly<{
+      kind: "coverage";
+      line?: number | null | undefined;
+      message?: string | undefined;
+      errors?: readonly string[] | undefined;
+    }>
   | Readonly<{
       kind: "error";
       message: string;
@@ -57,6 +97,7 @@ export type TraceReport = Readonly<{
   generated: number;
   seconds: number;
   behavior: readonly SpockStep[];
+  coverage?: TraceCoverageSummary | undefined;
 }>;
 
 /** Input accepted by `checkTrace` / `assertConforms`. */
@@ -114,6 +155,25 @@ export type CheckTraceOptions = Readonly<{
   spockBin?: string | undefined;
   /** Per-invocation timeout in milliseconds. Defaults to `15_000`. */
   timeoutMs?: number | undefined;
+  /** Require every reachable leaf action to be exercised (`--require-all-actions`). */
+  requireAllActions?: boolean | undefined;
+  /** Require specific action names (`--require-actions`). */
+  requireActions?: readonly string[] | undefined;
+  /** Require every `State` field to be observed (`--require-all-fields`). */
+  requireAllFields?: boolean | undefined;
+  /** Require specific `State` field names (`--require-fields`). */
+  requireFields?: readonly string[] | undefined;
+  /** Maximum allowed pure-stutter observations (`--max-stutters`). */
+  maxStutters?: number | null | undefined;
+  /**
+   * Control `spockd` daemon usage:
+   * - `true`: pass `--daemon` (auto-starting `spockd` for warm JIT reuse).
+   * - `false`: pass `--no-daemon` (force local execution).
+   * - `undefined`: use `spock`'s default behavior.
+   */
+  daemon?: boolean | undefined;
+  /** Override the `spockd` Unix domain socket path (`--socket`). */
+  socket?: string | undefined;
 }>;
 
 /** Structural view of `@anomaly/tear/mbt`'s `World` passed to `act` and `check`. */
@@ -207,3 +267,79 @@ export type WithSpockOptions<
       | ((w: TearWorldLike<State, Snapshots>) => boolean)
       | undefined;
   }>;
+
+/** Context passed to {@link DriveDriver.reset} on each `mode = drive` run. */
+export type DriveResetContext = Readonly<{
+  run: number;
+  seed: number;
+  faults: Readonly<Record<string, number>>;
+}>;
+
+/** Incoming JSON command on stdin for `spock test` (`mode = drive`) / `spock trace drive`. */
+export type DriveCommand =
+  | Readonly<{ op: "reset"; run?: number; seed?: number; faults?: Readonly<Record<string, number>> }>
+  | Readonly<{ op: "step"; action: string; args?: TraceArgs }>
+  | Readonly<{ op: "quit" }>;
+
+/** Outgoing JSON response on stdout for `spock test` (`mode = drive`) / `spock trace drive`. */
+export type DriveResponse = Readonly<{ state: TraceState }> | Readonly<{ error: string }>;
+
+/** Implementation callbacks for a `mode = drive` stdio driver. */
+export interface DriveDriver {
+  /** Reset the system under test and return the initial observed state. */
+  reset(ctx: DriveResetContext): TraceState | Promise<TraceState>;
+  /**
+   * Execute one model-driven action and return the observed post-state.
+   * `action` has any `"State::"` prefix stripped unless `stripActionPrefix: false`.
+   * `rawAction` is always the original qualified action string from Spock.
+   */
+  step(action: string, args: TraceArgs, rawAction: string): TraceState | Promise<TraceState>;
+  /** Optional cleanup callback invoked on `{"op":"quit"}`. */
+  quit?(): void | Promise<void>;
+}
+
+/** Options for {@link createDriveHandler}. */
+export type DriveHandlerOptions = Readonly<{
+  /** Strip leading `"Type::"` prefix from `action` before calling `driver.step`. Defaults to `true`. */
+  stripActionPrefix?: boolean | undefined;
+}>;
+
+/** Options for {@link runDrive}. */
+export type DriveStdioOptions = DriveHandlerOptions &
+  Readonly<{
+    /** Input stream to read NDJSON commands from. Defaults to `process.stdin`. */
+    input?: import("node:stream").Readable | undefined;
+    /** Output stream to write NDJSON responses to. Defaults to `process.stdout`. */
+    output?: import("node:stream").Writable | undefined;
+    /** Call `process.exit(0)` after handling `{"op":"quit"}`. Defaults to `false`. */
+    exitOnQuit?: boolean | undefined;
+  }>;
+
+/** Structural view of `@anomaly/tear`'s `HostCtx`. */
+export interface TearHostCtxLike {
+  readonly seed: bigint;
+  readonly bug?: string | undefined;
+  readonly services: Readonly<Record<string, string>>;
+  readonly dataDir: string;
+}
+
+/** Structural view of a `@anomaly/tear/mbt` local `host({...})`. */
+export interface TearHostLike<App = unknown, Action = unknown, Reply = unknown, Snap = unknown> {
+  open(ctx: TearHostCtxLike): App | Promise<App>;
+  act(app: App, action: Action, ctx: TearHostCtxLike): Reply | Promise<Reply>;
+  observe?(app: App, ctx: TearHostCtxLike): Snap | Promise<Snap>;
+  settle?(app: App, ctx: TearHostCtxLike): void | Promise<void>;
+  close?(app: App, ctx: TearHostCtxLike): void | Promise<void>;
+}
+
+/** Options for {@link hostToDriveDriver} / {@link runHostDrive}. */
+export type DriveHostOptions<App = unknown, Action = unknown, Snap = TraceState> = Readonly<{
+  /** Optional bug name passed in `ctx.bug` (mirrors Tear's `--plant-bug`). */
+  bug?: string | undefined;
+  /** Map a Spock action name + args into the host's `Action` type. Defaults to the action string. */
+  mapAction?: ((action: string, args: TraceArgs, rawAction: string) => Action) | undefined;
+  /** Override state observation (defaults to `host.observe(app, ctx)`). */
+  observe?: ((app: App, ctx: TearHostCtxLike) => TraceState | Promise<TraceState>) | undefined;
+  /** Unused type anchor preserving Snap inference. */
+  readonly _snap?: Snap | undefined;
+}>;

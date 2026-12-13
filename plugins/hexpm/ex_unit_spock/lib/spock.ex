@@ -20,7 +20,7 @@ defmodule Spock do
   Pass `partial: true` (or individual overrides) for partial scenario tests.
   """
 
-  alias Spock.{ConformanceError, ProtocolError}
+  alias Spock.{ConformanceError, Drive, ProtocolError, Runner}
 
   defmacro __using__(default_opts \\ []) do
     quote do
@@ -142,13 +142,18 @@ defmodule Spock do
   @doc "Serialize a trace builder to NDJSON."
   def to_ndjson(trace), do: :spock.to_ndjson(trace)
 
+  @doc "Serve a `spock test` (`mode = drive`) stdio driver loop. See `Spock.Drive.serve/1`."
+  @spec drive(module() | keyword()) :: :ok
+  def drive(module_or_opts), do: Drive.serve(module_or_opts)
+
+  @doc "Serve a `spock test` (`mode = drive`) stdio driver loop for a callback module. See `Spock.Drive.serve/2`."
+  @spec drive(module(), keyword()) :: :ok
+  def drive(module, opts), do: Drive.serve(module, opts)
+
   @doc "Check a trace against `spec` without enforcing strict coverage defaults unless requested."
   @spec check(term(), Path.t(), keyword()) :: {:ok, map()} | {:error, ProtocolError.t()}
   def check(trace, spec, opts \\ []) do
-    case :spock.check(trace, spec, to_erl_opts(opts)) do
-      {:ok, report} -> {:ok, report}
-      {:error, {:protocol_error, reason}} -> {:error, protocol_error(reason)}
-    end
+    run_check(trace, spec, to_erl_opts(opts))
   end
 
   @doc """
@@ -173,8 +178,24 @@ defmodule Spock do
 
   defp check_strict(trace, spec, opts) do
     erl_opts = opts |> to_erl_opts() |> :spock_runner.apply_strict_defaults()
+    run_check(trace, spec, erl_opts)
+  end
 
-    case :spock.check(trace, spec, erl_opts) do
+  defp run_check(trace, spec, erl_opts) do
+    result =
+      if Runner.daemon_requested?(erl_opts) do
+        ndjson =
+          case trace do
+            bin when is_binary(bin) -> bin
+            other -> :spock.to_ndjson(other)
+          end
+
+        Runner.check(ndjson, spec, erl_opts)
+      else
+        :spock.check(trace, spec, erl_opts)
+      end
+
+    case result do
       {:ok, report} -> {:ok, report}
       {:error, {:protocol_error, reason}} -> {:error, protocol_error(reason)}
     end

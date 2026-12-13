@@ -12,12 +12,25 @@ import { findSpockBinary } from "./binary.js";
 export type NodeRunnerOptions = Readonly<{
   /** Base directory for resolving relative `.spock` paths. Defaults to `process.cwd()`. */
   rootDir?: string | undefined;
+  /** Source root for `use` imports (`--root`). */
+  root?: string | undefined;
+  /** Maximum candidate states tracked per trace line (`--max-states`). */
+  maxStates?: number | undefined;
   /** Explicit path to the `spock` executable. */
   spockBin?: string | undefined;
   /** Default policy when the `spock` binary cannot be found. Defaults to `"fail"`. */
   onMissingBinary?: MissingBinaryPolicy | undefined;
   /** Default timeout in milliseconds per `spock` invocation. Defaults to `30_000`. */
   timeoutMs?: number | undefined;
+  /**
+   * Control `spockd` daemon usage:
+   * - `true` passes `--daemon` (auto-starting `spockd` for warm JIT cache reuse)
+   * - `false` passes `--no-daemon` (forces local execution)
+   * - `undefined` uses Spock's default behavior.
+   */
+  daemon?: boolean | undefined;
+  /** Override the `spockd` Unix domain socket path (`--socket`). */
+  socket?: string | undefined;
 }>;
 
 export type CheckCommandOptions = Readonly<{
@@ -52,6 +65,9 @@ function resolveSpecPath(spec: string, rootDir?: string | undefined): string {
   return resolve(rootDir ?? process.cwd(), spec);
 }
 
+const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDERR_BYTES = 64 * 1024;
+
 function spawnSpock(
   bin: string,
   args: readonly string[],
@@ -59,26 +75,52 @@ function spawnSpock(
   timeoutMs: number,
 ): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(bin, [...args], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, [...args], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, NO_COLOR: "1" },
+    });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
 
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill("SIGKILL");
-      reject(new Error(`spock timed out after ${timeoutMs} ms (${args.join(" ")})`));
-    }, timeoutMs);
-
-    child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
-    child.on("error", (err) => {
+    const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore kill errors if the child already exited.
+      }
       reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`spock timed out after ${timeoutMs} ms (${args.join(" ")})`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_STDOUT_BYTES) {
+        fail(new Error(`spock stdout exceeded ${MAX_STDOUT_BYTES} bytes`));
+        return;
+      }
+      stdoutChunks.push(chunk);
     });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_STDERR_BYTES) {
+        fail(new Error(`spock stderr exceeded ${MAX_STDERR_BYTES} bytes`));
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+    // Ignore EPIPE when spock exits early on a spec or parse error.
+    child.stdin.on("error", () => {});
+    child.on("error", (err) => fail(err));
     child.on("close", (code) => {
       if (settled) return;
       settled = true;
@@ -184,6 +226,24 @@ export async function runSpockTrace(
   const args: string[] = ["trace", specPath, "-"];
   if (request.model) {
     args.push("--model", request.model);
+  }
+  const root = request.root ?? options?.root;
+  if (root) {
+    args.push("--root", resolveSpecPath(root, rootDir));
+  }
+  const maxStates = request.maxStates ?? options?.maxStates;
+  if (maxStates !== undefined) {
+    args.push("--max-states", String(maxStates));
+  }
+  const daemon = request.daemon ?? options?.daemon;
+  if (daemon === true) {
+    args.push("--daemon");
+  } else if (daemon === false) {
+    args.push("--no-daemon");
+  }
+  const socket = request.socket ?? options?.socket;
+  if (socket) {
+    args.push("--socket", socket);
   }
   args.push("--json");
 

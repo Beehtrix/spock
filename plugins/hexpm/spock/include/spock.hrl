@@ -8,8 +8,8 @@
     spock:expect((Spec), (Model), #{}, (Fun))
 ).
 
-%% Same as ?SPOCK/3 with explicit options (e.g. #{partial => true} or
-%% #{telemetry_prefix => [ledger]}).
+%% Same as ?SPOCK/3 with explicit options (e.g. #{partial => true},
+%% #{daemon => true}, or #{telemetry => [[ledger, init], [ledger, reserve]]}).
 -define(SPOCK(Spec, Model, Opts, Fun),
     spock:expect((Spec), (Model), (Opts), (Fun))
 ).

@@ -15,6 +15,10 @@ public struct Options: Sendable {
     public var requireFields: [String]
     public var maxStutters: Int?
     public var coverage: CoverageTracker?
+    /// Controls `spockd` daemon usage: `true` passes `--daemon`, `false` passes `--no-daemon`, `nil` uses CLI default.
+    public var daemon: Bool?
+    /// Optional `spockd` Unix domain socket path (`--socket <PATH>`).
+    public var socket: String?
 
     public init(
         model: String? = nil,
@@ -27,7 +31,9 @@ public struct Options: Sendable {
         requireAllFields: Bool = false,
         requireFields: [String] = [],
         maxStutters: Int? = nil,
-        coverage: CoverageTracker? = nil
+        coverage: CoverageTracker? = nil,
+        daemon: Bool? = nil,
+        socket: String? = nil
     ) {
         self.model = model
         self.root = root
@@ -40,6 +46,8 @@ public struct Options: Sendable {
         self.requireFields = requireFields
         self.maxStutters = maxStutters
         self.coverage = coverage
+        self.daemon = daemon
+        self.socket = socket
     }
 }
 
@@ -119,6 +127,8 @@ public enum SpockTrace {
         spockBin: String? = nil,
         maxStates: Int? = nil,
         timeoutSeconds: TimeInterval = 30,
+        daemon: Bool? = nil,
+        socket: String? = nil,
         _ body: (SpockRecorder) throws -> Void
     ) throws -> Report {
         let opts = ExpectOptions(
@@ -132,7 +142,9 @@ public enum SpockTrace {
             requireActions: requireActions,
             requireFields: requireFields,
             maxStutters: maxStutters,
-            coverage: coverage
+            coverage: coverage,
+            daemon: daemon,
+            socket: socket
         )
         return try withRecorder(spec: spec, options: opts, body)
     }
@@ -169,6 +181,8 @@ public enum SpockTrace {
         spockBin: String? = nil,
         maxStates: Int? = nil,
         timeoutSeconds: TimeInterval = 30,
+        daemon: Bool? = nil,
+        socket: String? = nil,
         _ body: (SpockRecorder) async throws -> Void
     ) async throws -> Report {
         let opts = ExpectOptions(
@@ -182,7 +196,9 @@ public enum SpockTrace {
             requireActions: requireActions,
             requireFields: requireFields,
             maxStutters: maxStutters,
-            coverage: coverage
+            coverage: coverage,
+            daemon: daemon,
+            socket: socket
         )
         return try await withRecorder(spec: spec, options: opts, body)
     }
@@ -255,6 +271,12 @@ public enum SpockTrace {
         }
         if let maxStutters = options.maxStutters {
             args.append(contentsOf: ["--max-stutters", String(maxStutters)])
+        }
+        if let daemon = options.daemon {
+            args.append(daemon ? "--daemon" : "--no-daemon")
+        }
+        if let socket = options.socket, !socket.isEmpty {
+            args.append(contentsOf: ["--socket", (socket as NSString).expandingTildeInPath])
         }
         args.append("--json")
 

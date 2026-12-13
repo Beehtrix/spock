@@ -81,6 +81,13 @@ func (c *CoverageTracker) Check(req CoverageRequirement) CoverageResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.traces == 0 {
+		return CoverageResult{
+			OK:      false,
+			Message: "spock coverage failed: no traces recorded",
+		}
+	}
+
 	missingActionsSet := make(map[string]struct{})
 	if req.RequireAllActions {
 		for a := range c.leafActions {

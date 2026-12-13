@@ -1,7 +1,7 @@
 import Foundation
 
-/// A JSON-compatible value that can be encoded into a `spock trace` record.
-public enum JSONValue: Sendable, Equatable, Encodable {
+/// A JSON-compatible value that can be encoded into or decoded from a `spock trace` / `spock test` record.
+public enum JSONValue: Sendable, Equatable, Codable {
     case null
     case bool(Bool)
     case int(Int64)
@@ -9,6 +9,74 @@ public enum JSONValue: Sendable, Equatable, Encodable {
     case string(String)
     case array([JSONValue])
     case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            guard d.isFinite else {
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "non-finite floating point value: \(d)"
+                )
+            }
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([JSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: JSONValue].self) {
+            self = .object(obj)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "unsupported JSON value"
+            )
+        }
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let v) = self { return v }
+        return nil
+    }
+
+    public var intValue: Int? {
+        if case .int(let v) = self { return Int(exactly: v) }
+        return nil
+    }
+
+    public var int64Value: Int64? {
+        if case .int(let v) = self { return v }
+        return nil
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case .double(let v): return v
+        case .int(let v): return Double(v)
+        default: return nil
+        }
+    }
+
+    public var stringValue: String? {
+        if case .string(let v) = self { return v }
+        return nil
+    }
+
+    public var arrayValue: [JSONValue]? {
+        if case .array(let v) = self { return v }
+        return nil
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let v) = self { return v }
+        return nil
+    }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()

@@ -94,6 +94,9 @@ module Spock
           sorted_actions = missing_actions.to_a.sort
           sorted_fields = missing_fields.to_a.sort
           problems = []
+          if @traces == 0 && (require_all_actions || require_all_fields)
+            problems << "no traces recorded"
+          end
           problems << "missing actions: #{sorted_actions.join(', ')}" unless sorted_actions.empty?
           problems << "missing fields: #{sorted_fields.join(', ')}" unless sorted_fields.empty?
           if !max_stutters.nil? && @stutters > max_stutters

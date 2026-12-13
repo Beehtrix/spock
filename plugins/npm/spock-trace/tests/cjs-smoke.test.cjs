@@ -5,7 +5,7 @@ const path = require("node:path");
 const { describe, test } = require("node:test");
 const { expectConforms } = require("../dist/cjs/index.js");
 
-const SPEC = path.resolve(__dirname, "../../../..", "examples/stock_ledger.spock");
+const SPEC = path.resolve(__dirname, "../examples/stock_ledger/spec/stock_ledger.spock");
 
 describe("spock-trace (CJS)", () => {
   test("require('spock-trace') works in CommonJS", async () => {

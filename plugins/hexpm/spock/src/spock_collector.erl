@@ -14,7 +14,9 @@
     push_init/2,
     push_step/4,
     handle_telemetry/4,
-    find_collector/1
+    find_collector/1,
+    sanitize_state/1,
+    sanitize_value/1
 ]).
 
 -define(TABLE, spock_collectors).
@@ -418,6 +420,10 @@ extract_step_state(Metadata) ->
 %% Sanitize a state map so raw `:telemetry` metadata (containing PIDs, refs,
 %% functions, or nested Elixir structs like `%Oban.Config{}` / `%Plug.Conn{}`)
 %% never crashes JSON encoding. Non-JSON-encodable fields are safely dropped.
+-spec sanitize_state(map()) -> map().
+sanitize_state(Map) ->
+    sanitize_top_state(Map).
+
 sanitize_top_state(#{'__struct__' := _} = Map) ->
     sanitize_map(maps:remove('__struct__', Map));
 sanitize_top_state(Map) when is_map(Map) ->

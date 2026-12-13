@@ -97,6 +97,9 @@ export function createCoverageTracker(): CoverageTracker {
       }
 
       const problems: string[] = [];
+      if (traces === 0 && (req.requireAllActions || req.requireAllFields)) {
+        problems.push("no conforming traces recorded (cannot verify requireAllActions/requireAllFields)");
+      }
       if (missingActions.length > 0) {
         problems.push(`missing actions: ${missingActions.sort().join(", ")}`);
       }

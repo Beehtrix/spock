@@ -15,12 +15,13 @@ Add `:ex_unit_spock` to your test dependencies in `mix.exs`:
 def deps do
   [
     {:telemetry, "~> 1.0"},
-    {:ex_unit_spock, "~> 0.15", only: :test}
+    {:ex_unit_spock, "~> 0.17", only: :test}
   ]
 end
 ```
 
 Requires the `spock` CLI on `PATH`, via `SPOCK_BIN`, or `config :ex_unit_spock, spock_bin: "/path/to/spock"`.
+For local development against an unpublished `:spock` Erlang checkout, set `SPOCK_PATH=/path/to/spock` (or place it at `../spock`).
 
 ## Usage
 
@@ -82,6 +83,28 @@ All `@spock` options also work on `Spock.assert_conforms/3`:
 - `partial: true` — opt out of strict coverage defaults (`require_all_actions`, `require_all_fields`, `max_stutters: 0`)
 - `gen_event:` — attach to an Erlang `gen_event` manager for the duration of the test
 - `map:` — optional escape hatch `fn event, measurements, metadata -> {:init, state} | {:step, action, state} | :ignore end`
+- `daemon:` — `true` passes `--daemon` (routes verification through `spockd` for warm JIT reuse), `false` passes `--no-daemon`. Also configurable via `SPOCK_DAEMON=1|0` or `config :ex_unit_spock, daemon: true`.
+- `socket:` — override the `spockd` Unix domain socket path (`--socket`), or set `SPOCK_SOCKET`.
+
+## Model-Driven Testing (`spock test`, `mode = drive`)
+
+Use `Spock.Drive.serve/1` (or `Spock.drive/1`) to expose any Elixir module or GenServer to `spock test` (`mode = drive`) and `spock trace drive` over line-delimited JSON stdio:
+
+```elixir
+Spock.Drive.serve(
+  reset: fn _ctx -> StockLedger.new(2) end,
+  step: fn ledger, action, _args ->
+    case action do
+      "reserve" -> StockLedger.reserve(ledger)
+      "cancel" -> StockLedger.cancel(ledger)
+      other -> {:error, "unknown action: #{other}"}
+    end
+  end,
+  snapshot: &StockLedger.snapshot/1
+)
+```
+
+`Spock.Drive` automatically strips qualified `"State::"` prefixes, silences `Logger` on `:stdio`, and encodes `{:error, reason}` or raised exceptions as `{"error": "..."}` replies.
 
 ## Example
 

@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { beforeAll, describe, expect, test } from "vitest";
 import { createSpockHandler, spockServiceBinding } from "../dist/cloudflare/binding.js";
@@ -13,6 +13,7 @@ import {
   captureConsole,
   checkTrace,
   createCoverageTracker,
+  createDriveDispatcher,
   createOtelSpanProcessor,
   createTrace,
   defaultRecordMapper,
@@ -24,23 +25,26 @@ import {
 } from "../dist/index.js";
 import {
   findSpockBinary,
+  runDrive,
   runSpockCheck,
   runSpockProve,
   setupNodeSpock,
   spock,
 } from "../dist/node/index.js";
 
-const REPO_ROOT = resolve(import.meta.dirname, "../../../..");
-const SPOCK_BIN = process.env.SPOCK_BIN ?? resolve(REPO_ROOT, "target/release/spock");
-const COUNTER_SPEC = "crates/spock_trace/tests/counter.spock";
+const PKG_ROOT = resolve(import.meta.dirname, "..");
+const SPOCK_BIN = findSpockBinary({ rootDir: PKG_ROOT }) ?? "";
+const COUNTER_SPEC = "tests/fixtures/counter.spock";
+const TCOMMIT_SPEC = "tests/fixtures/tcommit.spock";
 
 beforeAll(() => {
-  setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+  setupNodeSpock({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
 });
 
 describe("vitest-spock (Node transport)", () => {
   test("finds the spock binary", () => {
-    expect(findSpockBinary({ spockBin: SPOCK_BIN, rootDir: REPO_ROOT })).toBe(SPOCK_BIN);
+    expect(SPOCK_BIN).not.toBe("");
+    expect(findSpockBinary({ spockBin: SPOCK_BIN, rootDir: PKG_ROOT })).toBe(SPOCK_BIN);
   });
 
   test("resolves binaries by path and never executes a candidate", async () => {
@@ -89,7 +93,7 @@ describe("vitest-spock (Node transport)", () => {
   test("runSpockCheck and runSpockProve return structured JSON reports", async () => {
     const checked = await runSpockCheck(COUNTER_SPEC, {
       model: "two",
-      rootDir: REPO_ROOT,
+      rootDir: PKG_ROOT,
       spockBin: SPOCK_BIN,
     });
     expect(checked.status).toBe(0);
@@ -97,17 +101,113 @@ describe("vitest-spock (Node transport)", () => {
 
     const proved = await runSpockProve(COUNTER_SPEC, {
       model: "two",
-      rootDir: REPO_ROOT,
+      rootDir: PKG_ROOT,
       spockBin: SPOCK_BIN,
     });
     expect(proved.status).toBe(0);
     expect(proved.report?.outcome.kind).toBe("proved");
   });
+
+  test(".not.toConformTo rejects instead of vacuously passing on exit-150 / spec errors", async () => {
+    const trace = createTrace({ x: 0 }).step("incr", ["a"], { x: 1 });
+    await expect(
+      expect(trace).not.toConformTo("tests/fixtures/does-not-exist.spock", { model: "two" }),
+    ).rejects.toThrow(/spock trace failed/);
+  });
+
+  test("0-trace CoverageTracker does not vacuously pass requireAllActions / requireAllFields", () => {
+    const empty = createCoverageTracker();
+    const res = empty.check({ requireAllActions: true, requireAllFields: true });
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/no conforming traces recorded/);
+    expect(() => empty.assertCoverage({ requireAllActions: true })).toThrow(/no conforming traces/);
+    expect(() => empty.assertCoverage({ requireAllFields: true })).toThrow(/no conforming traces/);
+  });
+
+  test("daemon opt-in flag works in checkTrace/toConformTo and spock() plugin config", async () => {
+    const trace = createTrace({ x: 0, done: [] }).step("incr", ["a"], { x: 1, done: ["a"] });
+    await expect(trace).toConformTo(COUNTER_SPEC, { model: "two", daemon: false });
+    await expect(trace).toConformTo(COUNTER_SPEC, { model: "two", daemon: true });
+
+    const cfg = spock({ rootDir: PKG_ROOT, daemon: true, socket: "/tmp/spockd.sock" }).config() as {
+      test: { env: Record<string, string> };
+    };
+    expect(cfg.test.env["VITEST_SPOCK_DAEMON"]).toBe("1");
+    expect(cfg.test.env["VITEST_SPOCK_SOCKET"]).toBe("/tmp/spockd.sock");
+  });
+
+  test("runDrive and createDriveDispatcher speak mode = drive JSON stdio protocol", async () => {
+    let x = 0;
+    let lastReset: unknown = null;
+    let quitCalled = false;
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const outChunks: Buffer[] = [];
+    output.on("data", (chunk: Buffer) => outChunks.push(chunk));
+
+    const done = runDrive(
+      {
+        reset(ctx) {
+          lastReset = ctx;
+          x = 0;
+          return { x };
+        },
+        actions: {
+          incr: async (delta = 1) => {
+            await Promise.resolve();
+            if (x >= 2) throw new Error("at limit");
+            x += Number(delta);
+            return { x };
+          },
+        },
+        onQuit() {
+          quitCalled = true;
+        },
+      },
+      { input, output, exitOnQuit: false },
+    );
+
+    input.write('{"op":"reset","run":1,"seed":7,"faults":{"drop":5}}\n');
+    input.write('{"op":"step","action":"State::incr","args":[1]}\n');
+    input.write('{"op":"step","action":"State::incr","args":[1]}\n');
+    input.write('{"op":"step","action":"State::incr","args":[1]}\n');
+    input.write('{"op":"step","action":"State::nope","args":[]}\n');
+    input.write('{"op":"quit"}\n');
+    input.end();
+
+    await done;
+
+    expect(lastReset).toEqual({ run: 1, seed: 7, faults: { drop: 5 } });
+    expect(quitCalled).toBe(true);
+
+    const responses = Buffer.concat(outChunks)
+      .toString("utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    expect(responses).toEqual([
+      { state: { x: 0 } },
+      { state: { x: 1 } },
+      { state: { x: 2 } },
+      { error: "at limit" },
+      { error: "unknown action: State::nope" },
+    ]);
+
+    const dispatch = createDriveDispatcher({
+      reset: () => ({ ok: true }),
+      step: (action, args) => ({ action, args }),
+    });
+    expect(await dispatch('{"op":"step","action":"State::ping","args":["a"]}')).toEqual({
+      response: { state: { action: "ping", args: ["a"] } },
+      quit: false,
+    });
+  });
 });
 
 describe("vitest-spock/cloudflare (service binding & emitter)", () => {
   test("spockServiceBinding returns a Miniflare node handler that validates traces", async () => {
-    const bindings = spockServiceBinding({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    const bindings = spockServiceBinding({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
     const entry = bindings["SPOCK_TRACE"];
     expect(entry?.node).toBeTypeOf("function");
 
@@ -142,7 +242,7 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
   });
 
   test("createSpockHandler handles /health, /trace, and live /emit + /session/check", async () => {
-    const handler = createSpockHandler({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    const handler = createSpockHandler({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
 
     const fetcher = {
       fetch(input: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) {
@@ -225,8 +325,8 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
   });
 
   test("coverage gates enforce required actions, observed fields, maxStutters, and suite aggregation", async () => {
-    setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
-    const tcommit = "specs/tcommit.spock";
+    setupNodeSpock({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
+    const tcommit = TCOMMIT_SPEC;
 
     // Trivial stutter trace conforms, but fails action/field/stutter gates
     const trivial = createTrace({ x: 0 }).saw({ x: 0 });
@@ -278,7 +378,7 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
   });
 
   test("zero-instrumentation adapters: captureConsole, OTel SpanProcessor, and Workers Tail", async () => {
-    setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    setupNodeSpock({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
 
     // 1. Existing console.log structured JSON (Workers Logs / Pino style) — no app changes!
     const cap = captureConsole();
@@ -335,7 +435,7 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
 
     // 4. One-line Cloudflare Tail Worker bridge (`createSpockTailHandler`) streaming
     //    auxiliary Worker/DO console logs straight into the host SPOCK_TRACE bridge.
-    const handler = createSpockHandler({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+    const handler = createSpockHandler({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
     const mockBinding = {
       fetch(url: string, init?: { method?: string; body?: string }) {
         return handler({
@@ -370,7 +470,7 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
 
     // 5. Vite/Vitest plugin config wires zero-boilerplate env vars cleanly.
     const cfg = spock({
-      rootDir: REPO_ROOT,
+      rootDir: PKG_ROOT,
       spec: COUNTER_SPEC,
       model: "two",
       captureConsole: true,
@@ -386,7 +486,7 @@ describe("vitest-spock/cloudflare (service binding & emitter)", () => {
 });
 
 describe("autoVerifyConsole zero-boilerplate suite hook", () => {
-  setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+  setupNodeSpock({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
   autoVerifyConsole({
     spec: COUNTER_SPEC,
     model: "two",
@@ -404,7 +504,7 @@ describe("autoVerifyConsole zero-boilerplate suite hook", () => {
 });
 
 describe("P0-O: reject NaN, Infinity, and undefined instead of turning them into wildcards", () => {
-  setupNodeSpock({ rootDir: REPO_ROOT, spockBin: SPOCK_BIN });
+  setupNodeSpock({ rootDir: PKG_ROOT, spockBin: SPOCK_BIN });
 
   test("toNdjson, toConformTo, captureConsole, and emitSpock reject NaN/Infinity/undefined", async () => {
     // NaN in state field

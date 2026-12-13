@@ -208,6 +208,8 @@ class Recorder:
         log_level: int = logging.DEBUG,
         log_mapper: LogMapper | None = None,
         sanitize: bool = True,
+        daemon: bool | None = None,
+        socket: str | Path | None = None,
     ) -> None:
         self.spec = Path(spec) if spec is not None else None
         self.model = model
@@ -225,6 +227,8 @@ class Recorder:
         self.spock_bin = spock_bin
         self.timeout = timeout
         self.coverage = coverage
+        self.daemon = daemon
+        self.socket = socket
         self._log_level = log_level
         self._log_mapper = log_mapper
         if isinstance(loggers, str):
@@ -418,6 +422,8 @@ class Recorder:
             require_fields=self.require_fields,
             max_stutters=eff_stutters,
             coverage=self.coverage,
+            daemon=self.daemon,
+            socket=self.socket,
         )
 
     def assert_conforms(
@@ -448,6 +454,8 @@ class Recorder:
             require_fields=self.require_fields,
             max_stutters=self.max_stutters,
             coverage=self.coverage,
+            daemon=self.daemon,
+            socket=self.socket,
         )
 
     def __enter__(self) -> Recorder:
@@ -491,6 +499,8 @@ def expect(
     log_level: int = logging.DEBUG,
     log_mapper: LogMapper | None = None,
     sanitize: bool = True,
+    daemon: bool | None = None,
+    socket: str | Path | None = None,
 ) -> Recorder:
     """Create a Recorder context manager that verifies conformance on exit.
 
@@ -519,4 +529,6 @@ def expect(
         log_level=log_level,
         log_mapper=log_mapper,
         sanitize=sanitize,
+        daemon=daemon,
+        socket=socket,
     )

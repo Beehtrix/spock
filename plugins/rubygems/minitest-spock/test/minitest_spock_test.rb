@@ -5,7 +5,7 @@ require_relative "../../spock-trace/lib/spock/trace"
 require_relative "../lib/minitest/spock"
 
 class MinitestSpockTest < Minitest::Test
-  SPEC = File.expand_path("../../../../examples/stock_ledger.spock", __dir__)
+  SPEC = ENV.fetch("SPOCK_TEST_SPEC") { File.expand_path("../examples/stock_ledger/spec/stock_ledger.spock", __dir__) }
 
   class Warehouse
     def initialize(initial_free, logger: nil, drop_credit: false)
@@ -13,7 +13,7 @@ class MinitestSpockTest < Minitest::Test
       @held = 0
       @logger = logger
       @drop_credit = drop_credit
-      @logger.info("init", snapshot) if @logger
+      @logger.info("init") { snapshot } if @logger
     end
 
     def snapshot
@@ -23,13 +23,13 @@ class MinitestSpockTest < Minitest::Test
     def reserve
       @free -= 1
       @held += 1
-      @logger.info("reserve", snapshot) if @logger
+      @logger.info("reserve") { snapshot } if @logger
     end
 
     def cancel
       @held -= 1
       @free += 1 unless @drop_credit
-      @logger.info("cancel", snapshot) if @logger
+      @logger.info("cancel") { snapshot } if @logger
     end
   end
 
@@ -153,5 +153,27 @@ class MinitestSpockTest < Minitest::Test
     assert_raises(Minitest::Spock::ProtocolError) do
       Minitest::Spock.check(trace, SPEC, model: "conserved", spock_bin: "/nonexistent/spock-binary")
     end
+  end
+
+  def test_minitest_spock_drive_reexport
+    require "stringio"
+    input = StringIO.new(
+      "{\"op\":\"reset\",\"run\":0,\"seed\":1,\"faults\":{}}\n" \
+      "{\"op\":\"step\",\"action\":\"State::reserve\",\"args\":[]}\n" \
+      "{\"op\":\"quit\"}\n"
+    )
+    output = StringIO.new
+
+    Minitest::Spock.drive(input: input, output: output) do |d|
+      w = nil
+      d.on_reset { w = Warehouse.new(2); w.snapshot }
+      d.on("reserve") { w.reserve; w.snapshot }
+    end
+
+    lines = output.string.lines.map { |l| JSON.parse(l) }
+    assert_equal [
+      { "state" => { "free" => 2, "held" => 0 } },
+      { "state" => { "free" => 1, "held" => 1 } }
+    ], lines
   end
 end

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import json
 import logging
 import uuid
 from pathlib import Path
@@ -13,13 +15,14 @@ from pytest_spock import (
     Trace,
     assert_conforms,
     check_trace,
+    drive_object,
     emit_init,
     emit_step,
 )
 
 pytest_plugins = ["pytester"]
 
-SPEC = Path(__file__).resolve().parents[4] / "examples" / "stock_ledger.spock"
+SPEC = Path(__file__).resolve().parents[1] / "examples" / "stock_ledger" / "spec" / "stock_ledger.spock"
 
 
 class Warehouse:
@@ -173,6 +176,48 @@ def test_missing_binary_raises_protocol_error() -> None:
     trace = Trace({"free": 2, "held": 0})
     with pytest.raises(SpockProtocolError):
         check_trace(trace, SPEC, model="conserved", spock_bin="/nonexistent/spock-binary")
+    with pytest.raises(SpockProtocolError):
+        assert_conforms(trace, SPEC.parent / "missing.spock", model="conserved")
+
+
+def test_reexported_drive_object_helper() -> None:
+    out = io.StringIO()
+    rc = drive_object(
+        lambda: Warehouse(2),
+        stdin=io.StringIO(
+            '{"op":"reset","run":0,"seed":0,"faults":{}}\n'
+            '{"op":"step","action":"State::reserve","args":[]}\n'
+            '{"op":"step","action":"State::cancel","args":[]}\n'
+            '{"op":"quit"}\n'
+        ),
+        stdout=out,
+    )
+    assert rc == 0
+    assert [json.loads(line) for line in out.getvalue().splitlines()] == [
+        {"state": {"free": 2, "held": 0}},
+        {"state": {"free": 1, "held": 1}},
+        {"state": {"free": 2, "held": 0}},
+    ]
+
+
+def test_pytester_spock_daemon_option(pytester: pytest.Pytester) -> None:
+    spec_copy = pytester.path / "stock_ledger.spock"
+    spec_copy.write_text(SPEC.read_text(encoding="utf-8"), encoding="utf-8")
+
+    pytester.makepyfile(
+        """
+        import pytest
+
+        @pytest.mark.spock("stock_ledger.spock", model="conserved")
+        def test_pass_with_daemon(spock):
+            spock.init({"free": 2, "held": 0})
+            spock.step("reserve", {"free": 1, "held": 1})
+            spock.step("cancel", {"free": 2, "held": 0})
+        """
+    )
+
+    result = pytester.runpytest("--spock-daemon", "-v")
+    result.assert_outcomes(passed=1, failed=0, errors=0)
 
 
 def test_pytester_reports_failed_not_error_and_skips_on_test_failure(pytester: pytest.Pytester) -> None:

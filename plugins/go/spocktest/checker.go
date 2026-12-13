@@ -57,6 +57,13 @@ type Options struct {
 
 	// Coverage optionally records matching reports into a suite-wide tracker.
 	Coverage *CoverageTracker
+
+	// Daemon submits traces to `spockd` (`--daemon`) for warm JIT reuse.
+	Daemon bool
+	// NoDaemon forces local execution (`--no-daemon`) even if `spockd` is running.
+	NoDaemon bool
+	// Socket overrides the `spockd` Unix domain socket path (`--socket`).
+	Socket string
 }
 
 // IntPtr is a helper for setting optional integer fields such as Options.MaxStutters.
@@ -93,10 +100,10 @@ type Difference struct {
 
 // Why explains why a candidate state did not match a trace line.
 type Why struct {
-	Kind        string          `json:"kind"`
-	Arguments   [][]any         `json:"arguments,omitempty"`
-	Step        *Step           `json:"step,omitempty"`
-	Differences []Difference    `json:"differences,omitempty"`
+	Kind        string       `json:"kind"`
+	Arguments   [][]any      `json:"arguments,omitempty"`
+	Step        *Step        `json:"step,omitempty"`
+	Differences []Difference `json:"differences,omitempty"`
 }
 
 // Miss pairs a reachable predecessor state with why the next line failed.
@@ -338,6 +345,13 @@ func CheckNDJSON(ctx context.Context, ndjson []byte, spec string, opts Options) 
 	if err != nil {
 		return nil, &ProtocolError{Op: "spec", Err: err}
 	}
+	if opts.Root != "" {
+		absRoot, err := filepath.Abs(opts.Root)
+		if err != nil {
+			return nil, &ProtocolError{Op: "root", Err: err}
+		}
+		opts.Root = absRoot
+	}
 	args := buildArgs(specPath, opts)
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -402,6 +416,15 @@ func buildArgs(specPath string, opts Options) []string {
 	}
 	if opts.MaxStutters != nil {
 		args = append(args, "--max-stutters", strconv.Itoa(*opts.MaxStutters))
+	}
+	if opts.Daemon {
+		args = append(args, "--daemon")
+	}
+	if opts.NoDaemon {
+		args = append(args, "--no-daemon")
+	}
+	if opts.Socket != "" {
+		args = append(args, "--socket", opts.Socket)
 	}
 	args = append(args, "--json")
 	return args

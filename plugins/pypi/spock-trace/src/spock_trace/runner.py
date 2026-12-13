@@ -267,6 +267,8 @@ def _build_command(
     require_all_fields: bool = False,
     require_fields: Sequence[str] = (),
     max_stutters: int | None = None,
+    daemon: bool | None = None,
+    socket: str | Path | None = None,
 ) -> list[str]:
     cmd = [str(binary), "trace", str(spec), "-"]
     if model is not None:
@@ -285,6 +287,12 @@ def _build_command(
         cmd.extend(["--require-fields", ",".join(require_fields)])
     if max_stutters is not None:
         cmd.extend(["--max-stutters", str(max_stutters)])
+    if daemon is True:
+        cmd.append("--daemon")
+    elif daemon is False:
+        cmd.append("--no-daemon")
+    if socket is not None:
+        cmd.extend(["--socket", str(Path(socket).expanduser())])
     cmd.append("--json")
     return cmd
 
@@ -409,11 +417,14 @@ def check_trace(
     require_fields: Sequence[str] = (),
     max_stutters: int | None = None,
     coverage: CoverageTracker | None = None,
+    daemon: bool | None = None,
+    socket: str | Path | None = None,
 ) -> TraceReport:
     """Validate `trace` against `spec` using `spock trace --json`.
 
     Unlike `assert_conforms`, this low-level function only enables coverage gates
-    that you pass explicitly.
+    that you pass explicitly. Pass `daemon=True` to opt into `spockd` warm JIT
+    reuse (`--daemon`) or `daemon=False` to force local execution (`--no-daemon`).
     """
     ndjson = (
         trace.to_ndjson()
@@ -436,6 +447,8 @@ def check_trace(
         require_all_fields=require_all_fields,
         require_fields=require_fields,
         max_stutters=max_stutters,
+        daemon=daemon,
+        socket=socket,
     )
     env = {**os.environ, "NO_COLOR": "1"}
     try:
@@ -476,12 +489,17 @@ def assert_conforms(
     require_fields: Sequence[str] = (),
     max_stutters: int | None = None,
     coverage: CoverageTracker | None = None,
+    daemon: bool | None = None,
+    socket: str | Path | None = None,
 ) -> TraceReport:
     """Assert that `trace` conforms to `spec`, raising SpockConformanceError on failure.
 
     Strict coverage defaults (`require_all_actions=True`, `require_all_fields=True`,
     `max_stutters=0`) are enforced automatically unless `partial=True`,
     `fields=False`, `actions=False`, or explicit overrides are supplied.
+
+    CLI/spec/infrastructure errors (exit 150, `outcome.kind == "error"`) raise
+    `SpockProtocolError` rather than `SpockConformanceError`.
     """
     __tracebackhide__ = True
     eff_actions, eff_fields, eff_stutters = resolve_strict_coverage(
@@ -506,7 +524,11 @@ def assert_conforms(
         require_fields=require_fields,
         max_stutters=eff_stutters,
         coverage=coverage,
+        daemon=daemon,
+        socket=socket,
     )
     if not report.matches:
+        if report.kind == "error":
+            raise SpockProtocolError(report.summary(), exit_code=report.exit_code)
         raise SpockConformanceError(report)
     return report

@@ -9,6 +9,7 @@ require_relative "trace/runner"
 require_relative "trace/logger"
 require_relative "trace/notifications"
 require_relative "trace/recorder"
+require_relative "trace/driver"
 
 module Spock
   module Trace
@@ -61,10 +62,14 @@ module Spock
         Runner.find_binary(spock_bin: spock_bin)
       end
 
+      # Run a `mode = drive` JSON stdio driver loop for `spock test` / `spock trace drive`.
+      def drive(**opts, &block)
+        Driver.new(**opts, &block).run
+      end
+
       # Zero-overhead production/scoped emission helpers.
-      # Forwards to any active Spock::Trace collector, and also to
-      # ActiveSupport::Notifications when defined and no collector already
-      # captured via notifications.
+      # Forwards to any active Spock::Trace collector; if no collector is active
+      # and ActiveSupport::Notifications is defined, instruments a `spock.*` event.
       def emit_init(state = nil, **state_kwargs)
         state = state_kwargs if state.nil? && !state_kwargs.empty?
         dispatch_emit(:init, nil, state, nil)
@@ -131,13 +136,27 @@ module Spock
 
       def dispatch_emit(kind, action, state, args)
         targets = @collector_mutex.synchronize do
-          return nil if @collectors.empty?
+          if @collectors.empty?
+            []
+          else
+            current = Thread.current
+            @collectors.select do |entry|
+              owner = entry[:owner_thread]
+              (owner.nil? || owner == current) && !entry[:recorder].closed?
+            end.map { |entry| entry[:recorder] }
+          end
+        end
 
-          current = Thread.current
-          @collectors.select do |entry|
-            owner = entry[:owner_thread]
-            (owner.nil? || owner == current) && !entry[:recorder].closed?
-          end.map { |entry| entry[:recorder] }
+        if targets.empty?
+          if defined?(::ActiveSupport::Notifications)
+            payload = Sanitizer.sanitize_state(state)
+            if kind == :step
+              payload = payload.merge("action" => action.to_s)
+              payload["args"] = Sanitizer.sanitize_args(args) unless args.nil?
+            end
+            ::ActiveSupport::Notifications.instrument("spock.#{kind}", payload)
+          end
+          return nil
         end
 
         targets.each do |rec|

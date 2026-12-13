@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
+import json
 import logging
 import threading
 import uuid
@@ -15,19 +17,23 @@ import pytest
 import spock_trace
 from spock_trace import (
     CoverageTracker,
+    DriveContext,
     SpockConformanceError,
     SpockProtocolError,
     Trace,
     TraceEvent,
     assert_conforms,
     check_trace,
+    drive_object,
+    drive_stdio,
     emit_init,
     emit_step,
     expect,
     sanitize_state,
 )
+from spock_trace.runner import _build_command
 
-SPEC = Path(__file__).resolve().parents[4] / "examples" / "stock_ledger.spock"
+SPEC = Path(__file__).resolve().parent / "fixtures" / "stock_ledger.spock"
 
 
 @dataclass
@@ -271,3 +277,108 @@ def test_missing_binary_and_empty_trace_raise_protocol_error() -> None:
         check_trace(Trace({"free": 2, "held": 0}), SPEC, model="conserved", spock_bin="/nonexistent/spock")
     with pytest.raises(SpockProtocolError):
         check_trace(Trace(), SPEC, model="conserved")
+
+
+def test_missing_spec_exit_150_raises_protocol_error_not_conformance_error() -> None:
+    t = Trace({"free": 2, "held": 0})
+    t.step("reserve", {"free": 1, "held": 1}, [])
+    t.step("cancel", {"free": 2, "held": 0}, [])
+
+    with pytest.raises(SpockProtocolError) as exc:
+        assert_conforms(t, SPEC.parent / "does_not_exist.spock", model="conserved")
+    assert exc.value.exit_code == 150
+    assert not isinstance(exc.value, SpockConformanceError)
+
+
+def test_coverage_tracker_zero_traces_does_not_vacuously_pass() -> None:
+    tracker = CoverageTracker()
+    res = tracker.check(require_all_actions=True, require_all_fields=True)
+    assert not res.ok
+    assert "no traces recorded" in res.message
+    with pytest.raises(AssertionError, match="no traces recorded"):
+        tracker.assert_coverage(require_all_actions=True)
+
+
+def test_daemon_flags_and_spockd_opt_in() -> None:
+    cmd_on = _build_command(Path("spock"), SPEC, model="conserved", daemon=True, socket="/tmp/spockd.sock")
+    assert "--daemon" in cmd_on
+    assert "--no-daemon" not in cmd_on
+    assert cmd_on[cmd_on.index("--socket") + 1] == "/tmp/spockd.sock"
+
+    cmd_off = _build_command(Path("spock"), SPEC, model="conserved", daemon=False)
+    assert "--no-daemon" in cmd_off
+    assert "--daemon" not in cmd_off
+
+    t = Trace({"free": 2, "held": 0})
+    t.step("reserve", {"free": 1, "held": 1}, [])
+    t.step("cancel", {"free": 2, "held": 0}, [])
+    report = assert_conforms(t, SPEC, model="conserved", daemon=True)
+    assert report.matches
+
+
+def test_drive_stdio_and_drive_object() -> None:
+    seen_ctx: list[DriveContext] = []
+
+    class MiniLedger:
+        def __init__(self, ctx: DriveContext) -> None:
+            seen_ctx.append(ctx)
+            self.free = 2
+            self.held = 0
+
+        def snapshot(self) -> Snap:
+            return Snap(self.free, self.held)
+
+        def reserve(self, amount: int = 1) -> None:
+            if self.free < amount:
+                raise ValueError("insufficient free stock")
+            self.free -= amount
+            self.held += amount
+
+        def cancel(self) -> None:
+            if self.held <= 0:
+                raise ValueError("nothing held")
+            self.free += 1
+            self.held -= 1
+
+    requests = "\n".join(
+        [
+            json.dumps({"op": "step", "action": "State::reserve", "args": []}),
+            json.dumps({"op": "reset", "run": 3, "seed": 42, "faults": {"drop": 10}}),
+            json.dumps({"op": "step", "action": "State::reserve", "args": [1]}),
+            json.dumps({"op": "step", "action": "State::reserve", "args": [2]}),
+            json.dumps({"op": "step", "action": "State::cancel", "args": []}),
+            json.dumps({"op": "bogus"}),
+            json.dumps({"op": "quit"}),
+        ]
+    ) + "\n"
+    out = io.StringIO()
+    rc = drive_object(MiniLedger, stdin=io.StringIO(requests), stdout=out)
+    assert rc == 0
+    assert seen_ctx == [DriveContext(run=3, seed=42, faults={"drop": 10})]
+
+    responses = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert "error" in responses[0]  # step before reset
+    assert responses[1] == {"state": {"free": 2, "held": 0}}
+    assert responses[2] == {"state": {"free": 1, "held": 1}}
+    assert "insufficient free stock" in responses[3]["error"]
+    assert responses[4] == {"state": {"free": 2, "held": 0}}
+    assert "unknown op" in responses[5]["error"]
+
+    # Functional drive_stdio with 0-arg reset and explicit step handler
+    state = {"n": 0}
+    out2 = io.StringIO()
+    rc2 = drive_stdio(
+        reset=lambda: state.update({"n": 0}) or dict(state),
+        step=lambda act, args: state.update({"n": state["n"] + (args[0] if args else 1)}) or dict(state),
+        stdin=io.StringIO(
+            '{"op":"reset","run":0,"seed":0}\n'
+            '{"op":"step","action":"State::inc","args":[5]}\n'
+            '{"op":"quit"}\n'
+        ),
+        stdout=out2,
+    )
+    assert rc2 == 0
+    assert [json.loads(line) for line in out2.getvalue().splitlines()] == [
+        {"state": {"n": 0}},
+        {"state": {"n": 5}},
+    ]

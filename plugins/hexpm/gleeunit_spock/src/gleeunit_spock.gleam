@@ -4,7 +4,8 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 
-/// JSON-compatible value encoded into a `spock trace` NDJSON observation.
+/// JSON-compatible value encoded into a `spock trace` NDJSON observation
+/// or decoded from a `spock test` (`mode = drive`) stdio command.
 pub type JsonValue {
   JsonNull
   JsonBool(Bool)
@@ -49,6 +50,16 @@ pub opaque type Trace {
   Trace(lines: List(String))
 }
 
+/// Controls whether `spock trace` uses the local `spockd` daemon.
+pub type DaemonMode {
+  /// Default `spock trace` behavior (uses `spockd` if already running).
+  Auto
+  /// Pass `--daemon` (auto-start `spockd` for warm JIT reuse).
+  ForceDaemon
+  /// Pass `--no-daemon` (force local execution).
+  NoDaemon
+}
+
 /// Options controlling `spock trace` invocation and coverage gates.
 ///
 /// `expect/3` and `assert_conforms/3` default to strict coverage:
@@ -67,6 +78,7 @@ pub type Options {
     require_all_fields: Bool,
     require_fields: List(String),
     max_stutters: Option(Int),
+    daemon: DaemonMode,
   )
 }
 
@@ -112,6 +124,7 @@ pub fn defaults() -> Options {
     require_all_fields: True,
     require_fields: [],
     max_stutters: Some(0),
+    daemon: Auto,
   )
 }
 
@@ -131,9 +144,29 @@ pub fn with_model(options: Options, model: String) -> Options {
   Options(..options, model: Some(model))
 }
 
+/// Set the spec source root (`--root`) on `options`.
+pub fn with_root(options: Options, root: String) -> Options {
+  Options(..options, root: Some(root))
+}
+
 /// Override the `spock` executable path on `options`.
 pub fn with_spock_bin(options: Options, path: String) -> Options {
   Options(..options, spock_bin: Some(path))
+}
+
+/// Override the CLI timeout in milliseconds on `options`.
+pub fn with_timeout_ms(options: Options, timeout_ms: Int) -> Options {
+  Options(..options, timeout_ms: timeout_ms)
+}
+
+/// Opt into `spockd` warm JIT reuse (`--daemon`).
+pub fn with_daemon(options: Options) -> Options {
+  Options(..options, daemon: ForceDaemon)
+}
+
+/// Force local execution without `spockd` (`--no-daemon`).
+pub fn without_daemon(options: Options) -> Options {
+  Options(..options, daemon: NoDaemon)
 }
 
 // -------------------------------------------------------------------
@@ -169,15 +202,19 @@ pub fn expect_with(
   result
 }
 
-/// Emit the initial observed state (forwards to `:spock` / `:telemetry` on BEAM;
-/// scoped collector or no-op in prod on JS).
+/// Emit the initial observed state (scoped collector; forwards to `:telemetry`
+/// on BEAM when loaded; zero-cost no-op outside an active collector).
 pub fn emit_init(fields: List(#(String, JsonValue))) -> Nil {
   emit_init_ffi(encode_value(JsonObject(fields)))
 }
 
 /// Emit a named action step and observed post-state.
 pub fn emit_step(action: String, fields: List(#(String, JsonValue))) -> Nil {
-  emit_step_ffi(action, encode_value(JsonArray([])), encode_value(JsonObject(fields)))
+  emit_step_ffi(
+    action,
+    encode_value(JsonArray([])),
+    encode_value(JsonObject(fields)),
+  )
 }
 
 /// Emit a named action step with positional args and observed post-state.
@@ -186,7 +223,11 @@ pub fn emit_step_with_args(
   args: List(JsonValue),
   fields: List(#(String, JsonValue)),
 ) -> Nil {
-  emit_step_ffi(action, encode_value(JsonArray(args)), encode_value(JsonObject(fields)))
+  emit_step_ffi(
+    action,
+    encode_value(JsonArray(args)),
+    encode_value(JsonObject(fields)),
+  )
 }
 
 /// Emit an unlabeled state observation.
@@ -326,6 +367,150 @@ fn assert_conforms_ndjson(
   }
 }
 
+// -------------------------------------------------------------------
+// `spock test` (`mode = drive`) / `spock trace drive` JSON stdio helper
+// -------------------------------------------------------------------
+
+/// Metadata sent by Spock on each `{"op":"reset","run":...,"seed":...,"faults":{...}}`.
+pub type ResetContext {
+  ResetContext(run: Int, seed: Int, faults: List(#(String, Int)))
+}
+
+/// Decoded command from the `mode = drive` line-delimited JSON stdio protocol.
+pub type DriveCommand {
+  DriveReset(context: ResetContext)
+  DriveStep(action: String, short_action: String, args: List(JsonValue))
+  DriveQuit
+  DriveInvalid(reason: String)
+}
+
+/// Callbacks implementing a `mode = drive` system under test.
+///
+/// `step` receives the short action name (e.g. `"reserve"` for `"State::reserve"`).
+pub type Driver(state) {
+  Driver(
+    reset: fn(ResetContext) ->
+      Result(#(state, List(#(String, JsonValue))), String),
+    step: fn(state, String, List(JsonValue)) ->
+      Result(#(state, List(#(String, JsonValue))), String),
+  )
+}
+
+/// Result of handling a single protocol line in `drive_line/3`.
+pub type DriveOutcome(state) {
+  DriveReply(next_state: Option(state), response_json: String)
+  DriveIgnore(next_state: Option(state))
+  DriveStop
+}
+
+/// Strip a Spock action prefix such as `"State::reserve"` -> `"reserve"`.
+pub fn strip_action_prefix(action: String) -> String {
+  case string.split(action, "::") {
+    [] -> action
+    parts ->
+      case list.last(parts) {
+        Ok(name) -> name
+        Error(_) -> action
+      }
+  }
+}
+
+/// Parse one line of the `mode = drive` JSON stdio protocol.
+pub fn parse_drive_command(line: String) -> DriveCommand {
+  case parse_drive_command_ffi(line) {
+    DriveStep(action, _short, args) ->
+      DriveStep(
+        action: action,
+        short_action: strip_action_prefix(action),
+        args: args,
+      )
+    other -> other
+  }
+}
+
+/// Pure single-line state transition for `mode = drive` (ideal for unit testing).
+pub fn drive_line(
+  driver: Driver(state),
+  current: Option(state),
+  line: String,
+) -> DriveOutcome(state) {
+  let trimmed = string.trim(line)
+  case trimmed {
+    "" -> DriveIgnore(current)
+    _ ->
+      case parse_drive_command(trimmed) {
+        DriveQuit -> DriveStop
+        DriveReset(ctx) ->
+          case driver.reset(ctx) {
+            Ok(#(next, fields)) ->
+              DriveReply(
+                Some(next),
+                encode_value(JsonObject([#("state", JsonObject(fields))])),
+              )
+            Error(msg) -> DriveReply(current, encode_error_json(msg))
+          }
+        DriveStep(_raw, short_action, args) ->
+          case current {
+            None ->
+              DriveReply(
+                None,
+                encode_error_json("received step before reset"),
+              )
+            Some(state) ->
+              case driver.step(state, short_action, args) {
+                Ok(#(next, fields)) ->
+                  DriveReply(
+                    Some(next),
+                    encode_value(JsonObject([#("state", JsonObject(fields))])),
+                  )
+                Error(msg) -> DriveReply(Some(state), encode_error_json(msg))
+              }
+          }
+        DriveInvalid(reason) -> DriveReply(current, encode_error_json(reason))
+      }
+  }
+}
+
+/// Run the line-delimited JSON stdio driver loop for `spock test` (`mode = drive`)
+/// or `spock trace drive` until `{"op":"quit"}` or EOF.
+///
+/// Works on both Erlang and JavaScript targets.
+pub fn drive(driver: Driver(state)) -> Nil {
+  drive_loop(driver, None)
+  halt_clean_ffi()
+}
+
+fn drive_loop(driver: Driver(state), current: Option(state)) -> Nil {
+  case read_line_ffi() {
+    None -> Nil
+    Some(raw) ->
+      case drive_line(driver, current, raw) {
+        DriveStop -> Nil
+        DriveIgnore(next) -> drive_loop(driver, next)
+        DriveReply(next, response_json) -> {
+          write_line_ffi(response_json)
+          drive_loop(driver, next)
+        }
+      }
+  }
+}
+
+/// Read extra CLI arguments passed to the driver process (e.g. `args = ["--buggy"]`).
+///
+/// On Erlang, reads `init:get_plain_arguments()` (pass flags after `-extra`).
+/// On JavaScript (Node), reads `process.argv.slice(2)`.
+pub fn cli_args() -> List(String) {
+  get_cli_args_ffi()
+}
+
+fn encode_error_json(msg: String) -> String {
+  encode_value(JsonObject([#("error", JsonString(msg))]))
+}
+
+// -------------------------------------------------------------------
+// Internal CLI arg builder & JSON encoder
+// -------------------------------------------------------------------
+
 fn build_args(spec: String, options: Options) -> List(String) {
   let base = ["trace", spec, "-"]
   let a1 = case options.model {
@@ -362,10 +547,16 @@ fn build_args(spec: String, options: Options) -> List(String) {
     False, Some(n) -> list.append(a7, ["--max-stutters", int.to_string(n)])
     False, None -> a7
   }
-  list.append(a8, ["--json"])
+  let a9 = case options.daemon {
+    Auto -> a8
+    ForceDaemon -> list.append(a8, ["--daemon"])
+    NoDaemon -> list.append(a8, ["--no-daemon"])
+  }
+  list.append(a9, ["--json"])
 }
 
-fn encode_value(value: JsonValue) -> String {
+@internal
+pub fn encode_value(value: JsonValue) -> String {
   case value {
     JsonNull -> "null"
     JsonBool(True) -> "true"
@@ -390,11 +581,33 @@ fn encode_value(value: JsonValue) -> String {
 
 fn escape_string(s: String) -> String {
   s
-  |> string.replace("\\", "\\\\")
-  |> string.replace("\"", "\\\"")
-  |> string.replace("\n", "\\n")
-  |> string.replace("\r", "\\r")
-  |> string.replace("\t", "\\t")
+  |> string.to_utf_codepoints
+  |> list.map(escape_codepoint)
+  |> string.concat
+}
+
+fn escape_codepoint(cp: UtfCodepoint) -> String {
+  case string.utf_codepoint_to_int(cp) {
+    34 -> "\\\""
+    92 -> "\\\\"
+    8 -> "\\b"
+    12 -> "\\f"
+    10 -> "\\n"
+    13 -> "\\r"
+    9 -> "\\t"
+    n if n < 32 -> "\\u" <> pad_hex4(int.to_base16(n))
+    _ -> string.from_utf_codepoints([cp])
+  }
+}
+
+fn pad_hex4(hex: String) -> String {
+  let lower = string.lowercase(hex)
+  case string.length(lower) {
+    1 -> "000" <> lower
+    2 -> "00" <> lower
+    3 -> "0" <> lower
+    _ -> lower
+  }
 }
 
 type CollectorHandle
@@ -428,3 +641,23 @@ fn run_ffi(
   timeout_ms: Int,
   expected_model: String,
 ) -> Result(Report, ProtocolError)
+
+@external(erlang, "gleeunit_spock_ffi", "read_line")
+@external(javascript, "./gleeunit_spock_ffi.mjs", "read_line")
+fn read_line_ffi() -> Option(String)
+
+@external(erlang, "gleeunit_spock_ffi", "write_line")
+@external(javascript, "./gleeunit_spock_ffi.mjs", "write_line")
+fn write_line_ffi(line: String) -> Nil
+
+@external(erlang, "gleeunit_spock_ffi", "parse_drive_command")
+@external(javascript, "./gleeunit_spock_ffi.mjs", "parse_drive_command")
+fn parse_drive_command_ffi(line: String) -> DriveCommand
+
+@external(erlang, "gleeunit_spock_ffi", "get_cli_args")
+@external(javascript, "./gleeunit_spock_ffi.mjs", "get_cli_args")
+fn get_cli_args_ffi() -> List(String)
+
+@external(erlang, "gleeunit_spock_ffi", "halt_clean")
+@external(javascript, "./gleeunit_spock_ffi.mjs", "halt_clean")
+fn halt_clean_ffi() -> Nil

@@ -1,6 +1,17 @@
 export { captureConsole, createOtelSpanProcessor, defaultRecordMapper } from "./adapters.js";
 export { findSpockBinary } from "./binary.js";
 export { createCoverageTracker } from "./coverage.js";
+export {
+  createDriveDispatcher,
+  runDrive,
+  serveDrive,
+  stripActionQualifier,
+  type DriveActionHandler,
+  type DriveDispatchResult,
+  type DriveResetContext,
+  type DriveSpec,
+  type RunDriveOptions,
+} from "./drive.js";
 export { createRecorder, expectConforms, getActiveRecorder } from "./recorder.js";
 export {
   applyStrictDefaults,

@@ -87,6 +87,9 @@ function buildArgs(specPath: string, options: ConformOptions): string[] {
   if (options.maxStutters !== undefined && options.maxStutters !== null) {
     args.push("--max-stutters", String(options.maxStutters));
   }
+  if (options.daemon === true) args.push("--daemon");
+  else if (options.daemon === false) args.push("--no-daemon");
+  if (options.socket) args.push("--socket", options.socket);
   args.push("--json");
   return args;
 }

@@ -4,6 +4,7 @@ import { findSpockBinary } from "./binary.js";
 import { normalizeTraceInput } from "./trace.js";
 import type {
   CheckTraceOptions,
+  SpockStep,
   TearFailurePayload,
   TraceInput,
   TraceOutcome,
@@ -37,6 +38,29 @@ function buildTraceArgs(options: CheckTraceOptions): { specPath: string; args: s
   }
   if (options.root !== undefined) {
     args.push("--root", resolvePath(options.root, options.rootDir));
+  }
+  if (options.requireAllActions) {
+    args.push("--require-all-actions");
+  }
+  if (options.requireActions !== undefined && options.requireActions.length > 0) {
+    args.push("--require-actions", options.requireActions.join(","));
+  }
+  if (options.requireAllFields) {
+    args.push("--require-all-fields");
+  }
+  if (options.requireFields !== undefined && options.requireFields.length > 0) {
+    args.push("--require-fields", options.requireFields.join(","));
+  }
+  if (options.maxStutters !== undefined && options.maxStutters !== null) {
+    args.push("--max-stutters", String(options.maxStutters));
+  }
+  if (options.daemon === true) {
+    args.push("--daemon");
+  } else if (options.daemon === false) {
+    args.push("--no-daemon");
+  }
+  if (options.socket !== undefined) {
+    args.push("--socket", options.socket);
   }
   return { specPath, args };
 }
@@ -118,20 +142,84 @@ function parseReport(
   return parsed as TraceReport;
 }
 
+function formatBehavior(steps: readonly SpockStep[], failLine: number, tag: string): string {
+  if (steps.length === 0) return "";
+  const lines: string[] = ["", "  trace:"];
+  let hasFail = false;
+  for (let i = 0; i < steps.length; i += 1) {
+    const s = steps[i]!;
+    const ln = s.line ?? i + 1;
+    const act = s.action ?? "init";
+    const paddedLine = String(ln).padStart(2, " ");
+    const paddedAct = act.padEnd(18, " ");
+    let marker = "";
+    if (ln === failLine) {
+      hasFail = true;
+      marker = `  <-- ${tag}`;
+    }
+    lines.push(`    ${paddedLine}  ${paddedAct} ${JSON.stringify(s.state)}${marker}`);
+  }
+  if (failLine > 0 && !hasFail) {
+    lines.push(`    ${String(failLine).padStart(2, " ")}  x ${tag}`);
+  }
+  return lines.join("\n");
+}
+
 function formatConformanceMessage(report: TraceReport): string {
   const modelSuffix = report.model ? ` (model ${report.model})` : "";
   const o = report.outcome;
   switch (o.kind) {
     case "matches":
-      return `spock trace matched ${report.matched} line(s) against ${report.spec}${modelSuffix}`;
-    case "diverges":
-      return `spock trace diverged at line ${o.line} against ${report.spec}${modelSuffix} (${report.states} candidate state(s) before divergence)`;
-    case "invariant":
-      return `spock invariant "${o.name}" violated at trace line ${o.line} against ${report.spec}${modelSuffix}`;
-    case "step_property":
-      return `spock step property "${o.name}" violated at trace line ${o.line} against ${report.spec}${modelSuffix}`;
-    case "coverage":
-      return `spock coverage condition failed${o.line != null ? ` at line ${o.line}` : ""} against ${report.spec}${modelSuffix}${o.message ? `: ${o.message}` : ""}`;
+      return `spock trace matched ${report.matched}/${report.states} line(s) against ${report.spec}${modelSuffix}`;
+    case "diverges": {
+      const parts: string[] = [
+        `spock trace diverged at line ${o.line} against ${report.spec}${modelSuffix} (${report.matched}/${report.states} state(s) matched, at most ${report.most} candidate state(s))`,
+      ];
+      if (o.misses !== undefined && o.misses.length > 0) {
+        const whyLines: string[] = ["", "  why:"];
+        for (const miss of o.misses.slice(0, 5)) {
+          if (miss.why.kind === "differs") {
+            const act = miss.why.step?.action ?? "init";
+            const diffs = miss.why.differences
+              .map(
+                (d) =>
+                  `${d.path}: spec expects ${JSON.stringify(d.spec)}, observed ${JSON.stringify(d.seen)}`,
+              )
+              .join(", ");
+            whyLines.push(`    ${act} -> ${diffs}`);
+          } else if (miss.why.kind === "not_enabled") {
+            const from = miss.from?.action ?? "init";
+            whyLines.push(`    action is not enabled after ${from}`);
+          } else if (miss.why.kind === "arguments") {
+            whyLines.push(
+              `    action enabled only with arguments: ${JSON.stringify(miss.why.arguments)}`,
+            );
+          }
+        }
+        parts.push(whyLines.join("\n"));
+      }
+      const traceBlock = formatBehavior(report.behavior, o.line, "diverges here");
+      if (traceBlock) parts.push(traceBlock);
+      return parts.join("\n");
+    }
+    case "invariant": {
+      const header = `spock invariant "${o.name}" violated at trace line ${o.line} against ${report.spec}${modelSuffix} (${report.matched}/${report.states} state(s))`;
+      const traceBlock = formatBehavior(report.behavior, o.line, "invariant violated");
+      return traceBlock ? `${header}\n${traceBlock}` : header;
+    }
+    case "step_property": {
+      const header = `spock step property "${o.name}" violated at trace line ${o.line} against ${report.spec}${modelSuffix} (${report.matched}/${report.states} state(s))`;
+      const traceBlock = formatBehavior(report.behavior, o.line, "step property violated");
+      return traceBlock ? `${header}\n${traceBlock}` : header;
+    }
+    case "coverage": {
+      const header = `spock coverage condition failed${o.line != null ? ` at line ${o.line}` : ""} against ${report.spec}${modelSuffix}${o.message ? `: ${o.message}` : ""}`;
+      if (o.errors !== undefined && o.errors.length > 0) {
+        const bullets = o.errors.map((e) => `    - ${e}`).join("\n");
+        return `${header}\n\n  coverage errors:\n${bullets}`;
+      }
+      return header;
+    }
     case "error":
       return `spock trace error against ${report.spec}${modelSuffix}${o.line != null ? ` (line ${o.line})` : ""}: ${o.message}`;
   }
@@ -196,19 +284,6 @@ export class SpockConformanceError extends Error {
       this.failure = failure;
     }
   }
-}
-
-function resolveBinaryOrThrow(options: CheckTraceOptions, specPath: string, ndjson: string): string {
-  const bin = findSpockBinary({ spockBin: options.spockBin, rootDir: options.rootDir });
-  if (bin === null) {
-    const report = makeErrorReport(
-      specPath,
-      options.model ?? null,
-      "could not locate the `spock` binary (set options.spockBin, SPOCK_BIN, install spock-cli, or add `spock` to PATH)",
-    );
-    throw new SpockConformanceError(report, 150, ndjson);
-  }
-  return bin;
 }
 
 function spawnAsync(
@@ -334,10 +409,7 @@ export async function assertConforms(
   input: TraceInput,
   options: CheckTraceOptions,
 ): Promise<TraceReport> {
-  const ndjson = normalizeTraceInput(input);
-  const { specPath } = buildTraceArgs(options);
-  resolveBinaryOrThrow(options, specPath, ndjson);
-  const result = await checkTrace(ndjson, options);
+  const result = await checkTrace(input, options);
   if (result.exitCode !== 0 || result.report.outcome.kind !== "matches") {
     throw new SpockConformanceError(result.report, result.exitCode, result.ndjson);
   }
@@ -349,10 +421,7 @@ export async function assertConforms(
  * if the trace does not match or if `spock trace` returns an error.
  */
 export function assertConformsSync(input: TraceInput, options: CheckTraceOptions): TraceReport {
-  const ndjson = normalizeTraceInput(input);
-  const { specPath } = buildTraceArgs(options);
-  resolveBinaryOrThrow(options, specPath, ndjson);
-  const result = checkTraceSync(ndjson, options);
+  const result = checkTraceSync(input, options);
   if (result.exitCode !== 0 || result.report.outcome.kind !== "matches") {
     throw new SpockConformanceError(result.report, result.exitCode, result.ndjson);
   }

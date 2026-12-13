@@ -71,11 +71,26 @@ class CoverageTracker:
         max_stutters: int | None = None,
     ) -> CoverageResult:
         with self._lock:
+            traces = self.traces
             actions = set(self.actions)
             leaf_actions = set(self.leaf_actions)
             fields = set(self.fields)
             spec_fields = set(self.spec_fields)
             stutters = self.stutters
+
+        if traces == 0 and (
+            require_all_actions
+            or require_all_fields
+            or require_actions
+            or require_fields
+        ):
+            return CoverageResult(
+                ok=False,
+                missing_actions=tuple(sorted(set(require_actions))),
+                missing_fields=tuple(sorted(set(require_fields))),
+                stutters=stutters,
+                message="spock coverage failed: no traces recorded",
+            )
 
         missing_actions: set[str] = set()
         if require_all_actions:

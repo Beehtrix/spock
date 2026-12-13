@@ -58,12 +58,28 @@ public final class CoverageTracker: @unchecked Sendable {
 
     public func check(_ req: CoverageRequirement) -> CoverageResult {
         lock.lock()
+        let curTraces = traces
         let curActions = actions
         let curLeafActions = leafActions
         let curFields = fields
         let curSpecFields = specFields
         let curStutters = stutters
         lock.unlock()
+
+        let hasPositiveRequirement =
+            req.requireAllActions
+            || !req.requireActions.isEmpty
+            || req.requireAllFields
+            || !req.requireFields.isEmpty
+        if curTraces == 0 && hasPositiveRequirement {
+            return CoverageResult(
+                ok: false,
+                missingActions: req.requireActions.sorted(),
+                missingFields: req.requireFields.sorted(),
+                stutters: 0,
+                message: "spock coverage failed: no matching traces were recorded"
+            )
+        }
 
         var missingActions = Set<String>()
         if req.requireAllActions {

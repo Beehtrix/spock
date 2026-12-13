@@ -1,4 +1,5 @@
 import {
+  SpockConformanceError,
   checkTrace,
   formatReportSummary,
   type ConformOptions,
@@ -31,7 +32,10 @@ export async function toConformTo(
   options?: ConformOptions | undefined,
 ): Promise<{ pass: boolean; message: () => string }> {
   const merged: ConformOptions = { ...defaultOptions, ...options };
-  const { report } = await checkTrace(received, spec, merged);
+  const { report, exitCode } = await checkTrace(received, spec, merged);
+  if (report.outcome.kind === "error") {
+    throw new SpockConformanceError(formatReportSummary(report), report, exitCode);
+  }
   const pass = report.outcome.kind === "matches";
   return {
     pass,

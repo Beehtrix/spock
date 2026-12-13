@@ -8,7 +8,7 @@ Swift 6 Package Manager library bridging XCTest, Swift Testing, and `apple/swift
 
 ## Products
 
-- **`SpockTrace`** — zero-dependency core (`Trace`, `SpockRecorder`, `ExpectOptions`, `SpockTrace.withRecorder` sync/async + `@TaskLocal`, `CoverageTracker`, rich `why:`/`trace:`/`hint:` diagnostics). Usable directly with Swift Testing (`@Test`).
+- **`SpockTrace`** — zero-dependency core (`Trace`, `SpockRecorder`, `ExpectOptions`, `SpockTrace.withRecorder` sync/async + `@TaskLocal`, `CoverageTracker`, `SpockDriver`/`SpockDrive` for `spock test` `mode = drive`, rich `why:`/`trace:`/`hint:` diagnostics). Usable directly with Swift Testing (`@Test`).
 - **`XCTestSpock`** — XCTest adapter (`XCTestCase.spockExpect`, `XCTAssertConformsToSpec`, `XCTAssertSpockCoverage`; re-exports `SpockTrace`).
 - **`SpockLogging`** — `apple/swift-log` `LogHandler` bridge (`SpockLogHandler`, `rec.logger(label:)`, custom `SpockLogMapper` for prose logs, auto-sanitizing non-JSON values).
 
@@ -56,6 +56,35 @@ try await SpockTrace.withRecorder(spec: "spec/stock_ledger.spock", model: "conse
 }
 ```
 
+### 4. Model-driven testing (`spock test` with `mode = drive`)
+
+Implement `SpockDriver` (or use the closure overload `SpockDrive.run(reset:step:)`) in a small executable target; `SpockDrive` handles JSON stdio framing, `reset`/`step`/`quit`, `faults`, and `State::` action prefix stripping automatically:
+
+```swift
+import SpockTrace
+
+struct LedgerDriver: SpockDriver {
+    var ledger = StockLedger(stock: 2)
+
+    mutating func reset(_ ctx: DriveResetContext) -> StockLedger.Snapshot {
+        ledger = StockLedger(stock: 2)
+        return ledger.snapshot
+    }
+
+    mutating func step(_ action: String, args: [JSONValue]) throws -> StockLedger.Snapshot {
+        switch action {
+        case "reserve": ledger.reserve()
+        case "cancel": ledger.cancel()
+        default: throw SpockDriveError("unknown action: \(action)")
+        }
+        return ledger.snapshot
+    }
+}
+
+var driver = LedgerDriver()
+SpockDrive.run(&driver)
+```
+
 ### Options
 
 - `partial: true` — relax strict coverage defaults for partial scenarios
@@ -64,6 +93,7 @@ try await SpockTrace.withRecorder(spec: "spec/stock_ledger.spock", model: "conse
 - `coerceScalarStrings: true` — coerce string-interpolated `swift-log` scalars (`"1"`, `"true"`) to JSON numbers/booleans
 - `mapper:` — translate prose `swift-log` records from unmodified libraries into `SpockLogEvent`
 - `coverage:` — accumulate suite-wide coverage in a `CoverageTracker`
+- `daemon: true` / `false` (`socket:`) — opt into or out of `spockd` warm JIT caching (`--daemon` / `--no-daemon`)
 
 ## Example
 

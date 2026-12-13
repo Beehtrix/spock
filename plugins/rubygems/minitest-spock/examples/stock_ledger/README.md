@@ -4,7 +4,7 @@ Checks a production Ruby `StockLedger` (using only stdlib `::Logger`, zero Spock
 
 ## Run
 
-From this directory (`plugins/rubygems/minitest-spock/examples/stock_ledger`):
+From this directory (`minitest-spock/examples/stock_ledger`):
 
 ```sh
 # Passing suite

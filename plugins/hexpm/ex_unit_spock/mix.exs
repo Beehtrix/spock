@@ -1,7 +1,7 @@
 defmodule ExUnitSpock.MixProject do
   use Mix.Project
 
-  @version "0.15.0"
+  @version "0.17.0"
   @source_url "https://github.com/leostera/spock"
 
   def project do
@@ -41,10 +41,18 @@ defmodule ExUnitSpock.MixProject do
   end
 
   defp spock_dep do
-    if System.get_env("HEX_PUBLISH") do
-      {:spock, "~> 0.15"}
-    else
-      {:spock, path: "../spock"}
+    cond do
+      System.get_env("HEX_PUBLISH") ->
+        {:spock, "~> 0.17"}
+
+      path = System.get_env("SPOCK_PATH") ->
+        {:spock, path: path}
+
+      File.dir?(Path.expand("../spock", __DIR__)) ->
+        {:spock, path: "../spock"}
+
+      true ->
+        {:spock, "~> 0.17"}
     end
   end
 end

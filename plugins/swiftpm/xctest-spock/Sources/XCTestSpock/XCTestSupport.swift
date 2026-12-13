@@ -42,6 +42,8 @@ extension XCTestCase {
         spockBin: String? = nil,
         maxStates: Int? = nil,
         timeoutSeconds: TimeInterval = 30,
+        daemon: Bool? = nil,
+        socket: String? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) -> SpockRecorder {
@@ -56,7 +58,9 @@ extension XCTestCase {
             requireActions: requireActions,
             requireFields: requireFields,
             maxStutters: maxStutters,
-            coverage: coverage
+            coverage: coverage,
+            daemon: daemon,
+            socket: socket
         )
         return spockExpect(spec, options: opts, file: file, line: line)
     }
@@ -77,6 +81,8 @@ extension XCTestCase {
         spockBin: String? = nil,
         maxStates: Int? = nil,
         timeoutSeconds: TimeInterval = 30,
+        daemon: Bool? = nil,
+        socket: String? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
     ) -> SpockRecorder {
@@ -93,7 +99,9 @@ extension XCTestCase {
             root: root,
             spockBin: spockBin,
             maxStates: maxStates,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            daemon: daemon,
+            socket: socket
         )
         registerSpockTeardown(recorder: recorder, file: file, line: line)
         return recorder

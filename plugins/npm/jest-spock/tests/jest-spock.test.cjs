@@ -7,15 +7,17 @@ const {
   createTrace,
   createRecorder,
   createCoverageTracker,
+  createDriveDispatcher,
   checkTrace,
   assertConforms,
   expectConforms,
+  runDrive,
   spockTest,
   SpockConformanceError,
   SpockProtocolError,
 } = require("../dist/cjs/index.js");
 
-const SPEC = path.resolve(__dirname, "../../../..", "examples/stock_ledger.spock");
+const SPEC = path.resolve(__dirname, "../examples/stock_ledger/spec/stock_ledger.spock");
 
 class Warehouse extends EventEmitter {
   constructor(initialFree, { dropCredit = false, channelName = null } = {}) {
@@ -186,5 +188,43 @@ describe("jest-spock", () => {
         spockBin: "/nonexistent/spock-binary-does-not-exist",
       }),
     ).rejects.toBeInstanceOf(SpockProtocolError);
+  });
+
+  test("missing spec file rejects even under .not.toConformTo() (exit 150)", async () => {
+    const trace = createTrace({ free: 2, held: 0 });
+    await expect(
+      expect(trace).not.toConformTo("/nonexistent/spec.spock", { model: "conserved" }),
+    ).rejects.toBeInstanceOf(SpockConformanceError);
+  });
+
+  test("coverage tracker rejects empty suite and drive helpers are re-exported", async () => {
+    const empty = createCoverageTracker();
+    expect(() => empty.assertCoverage({ requireAllActions: true })).toThrow(
+      /no conforming traces recorded|zero conforming traces/i,
+    );
+    expect(typeof runDrive).toBe("function");
+    let state = { free: 2, held: 0 };
+    const dispatch = createDriveDispatcher({
+      reset: () => {
+        state = { free: 2, held: 0 };
+        return state;
+      },
+      actions: {
+        reserve: () => {
+          state = { free: state.free - 1, held: state.held + 1 };
+          return state;
+        },
+      },
+    });
+    expect(await dispatch(JSON.stringify({ op: "reset", run: 0, seed: 0 }))).toEqual({
+      quit: false,
+      response: { state: { free: 2, held: 0 } },
+    });
+    expect(
+      await dispatch(JSON.stringify({ op: "step", action: "State::reserve", args: [] })),
+    ).toEqual({
+      quit: false,
+      response: { state: { free: 1, held: 1 } },
+    });
   });
 });

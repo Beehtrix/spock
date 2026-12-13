@@ -1,10 +1,11 @@
 # spock (Erlang / BEAM core)
 
-Shared pure-Erlang/OTP 27+ Hex package for [`spock trace`](https://github.com/leostera/spock) conformance across the BEAM (used directly by Erlang, and as the shared backend for Elixir's `ex_unit_spock` and Gleam's `gleeunit_spock`).
+Shared pure-Erlang/OTP 27+ Hex package for [`spock trace`](https://github.com/leostera/spock) conformance and [`spock test` (`mode = drive`)](https://github.com/leostera/spock) across the BEAM (used directly by Erlang, and as the shared backend for Elixir's `ex_unit_spock` and Gleam's `gleeunit_spock`).
 
 - **Zero required dependencies** (uses OTP 27+ stdlib `json`).
 - **Automatic `:telemetry` integration** when `telemetry` is running, with `$callers` / `parent` ownership so parallel tests and spawned child processes never cross-contaminate.
 - **Strict coverage by default**: `?SPOCK` / `spock:expect/3` / `spock:assert_conforms/2` enforce `require_all_actions => true`, `require_all_fields => true`, and `max_stutters => 0` out of the box (opt out with `#{partial => true}`).
+- **Built-in `spock_drive` (`spock:drive/1,2`) helper** for `spock test` (`mode = drive`) stdio JSON drivers (escript / rebar3).
 
 ## Install
 
@@ -13,7 +14,7 @@ In `rebar.config`:
 ```erlang
 {profiles, [
     {test, [
-        {deps, [{spock, "0.15.0"}]}
+        {deps, [{spock, "0.17.0"}]}
     ]}
 ]}.
 ```
@@ -48,9 +49,45 @@ conforms_test() ->
     end).
 ```
 
-### 3. Options
+### 3. Model-driven testing with `spock:drive/1,2` (`spock test`, `mode = drive`)
 
-Pass a map as the 3rd argument to `?SPOCK(Spec, Model, Opts, Fun)` or `spock:expect/4`:
+Write an escript (e.g. via `rebar3 escriptize`) calling `spock:drive/1`:
+
+```erlang
+main(_Args) ->
+    spock:drive(#{
+        reset => fun(_Meta) ->
+            S = #{free => 2, held => 0},
+            {ok, S, S}
+        end,
+        step => fun
+            (<<"reserve">>, [], #{free := F, held := H}) when F > 0 ->
+                S = #{free => F - 1, held => H + 1},
+                {ok, S, S};
+            (<<"cancel">>, [], #{free := F, held := H}) when H > 0 ->
+                S = #{free => F + 1, held => H - 1},
+                {ok, S, S};
+            (Action, _Args, _S) ->
+                {error, <<"invalid action: ", Action/binary>>}
+        end
+    }).
+```
+
+`spock_drive` strips `"State::"` prefixes by default (set `#{strip_prefix => false}` to keep qualified names), sanitizes state maps, and catches callback exceptions cleanly. Reference your escript in `.spock` with `runtime = exec;`:
+
+```spock
+test ledger_drive {
+    model = conserved;
+    mode = drive;
+    runtime = exec;
+    entry = "./_build/default/bin/my_driver";
+    seeds = 20;
+    steps = 30;
+    coverage = strict;
+}
+```
+
+### 4. Options (`?SPOCK/4`, `spock:expect/4`, `spock:assert_conforms/3`)
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -58,20 +95,15 @@ Pass a map as the 3rd argument to `?SPOCK(Spec, Model, Opts, Fun)` or `spock:exp
 | `require_all_actions` | `true` | Fail unless every leaf action in the model ran |
 | `require_all_fields` | `true` | Fail unless every `State` field was observed |
 | `max_stutters` | `0` | Maximum allowed pure-stutter observations |
-| `telemetry` | `[spock]` | Custom event list (e.g. `[[ledger, init], [ledger, reserve]]`) or prefix atom |
+| `init` | `undefined` | Pre-seed initial state when the system only emits transition events |
+| `fields` | `true` | Set `false` for action-only mode (disables `require_all_fields`, emits `{}` states) |
+| `telemetry` | `[spock]` | Domain event list (e.g. `[[ledger, init], [ledger, reserve]]`) or prefix atom |
+| `gen_event` | `undefined` | Attach a scoped `spock_gen_event` handler to a `gen_event` manager |
 | `map` | built-in | `fun(Event, Measurements, Metadata) -> {init, State} \| {step, Action, State} \| ignore` |
+| `daemon` | `undefined` | `true` passes `--daemon` (warm `spockd` JIT reuse); `false` passes `--no-daemon` |
+| `socket` | `undefined` | Explicit `spockd` Unix domain socket path (`--socket <PATH>`) |
 | `spock_bin` | `$SPOCK_BIN` / `PATH` | Explicit path to the `spock` executable |
 | `timeout` | `30000` | Subprocess timeout in ms |
-
-## Options
-
-Pass an options map to `?SPOCK/4`, `spock:expect/4`, or `spock:assert_conforms/3`:
-
-- `init => StateMap` — pre-seed initial state when the system only emits transition events
-- `telemetry => [[app, event], ...]` — subscribe to domain `:telemetry` events (auto-sanitizes PIDs/refs/structs; treats `start` on line 1 as `init`)
-- `gen_event => MgrRef` — attach a scoped `spock_gen_event` handler for classic Erlang `gen_event` buses (e.g. RabbitMQ's `rabbit_event`)
-- `fields => false` — action-only mode (disables `require_all_fields` and emits empty `{}` states)
-- `partial => true` — relax strict coverage defaults (`require_all_actions`, `require_all_fields`, `max_stutters => 0`)
 
 ## Example
 
@@ -80,4 +112,5 @@ See [`examples/stock_ledger`](examples/stock_ledger/) for a complete runnable Er
 ```sh
 cd examples/stock_ledger
 rebar3 eunit
+rebar3 as failing eunit --module=failing_examples
 ```

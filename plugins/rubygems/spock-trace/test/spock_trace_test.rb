@@ -2,10 +2,11 @@
 
 require "minitest/autorun"
 require "ostruct"
+require "stringio"
 require_relative "../lib/spock/trace"
 
 class SpockTraceTest < Minitest::Test
-  SPEC = File.expand_path("../../../../examples/stock_ledger.spock", __dir__)
+  SPEC = ENV.fetch("SPOCK_TEST_SPEC") { File.expand_path("fixtures/stock_ledger.spock", __dir__) }
 
   Snapshot = Struct.new(:free, :held, keyword_init: true)
 
@@ -110,9 +111,10 @@ class SpockTraceTest < Minitest::Test
       log = rec.logger
       assert_kind_of ::Logger, log
 
-      log.info("init", free: 2, held: 0)
+      # Standard ::Logger block form (100% compatible with real stdlib ::Logger)
+      log.info("init") { { free: 2, held: 0 } }
       log.info("reserve") { { free: 1, held: 1, ignored_proc: proc {} } }
-      log.info(action: "cancel", free: 2, held: 0)
+      log.info({ action: "cancel", free: 2, held: 0 })
     end
 
     assert report.matches?
@@ -282,5 +284,149 @@ class SpockTraceTest < Minitest::Test
     end
     threads.each(&:join)
     assert_equal 51, rec.size
+  end
+
+  def test_coverage_tracker_rejects_zero_traces_vacuous_pass
+    tracker = Spock::Trace::CoverageTracker.new
+
+    res_actions = tracker.check(require_all_actions: true)
+    refute res_actions.ok?
+    assert_includes res_actions.message, "no traces recorded"
+
+    res_fields = tracker.check(require_all_fields: true)
+    refute res_fields.ok?
+    assert_includes res_fields.message, "no traces recorded"
+
+    assert_raises(Spock::Trace::ConformanceError) do
+      tracker.assert_coverage!(require_all_actions: true, require_all_fields: true)
+    end
+  end
+
+  def test_logger_with_level_is_thread_local_and_reentrant
+    rec = Spock::Trace.record(init: { free: 2, held: 0 })
+    log = rec.logger
+    seen_other_thread = nil
+
+    log.with_level(:error) do
+      log.info("reserve") { { free: 1, held: 1 } }
+      t = Thread.new { seen_other_thread = log.level }
+      t.join
+      log.with_level(:debug) do
+        log.info("reserve") { { free: 1, held: 1 } }
+      end
+    end
+
+    assert_equal ::Logger::DEBUG, seen_other_thread
+    assert_equal ::Logger::DEBUG, log.level
+    assert_equal 2, rec.size
+  end
+
+  def test_driver_dsl_protocol_prefix_stripping_and_error_recovery
+    input = StringIO.new([
+      JSON.generate({ op: "reset", run: 0, seed: 42, faults: { drop: 10 } }),
+      JSON.generate({ op: "step", action: "State::reserve", args: [] }),
+      JSON.generate({ op: "step", action: "State::unknown_op", args: [] }),
+      "{not-json",
+      JSON.generate({ op: "step", action: "cancel", args: [] }),
+      JSON.generate({ op: "step", action: "State::cancel", args: [] }),
+      JSON.generate({ op: "quit" })
+    ].join("\n") + "\n")
+    output = StringIO.new
+
+    seen_ctx = nil
+    free = 0
+    held = 0
+
+    Spock::Trace.drive(input: input, output: output) do |d|
+      d.on_reset do |run:, seed:, faults:|
+        seen_ctx = { run: run, seed: seed, faults: faults }
+        free = 2
+        held = 0
+        { free: free, held: held }
+      end
+
+      d.on("reserve") do
+        raise "no free stock" unless free > 0
+
+        free -= 1
+        held += 1
+        { free: free, held: held }
+      end
+
+      d.on("cancel") do
+        raise "nothing held" unless held > 0
+
+        held -= 1
+        free += 1
+        { free: free, held: held }
+      end
+    end
+
+    assert_equal({ run: 0, seed: 42, faults: { "drop" => 10 } }, seen_ctx)
+    responses = output.string.lines.map { |l| JSON.parse(l) }
+    assert_equal 6, responses.size
+    assert_equal({ "state" => { "free" => 2, "held" => 0 } }, responses[0])
+    assert_equal({ "state" => { "free" => 1, "held" => 1 } }, responses[1])
+    assert_includes responses[2]["error"], "unknown action"
+    assert_includes responses[3]["error"], "invalid JSON"
+    assert_equal({ "state" => { "free" => 2, "held" => 0 } }, responses[4])
+    assert_equal({ "error" => "nothing held" }, responses[5])
+  end
+
+  def test_driver_sut_and_state_extractor_dispatch
+    sut_class = Class.new do
+      def initialize(stock)
+        @free = stock
+        @held = 0
+      end
+
+      def reserve
+        @free -= 1
+        @held += 1
+      end
+
+      def cancel
+        @held -= 1
+        @free += 1
+      end
+
+      def snapshot
+        { free: @free, held: @held }
+      end
+    end
+
+    input = StringIO.new([
+      JSON.generate({ op: "reset", run: 1, seed: 7, faults: {} }),
+      JSON.generate({ op: "step", action: "State::reserve", args: [] }),
+      JSON.generate({ op: "step", action: "State::cancel", args: [] }),
+      JSON.generate({ op: "quit" })
+    ].join("\n") + "\n")
+    output = StringIO.new
+
+    Spock::Trace.drive(
+      input: input,
+      output: output,
+      reset: ->(run:, seed:, faults:) { sut_class.new(2) },
+      state: ->(sut) { sut.snapshot }
+    )
+
+    responses = output.string.lines.map { |l| JSON.parse(l) }
+    assert_equal [
+      { "state" => { "free" => 2, "held" => 0 } },
+      { "state" => { "free" => 1, "held" => 1 } },
+      { "state" => { "free" => 2, "held" => 0 } }
+    ], responses
+  end
+
+  def test_runner_daemon_flag_opt_in_and_no_daemon
+    trace = Spock::Trace.new(free: 2, held: 0)
+                        .step("reserve", free: 1, held: 1)
+                        .step("cancel", free: 2, held: 0)
+
+    local_report = Spock::Trace.assert_conforms(trace, SPEC, model: "conserved", daemon: false)
+    assert local_report.matches?
+
+    daemon_report = Spock::Trace.assert_conforms(trace, SPEC, model: "conserved", daemon: true)
+    assert daemon_report.matches?
   end
 end

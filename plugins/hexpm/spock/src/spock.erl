@@ -20,6 +20,8 @@
 -export([
     expect/3,
     expect/4,
+    drive/1,
+    drive/2,
     start_collector/0,
     start_collector/1,
     finish_collector/1,
@@ -55,12 +57,19 @@
     spock_bin => binary() | string(),
     max_states => pos_integer(),
     timeout => pos_integer(),
+    daemon => boolean(),
+    socket => binary() | string(),
     partial => boolean(),
     require_all_actions => boolean(),
     require_actions => [binary() | string()],
     require_all_fields => boolean(),
     require_fields => [binary() | string()],
     max_stutters => non_neg_integer() | undefined,
+    init => map(),
+    fields => boolean(),
+    actions => boolean(),
+    gen_event => gen_event:emgr_ref(),
+    print_error => boolean(),
     telemetry => atom() | [atom()] | [[atom()]],
     telemetry_prefix => atom() | [atom()],
     map => fun(([atom()], map(), map()) -> term())
@@ -115,6 +124,18 @@ finish_collector(Handle) ->
     end.
 
 %%====================================================================
+%% Model-Driven Testing (`spock test` / `spock trace drive`)
+%%====================================================================
+
+-spec drive(spock_drive:callbacks()) -> ok.
+drive(Callbacks) ->
+    spock_drive:run(Callbacks).
+
+-spec drive(spock_drive:callbacks(), spock_drive:options()) -> ok.
+drive(Callbacks, Opts) ->
+    spock_drive:run(Callbacks, Opts).
+
+%%====================================================================
 %% Production / Scoped Emission API
 %%====================================================================
 
@@ -148,7 +169,7 @@ new(InitialState) when is_map(InitialState) ->
 
 -spec init(trace(), map()) -> trace().
 init({spock_trace, []}, State) when is_map(State) ->
-    {spock_trace, [iolist_to_binary(json:encode(#{<<"state">> => strip_struct(State)}))]};
+    {spock_trace, [iolist_to_binary(json:encode(#{<<"state">> => spock_collector:sanitize_state(State)}))]};
 init({spock_trace, _}, _) ->
     error({badarg, "spock:init/2 must be called before any step or observe"}).
 
@@ -163,12 +184,18 @@ step({spock_trace, Lines}, Action, State, Args) when is_map(State) ->
         <<>> -> error({badarg, "action name must not be empty"});
         _ -> ok
     end,
+    CleanState = spock_collector:sanitize_state(State),
     Rec =
         case Args of
             undefined ->
-                #{<<"action">> => ActionBin, <<"state">> => strip_struct(State)};
+                #{<<"action">> => ActionBin, <<"state">> => CleanState};
             List when is_list(List) ->
-                #{<<"action">> => ActionBin, <<"args">> => List, <<"state">> => strip_struct(State)};
+                CleanArgs =
+                    case spock_collector:sanitize_value(List) of
+                        {ok, Sanitized} when is_list(Sanitized) -> Sanitized;
+                        _ -> []
+                    end,
+                #{<<"action">> => ActionBin, <<"args">> => CleanArgs, <<"state">> => CleanState};
             _ ->
                 error({badarg, "args must be a list or undefined"})
         end,
@@ -176,7 +203,7 @@ step({spock_trace, Lines}, Action, State, Args) when is_map(State) ->
 
 -spec observe(trace(), map()) -> trace().
 observe({spock_trace, Lines}, State) when is_map(State) ->
-    {spock_trace, [iolist_to_binary(json:encode(#{<<"state">> => strip_struct(State)})) | Lines]}.
+    {spock_trace, [iolist_to_binary(json:encode(#{<<"state">> => spock_collector:sanitize_state(State)})) | Lines]}.
 
 -spec length(trace()) -> non_neg_integer().
 length({spock_trace, Lines}) ->
@@ -254,11 +281,6 @@ summary(Report) ->
 %%====================================================================
 %% Internal Helpers
 %%====================================================================
-
-strip_struct(#{'__struct__' := _} = Map) ->
-    maps:remove('__struct__', Map);
-strip_struct(Map) ->
-    Map.
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);

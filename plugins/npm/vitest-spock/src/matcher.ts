@@ -50,8 +50,12 @@ export async function checkTrace(
   return transport.checkTrace({
     spec,
     model: options?.model,
+    root: options?.root,
+    maxStates: options?.maxStates,
     ndjson,
     timeoutMs: options?.timeoutMs,
+    daemon: options?.daemon,
+    socket: options?.socket,
     onMissingBinary: options?.onMissingBinary,
   });
 }
@@ -81,6 +85,12 @@ export async function toConformTo(
       pass: !isNot,
       message: () => formatConformanceFailure(report, observedLines, isNot),
     };
+  }
+
+  // Never allow `.not.toConformTo(...)` to vacuously pass on CLI, spec-parse,
+  // missing-file, or missing-binary errors (exit 150).
+  if (report.outcome.kind === "error" && isNot) {
+    throw new Error(formatConformanceFailure(report, observedLines, false));
   }
 
   if (report.outcome.kind === "matches") {

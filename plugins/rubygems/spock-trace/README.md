@@ -65,6 +65,28 @@ end
 
 Non-JSON Ruby objects in notification payloads (`ActiveRecord` records, `Time`, `Exception`, `Proc`, `Thread`, `Float::NAN`) are automatically sanitized or safely dropped.
 
+### 4. Model-driven testing (`spock test` with `mode = drive`)
+
+```ruby
+require "spock/trace"
+
+Spock::Trace.drive(
+  reset: ->(run:, seed:, faults:) { StockLedger.new(2) },
+  state: ->(ledger) { ledger.snapshot }
+)
+```
+
+Or with explicit action handlers (automatically strips `State::` prefixes and recovers errors into `{"error": ...}`):
+
+```ruby
+Spock::Trace.drive do |d|
+  ledger = nil
+  d.on_reset { ledger = StockLedger.new(2); ledger.snapshot }
+  d.on("reserve") { ledger.reserve; ledger.snapshot }
+  d.on("cancel")  { ledger.cancel; ledger.snapshot }
+end
+```
+
 ### Options
 
 | Option | Default | Meaning |
@@ -78,4 +100,6 @@ Non-JSON Ruby objects in notification payloads (`ActiveRecord` records, `Time`, 
 | `mapper:` | `nil` | Translate notification/log events into `[:init, state]`, `[:step, action, state]`, or `nil` |
 | `coverage:` | `nil` | Suite-wide `Spock::Trace::CoverageTracker` |
 | `spock_bin:` | `$SPOCK_BIN` / `PATH` | Explicit path to the `spock` executable |
+| `daemon:` | `nil` / `$SPOCK_DAEMON` | Pass `true` (`--daemon`) to reuse warm `spockd`, or `false` (`--no-daemon`) |
+| `socket:` | `nil` | Override the `spockd` Unix socket path (`--socket`) |
 | `timeout:` | `30` | Subprocess timeout in seconds |

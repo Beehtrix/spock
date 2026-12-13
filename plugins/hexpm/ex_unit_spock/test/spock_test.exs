@@ -2,7 +2,7 @@ defmodule SpockTest do
   use ExUnit.Case, async: true
   use Spock
 
-  @spec_path Path.expand("../../../../examples/stock_ledger.spock", __DIR__)
+  @spec_path Path.expand("../examples/stock_ledger/spec/stock_ledger.spock", __DIR__)
 
   defmodule Ledger do
     defstruct free: 0, held: 0
@@ -132,7 +132,7 @@ defmodule SpockTest do
              )
   end
 
-  @spock "../../../examples/stock_ledger.spock",
+  @spock @spec_path,
     model: "conserved",
     init: %{free: 2, held: 0},
     telemetry: [[:raw_app, :reserve], [:raw_app, :cancel]]
@@ -152,7 +152,7 @@ defmodule SpockTest do
     })
   end
 
-  @spock "../../../examples/stock_ledger.spock",
+  @spock @spec_path,
     model: "conserved",
     fields: false,
     telemetry: [[:conn, :start], [:conn, :reserve], [:conn, :cancel]]
@@ -160,5 +160,30 @@ defmodule SpockTest do
     :telemetry.execute([:conn, :start], %{}, %{handler: __MODULE__, span: make_ref()})
     :telemetry.execute([:conn, :reserve], %{}, %{data: "ignored"})
     :telemetry.execute([:conn, :cancel], %{}, %{reason: :closed})
+  end
+
+  @spock @spec_path, model: "conserved", daemon: true
+  test "daemon: true routes trace verification through spockd" do
+    Ledger.new(2)
+    |> Ledger.reserve()
+    |> Ledger.cancel()
+  end
+
+  test "daemon: false forces local execution and builds --no-daemon flag" do
+    trace =
+      Spock.new(%{free: 2, held: 0})
+      |> Spock.step("reserve", %{free: 1, held: 1})
+      |> Spock.step("cancel", %{free: 2, held: 0})
+
+    assert {:ok, report} = Spock.check(trace, @spec_path, model: "conserved", daemon: false)
+    assert report.exit_code == 0
+    assert report.outcome["kind"] == "matches"
+
+    args_on = Spock.Runner.build_args("/tmp/a.spock", %{model: "m", daemon: true, socket: "/tmp/s.sock"})
+    assert "--daemon" in args_on
+    assert "--socket" in args_on
+
+    args_off = Spock.Runner.build_args("/tmp/a.spock", %{model: "m", daemon: false})
+    assert "--no-daemon" in args_off
   end
 end

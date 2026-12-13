@@ -43,10 +43,23 @@ function parseCsvEnv(value: string | undefined): string[] | undefined {
 export function setupNodeSpock(options?: SpockPluginOptions | undefined): void {
   const rootDir = options?.rootDir ?? process.env["VITEST_SPOCK_ROOT"] ?? process.cwd();
   const spockBin = options?.spockBin ?? process.env["SPOCK_BIN"];
+  const rawDaemon = process.env["VITEST_SPOCK_DAEMON"];
+  const daemon =
+    options?.daemon ??
+    (rawDaemon === "1" || rawDaemon === "true"
+      ? true
+      : rawDaemon === "0" || rawDaemon === "false"
+        ? false
+        : undefined);
+  const socket = options?.socket ?? process.env["VITEST_SPOCK_SOCKET"];
   registerSpockTransport(
     createNodeTransport({
       rootDir,
+      root: options?.root,
+      maxStates: options?.maxStates,
       spockBin,
+      daemon,
+      socket,
       onMissingBinary: options?.onMissingBinary,
       timeoutMs: options?.timeoutMs,
     }),
@@ -96,6 +109,9 @@ export function spock(options?: SpockPluginOptions | undefined): {
       const env: Record<string, string> = {};
       if (options?.rootDir) env["VITEST_SPOCK_ROOT"] = options.rootDir;
       if (options?.spockBin) env["SPOCK_BIN"] = options.spockBin;
+      if (options?.daemon === true) env["VITEST_SPOCK_DAEMON"] = "1";
+      else if (options?.daemon === false) env["VITEST_SPOCK_DAEMON"] = "0";
+      if (options?.socket) env["VITEST_SPOCK_SOCKET"] = options.socket;
       if (options?.captureConsole) env["VITEST_SPOCK_CAPTURE_CONSOLE"] = "1";
       if (options?.spec) env["VITEST_SPOCK_SPEC"] = options.spec;
       if (options?.model) env["VITEST_SPOCK_MODEL"] = options.model;

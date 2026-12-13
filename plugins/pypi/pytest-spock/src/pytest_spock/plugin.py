@@ -41,6 +41,29 @@ def _configured_spock_bin(config: pytest.Config) -> str | None:
     return os.environ.get("SPOCK_BIN")
 
 
+def _configured_spock_daemon(config: pytest.Config) -> bool | None:
+    if config.getoption("--spock-daemon", default=False):
+        return True
+    if config.getoption("--no-spock-daemon", default=False):
+        return False
+    ini = str(config.getini("spock_daemon") or "").strip().lower()
+    if ini in ("1", "true", "yes", "on"):
+        return True
+    if ini in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def _configured_spock_socket(config: pytest.Config) -> str | None:
+    cli = config.getoption("--spock-socket", default=None)
+    if cli:
+        return str(cli)
+    ini = config.getini("spock_socket")
+    if ini:
+        return str(ini)
+    return None
+
+
 def _register_recorder(item: pytest.Item, rec: Recorder) -> None:
     recorders: list[Recorder] | None = getattr(item, "_spock_recorders", None)
     if recorders is None:
@@ -59,10 +82,15 @@ class SpockFixture:
         request: pytest.FixtureRequest,
         spock_bin: str | None,
         coverage: CoverageTracker,
+        *,
+        daemon: bool | None = None,
+        socket: str | Path | None = None,
     ) -> None:
         self._request = request
         self.spock_bin = spock_bin
         self.coverage = coverage
+        self.daemon = daemon
+        self.socket = socket
 
     def expect(
         self,
@@ -86,6 +114,8 @@ class SpockFixture:
         log_mapper: LogMapper | None = None,
         track_coverage: bool = True,
         sanitize: bool = True,
+        daemon: bool | None = None,
+        socket: str | Path | None = None,
     ) -> Recorder:
         """Start a trace Recorder that automatically verifies when the test passes.
 
@@ -115,6 +145,8 @@ class SpockFixture:
             log_level=log_level,
             log_mapper=log_mapper,
             sanitize=sanitize,
+            daemon=self.daemon if daemon is None else daemon,
+            socket=self.socket if socket is None else socket,
         )
         rec.start()
         _register_recorder(self._request.node, rec)
@@ -138,6 +170,8 @@ class SpockFixture:
         require_fields: Sequence[str] = (),
         max_stutters: int | None = None,
         track_coverage: bool = True,
+        daemon: bool | None = None,
+        socket: str | Path | None = None,
     ) -> TraceReport:
         resolved = _resolve_spec_path(spec, getattr(self._request.node, "path", None))
         return check_trace(
@@ -154,6 +188,8 @@ class SpockFixture:
             require_fields=require_fields,
             max_stutters=max_stutters,
             coverage=self.coverage if track_coverage else None,
+            daemon=self.daemon if daemon is None else daemon,
+            socket=self.socket if socket is None else socket,
         )
 
     def assert_conforms(
@@ -174,6 +210,8 @@ class SpockFixture:
         require_fields: Sequence[str] = (),
         max_stutters: int | None = None,
         track_coverage: bool = True,
+        daemon: bool | None = None,
+        socket: str | Path | None = None,
     ) -> TraceReport:
         __tracebackhide__ = True
         resolved = _resolve_spec_path(spec, getattr(self._request.node, "path", None))
@@ -194,6 +232,8 @@ class SpockFixture:
             require_fields=require_fields,
             max_stutters=max_stutters,
             coverage=self.coverage if track_coverage else None,
+            daemon=self.daemon if daemon is None else daemon,
+            socket=self.socket if socket is None else socket,
         )
 
 
@@ -209,9 +249,37 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Path to the `spock` executable (defaults to SPOCK_BIN or PATH).",
     )
+    group.addoption(
+        "--spock-daemon",
+        action="store_true",
+        default=False,
+        help="Submit `spock trace` checks to `spockd` (--daemon) for warm JIT reuse.",
+    )
+    group.addoption(
+        "--no-spock-daemon",
+        action="store_true",
+        default=False,
+        help="Force local `spock trace` execution (--no-daemon).",
+    )
+    group.addoption(
+        "--spock-socket",
+        action="store",
+        default=None,
+        help="Override the `spockd` Unix domain socket path (--socket).",
+    )
     parser.addini(
         "spock_bin",
         help="Default path to the `spock` executable.",
+        default="",
+    )
+    parser.addini(
+        "spock_daemon",
+        help="Default `spockd` opt-in ('true'/'false').",
+        default="",
+    )
+    parser.addini(
+        "spock_socket",
+        help="Default `spockd` Unix domain socket path.",
         default="",
     )
 
@@ -249,6 +317,9 @@ def _recorder_from_marker(
     request: pytest.FixtureRequest,
     spock_bin: str | None,
     coverage: CoverageTracker,
+    *,
+    daemon: bool | None = None,
+    socket: str | Path | None = None,
 ) -> Recorder:
     kwargs: dict[str, Any] = dict(marker.kwargs)
     args = marker.args
@@ -272,6 +343,8 @@ def _recorder_from_marker(
         resolved,
         spock_bin=kwargs.pop("spock_bin", spock_bin),
         coverage=coverage if track_coverage else None,
+        daemon=kwargs.pop("daemon", daemon),
+        socket=kwargs.pop("socket", socket),
         **kwargs,
     )
 
@@ -297,6 +370,8 @@ def _spock_marker_recorder(
         request,
         _configured_spock_bin(pytestconfig),
         spock_coverage,
+        daemon=_configured_spock_daemon(pytestconfig),
+        socket=_configured_spock_socket(pytestconfig),
     )
     rec.start()
     _register_recorder(request.node, rec)
@@ -321,6 +396,8 @@ def spock(
         request=request,
         spock_bin=_configured_spock_bin(pytestconfig),
         coverage=spock_coverage,
+        daemon=_configured_spock_daemon(pytestconfig),
+        socket=_configured_spock_socket(pytestconfig),
     )
     try:
         yield helper
@@ -339,6 +416,8 @@ def spock_trace(
         request=request,
         spock_bin=_configured_spock_bin(pytestconfig),
         coverage=spock_coverage,
+        daemon=_configured_spock_daemon(pytestconfig),
+        socket=_configured_spock_socket(pytestconfig),
     )
     try:
         yield helper

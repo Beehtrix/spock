@@ -27,9 +27,13 @@ export type CloudflareSpockOptions = NodeRunnerOptions &
 type TraceBody = Readonly<{
   spec?: unknown;
   model?: unknown;
+  root?: unknown;
+  maxStates?: unknown;
   ndjson?: unknown;
   lines?: unknown;
   timeoutMs?: unknown;
+  daemon?: unknown;
+  socket?: unknown;
   onMissingBinary?: unknown;
 }>;
 
@@ -39,7 +43,11 @@ type SessionBody = Readonly<{
   clear?: unknown;
   spec?: unknown;
   model?: unknown;
+  root?: unknown;
+  maxStates?: unknown;
   timeoutMs?: unknown;
+  daemon?: unknown;
+  socket?: unknown;
   onMissingBinary?: unknown;
 }>;
 
@@ -58,6 +66,10 @@ function asOptionalString(value: unknown): string | undefined {
 
 function asOptionalNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function asOptionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
 }
 
 function parseJsonBody<T>(raw: string): T | null {
@@ -95,8 +107,12 @@ function createDispatcher(
         {
           spec: body.spec,
           model: asOptionalString(body.model),
+          root: asOptionalString(body.root),
+          maxStates: asOptionalNumber(body.maxStates),
           ndjson,
           timeoutMs: asOptionalNumber(body.timeoutMs),
+          daemon: asOptionalBoolean(body.daemon),
+          socket: asOptionalString(body.socket),
           onMissingBinary: asMissingPolicy(body.onMissingBinary),
         },
         options,
@@ -163,8 +179,12 @@ function createDispatcher(
         {
           spec: body.spec,
           model: asOptionalString(body.model),
+          root: asOptionalString(body.root),
+          maxStates: asOptionalNumber(body.maxStates),
           ndjson: toNdjson(lines),
           timeoutMs: asOptionalNumber(body.timeoutMs),
+          daemon: asOptionalBoolean(body.daemon),
+          socket: asOptionalString(body.socket),
           onMissingBinary: asMissingPolicy(body.onMissingBinary),
         },
         options,

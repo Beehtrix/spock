@@ -11,6 +11,7 @@ module Minitest
     Trace = ::Spock::Trace::TraceBuilder
     TraceBuilder = ::Spock::Trace::TraceBuilder
     Recorder = ::Spock::Trace::Recorder
+    Driver = ::Spock::Trace::Driver
     Logger = ::Spock::Trace::Logger
     NotificationsBridge = ::Spock::Trace::NotificationsBridge
     CoverageTracker = ::Spock::Trace::CoverageTracker
@@ -46,6 +47,10 @@ module Minitest
 
     def find_binary(spock_bin: nil)
       ::Spock::Trace.find_binary(spock_bin: spock_bin)
+    end
+
+    def drive(**opts, &block)
+      ::Spock::Trace.drive(**opts, &block)
     end
 
     def emit_init(state = nil, **state_kwargs)

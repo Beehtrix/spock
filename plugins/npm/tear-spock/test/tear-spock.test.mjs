@@ -3,18 +3,24 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gen, property, PropertyFailureError } from "@anomaly/tear/pbt";
-import { isLocalTest, isTest } from "@anomaly/tear/mbt";
+import { host, isLocalTest, isTest } from "@anomaly/tear/mbt";
 import {
   assertConforms,
   assertConformsSync,
   checkTrace,
   checkTraceSync,
+  createDriveHandler,
   createSpockTrace,
   findSpockBinary,
+  hostToDriveDriver,
+  runDrive,
+  runHostDrive,
   SpockConformanceError,
+  stripActionPrefix,
   toNdjson,
   withSpock,
 } from "../dist/index.js";
@@ -87,8 +93,35 @@ test("checkTrace and assertConforms verify matching, diverging, and invariant tr
       assert.equal(err.exitCode, 14);
       assert.equal(err.report.outcome.kind, "diverges");
       assert.equal(err.report.outcome.line, 3);
+      assert.match(err.message, /2\/3 state\(s\) matched/);
+      assert.match(err.message, /why:/);
+      assert.match(err.message, /free: spec expects 2, observed 1/);
+      assert.match(err.message, /trace:/);
       assert.ok(err.failure, "conformance failure must attach Tear failure payload");
       assert.equal(err.failure.name, "spock.diverges");
+      return true;
+    },
+  );
+
+  // Coverage gate options + --no-daemon support.
+  const partial = createSpockTrace()
+    .init({ free: 2, held: 0 })
+    .step({ free: 1, held: 1 }, "reserve", []);
+  await assert.rejects(
+    () =>
+      assertConforms(partial, {
+        spec: SPEC,
+        model: "conserved",
+        spockBin,
+        requireAllActions: true,
+        daemon: false,
+      }),
+    (err) => {
+      assert.ok(err instanceof SpockConformanceError);
+      assert.equal(err.exitCode, 16);
+      assert.equal(err.report.outcome.kind, "coverage");
+      assert.match(err.message, /coverage errors:/);
+      assert.match(err.message, /State::cancel/);
       return true;
     },
   );
@@ -165,7 +198,10 @@ test("@anomaly/tear/pbt shrinks random command sequences against spock trace", (
   }
 });
 
-test("withSpock integrates end-to-end with real `@anomaly/tear` CLI (healthy, planted bug + shrink, exact replay)", () => {
+test(
+  "withSpock integrates end-to-end with real `@anomaly/tear` CLI (healthy, planted bug + shrink, exact replay)",
+  { timeout: 30_000 },
+  () => {
   const spockBin = requireSpockBin();
   const env = { ...process.env, SPOCK_BIN: spockBin };
 
@@ -270,4 +306,108 @@ test("withSpock supports concurrent rounds and process-host defaultAct without t
   // After reserve + cancel, net state is { free: 1, held: 1 } (2 steps = hidden step or 0 steps? Wait:
   // with 1 step { free: 2, held: 0 }, spock trace matches cleanly with unlabeled action!)
   await wrapped.check(makeWorld(2, { free: 2, held: 0 }));
+});
+
+test("drive helpers (runDrive + runHostDrive) serve mode = drive JSON stdio protocol", async () => {
+  assert.equal(stripActionPrefix("State::reserve"), "reserve");
+  assert.equal(stripActionPrefix("cancel"), "cancel");
+
+  let closedCount = 0;
+  const ledgerHost = host({
+    open: (ctx) => ({
+      free: 2,
+      held: 0,
+      dropCredit: ctx.bug === "drop-credit",
+    }),
+    act: (app, action) => {
+      if (action === "reserve") {
+        if (app.free <= 0) throw new Error("no free stock");
+        app.free -= 1;
+        app.held += 1;
+      } else if (action === "cancel") {
+        if (app.held <= 0) throw new Error("no held stock");
+        app.held -= 1;
+        if (!app.dropCredit) app.free += 1;
+      } else {
+        throw new Error(`unknown action: ${String(action)}`);
+      }
+      return { free: app.free, held: app.held };
+    },
+    observe: (app) => ({ free: app.free, held: app.held }),
+    close: () => {
+      closedCount += 1;
+    },
+  });
+
+  // 1. Direct createDriveHandler unit check with hostToDriveDriver
+  const driver = hostToDriveDriver(ledgerHost, { bug: "drop-credit" });
+  const handler = createDriveHandler(driver);
+  assert.deepEqual(
+    await handler(JSON.stringify({ op: "reset", run: 0, seed: 42, faults: {} })),
+    { state: { free: 2, held: 0 } },
+  );
+  assert.deepEqual(
+    await handler(JSON.stringify({ op: "step", action: "State::reserve", args: [] })),
+    { state: { free: 1, held: 1 } },
+  );
+  assert.deepEqual(
+    await handler(JSON.stringify({ op: "step", action: "State::cancel", args: [] })),
+    { state: { free: 1, held: 0 } },
+  );
+  assert.equal(await handler(JSON.stringify({ op: "quit" })), null);
+  assert.equal(closedCount, 1);
+
+  // 2. Full stream loop via runHostDrive (healthy host + error handling)
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks = [];
+  output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+  const done = runHostDrive(ledgerHost, { input, output });
+  input.write(`${JSON.stringify({ op: "reset", run: 0, seed: 1, faults: { drop: 5 } })}\n`);
+  input.write(`${JSON.stringify({ op: "step", action: "State::cancel", args: [] })}\n`);
+  input.write(`${JSON.stringify({ op: "step", action: "State::reserve", args: [] })}\n`);
+  input.write(`${JSON.stringify({ op: "step", action: "State::cancel", args: [] })}\n`);
+  input.write(`${JSON.stringify({ op: "quit" })}\n`);
+  input.end();
+  await done;
+
+  assert.equal(closedCount, 2);
+  const responses = chunks
+    .join("")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+  assert.deepEqual(responses, [
+    { state: { free: 2, held: 0 } },
+    { error: "no held stock" },
+    { state: { free: 1, held: 1 } },
+    { state: { free: 2, held: 0 } },
+  ]);
+
+  // 3. Plain runDrive with custom driver
+  const in2 = new PassThrough();
+  const out2 = new PassThrough();
+  const chunks2 = [];
+  out2.on("data", (c) => chunks2.push(c.toString("utf8")));
+  const done2 = runDrive(
+    {
+      reset: () => ({ free: 2, held: 0 }),
+      step: (action) => ({ free: action === "reserve" ? 1 : 2, held: action === "reserve" ? 1 : 0 }),
+    },
+    { input: in2, output: out2 },
+  );
+  in2.write(`${JSON.stringify({ op: "reset", run: 0, seed: 0 })}\n`);
+  in2.write(`${JSON.stringify({ op: "step", action: "State::reserve", args: [] })}\n`);
+  in2.write(`${JSON.stringify({ op: "quit" })}\n`);
+  in2.end();
+  await done2;
+  assert.deepEqual(
+    chunks2
+      .join("")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l)),
+    [{ state: { free: 2, held: 0 } }, { state: { free: 1, held: 1 } }],
+  );
 });

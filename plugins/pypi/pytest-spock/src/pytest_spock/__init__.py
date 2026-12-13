@@ -4,6 +4,7 @@ from spock_trace import (
     EXIT_FOR_KIND,
     CoverageResult,
     CoverageTracker,
+    DriveContext,
     EventMapper,
     LogMapper,
     Recorder,
@@ -17,6 +18,8 @@ from spock_trace import (
     assert_conforms,
     check_trace,
     current_recorder,
+    drive_object,
+    drive_stdio,
     emit_init,
     emit_observe,
     emit_step,
@@ -25,6 +28,7 @@ from spock_trace import (
     resolve_strict_coverage,
     sanitize_state,
     sanitize_value,
+    strip_action_prefix,
 )
 
 from .plugin import SpockFixture, SpockTraceHelper
@@ -32,6 +36,7 @@ from .plugin import SpockFixture, SpockTraceHelper
 __all__ = [
     "CoverageResult",
     "CoverageTracker",
+    "DriveContext",
     "EXIT_FOR_KIND",
     "EventMapper",
     "LogMapper",
@@ -48,6 +53,8 @@ __all__ = [
     "assert_conforms",
     "check_trace",
     "current_recorder",
+    "drive_object",
+    "drive_stdio",
     "emit_init",
     "emit_observe",
     "emit_step",
@@ -56,4 +63,5 @@ __all__ = [
     "resolve_strict_coverage",
     "sanitize_state",
     "sanitize_value",
+    "strip_action_prefix",
 ]

@@ -20,5 +20,5 @@ Gem::Specification.new do |spec|
   spec.require_paths = ["lib"]
 
   spec.add_runtime_dependency "minitest", ">= 5.0", "< 7.0"
-  spec.add_runtime_dependency "spock-trace", "~> 0.15"
+  spec.add_runtime_dependency "spock-trace", "~> 0.17"
 end

@@ -9,7 +9,8 @@
     check/3,
     matches/1,
     summary/1,
-    apply_strict_defaults/1
+    apply_strict_defaults/1,
+    build_args/2
 ]).
 
 -define(DEFAULT_TIMEOUT_MS, 30000).
@@ -251,7 +252,21 @@ build_args(SpecAbs, Opts) ->
     A6 = maybe_flag(A5, "--require-all-fields", maps:get(require_all_fields, Opts, false)),
     A7 = maybe_csv_opt(A6, "--require-fields", maps:get(require_fields, Opts, [])),
     A8 = maybe_int_opt(A7, "--max-stutters", maps:get(max_stutters, Opts, undefined)),
-    A8 ++ ["--json"].
+    A9 =
+        case maps:get(daemon, Opts, undefined) of
+            true -> A8 ++ ["--daemon"];
+            false -> A8 ++ ["--no-daemon"];
+            _ -> A8
+        end,
+    A10 =
+        case maps:get(socket, Opts, undefined) of
+            undefined -> A9;
+            nil -> A9;
+            "" -> A9;
+            <<>> -> A9;
+            Sock -> A9 ++ ["--socket", to_str(Sock)]
+        end,
+    A10 ++ ["--json"].
 
 maybe_opt(Args, _Flag, undefined) -> Args;
 maybe_opt(Args, _Flag, nil) -> Args;

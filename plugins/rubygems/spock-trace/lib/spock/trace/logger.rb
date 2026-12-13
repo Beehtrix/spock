@@ -33,8 +33,12 @@ module Spock
         super(nil)
         @recorder = recorder
         @mapper = mapper
-        @level_mutex = Mutex.new
+        @thread_level_key = :"__spock_trace_logger_level_#{object_id}"
         self.level = level
+      end
+
+      def level
+        Thread.current[@thread_level_key] || super
       end
 
       def debug(progname_or_msg = nil, payload = nil, **kwargs, &block)
@@ -80,13 +84,13 @@ module Spock
       end
       alias log add
 
-      # Compatible with Sidekiq::Logger#with_level
+      # Compatible with Sidekiq::Logger#with_level (thread-safe & re-entrant)
       def with_level(temp_level)
-        prev = level
-        self.level = normalize_level(temp_level)
+        prev = Thread.current[@thread_level_key]
+        Thread.current[@thread_level_key] = normalize_level(temp_level)
         yield
       ensure
-        self.level = prev
+        Thread.current[@thread_level_key] = prev
       end
 
       # Compatible with ActiveSupport::LoggerSilence#silence

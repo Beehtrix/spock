@@ -42,6 +42,29 @@ rec.Step("become_candidate", roleState{Role: "Candidate", Term: 1})
 rec.Step("become_leader", roleState{Role: "Leader", Term: 1})
 ```
 
+### 3. Closed-loop `spock test` (`mode = drive`) stdio driver
+
+```go
+func main() {
+    var l *stockledger.Ledger
+    spocktest.DriveMain(spocktest.DriverFuncs{
+        ResetFunc: func(req spocktest.ResetRequest) (any, error) {
+            l = stockledger.New(2, nil)
+            return l.State(), nil
+        },
+        StepFunc: func(req spocktest.StepRequest) (any, error) {
+            switch req.Action { // ShortAction already stripped ("State::reserve" -> "reserve")
+            case "reserve":
+                l.Reserve()
+            case "cancel":
+                l.Cancel()
+            }
+            return l.State(), nil
+        },
+    })
+}
+```
+
 ### Options
 
 - `spocktest.Partial()` — relax strict coverage defaults for partial scenarios
@@ -50,6 +73,7 @@ rec.Step("become_leader", roleState{Role: "Leader", Term: 1})
 - `spocktest.WithDefaultLogger()` — temporarily install `rec.Logger()` as `slog.Default()` (non-parallel tests)
 - `spocktest.WithSlogMapper(fn)` — translate human-prose `slog.Record` messages into Spock events
 - `spocktest.WithCoverage(tracker)` — accumulate suite-wide coverage across tests
+- `spocktest.WithDaemon()` / `spocktest.WithNoDaemon()` / `spocktest.WithSocket(path)` — opt into or configure `spockd` warm JIT reuse
 
 ## Example
 

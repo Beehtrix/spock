@@ -1,5 +1,6 @@
 // Package spocktest records execution traces from Go programs and validates
-// them against Spock specifications using `spock trace --json`.
+// them against Spock specifications using `spock trace --json`, and provides
+// `ServeDrive`/`DriveMain` helpers for `spock test` (`mode = drive`) stdio drivers.
 //
 // Typical usage inside a Go test:
 //

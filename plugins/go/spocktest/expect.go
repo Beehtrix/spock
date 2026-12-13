@@ -3,6 +3,7 @@ package spocktest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"testing"
@@ -130,6 +131,29 @@ func WithMaxStutters(n int) ExpectOption {
 	}
 }
 
+// WithDaemon submits trace checks to `spockd` (`--daemon`) for warm JIT reuse.
+func WithDaemon() ExpectOption {
+	return func(c *expectConfig) {
+		c.opts.Daemon = true
+		c.opts.NoDaemon = false
+	}
+}
+
+// WithNoDaemon forces local execution (`--no-daemon`) even if `spockd` is running.
+func WithNoDaemon() ExpectOption {
+	return func(c *expectConfig) {
+		c.opts.NoDaemon = true
+		c.opts.Daemon = false
+	}
+}
+
+// WithSocket overrides the `spockd` Unix domain socket path (`--socket`).
+func WithSocket(path string) ExpectOption {
+	return func(c *expectConfig) {
+		c.opts.Socket = path
+	}
+}
+
 // Recorder collects trace observations during a test and automatically checks
 // conformance against a Spock model in t.Cleanup.
 // Recorder is safe for concurrent use by multiple goroutines (including under -race).
@@ -140,8 +164,9 @@ type Recorder struct {
 	minLevel    slog.Level
 	slogMapper  SlogMapper
 
-	mu     sync.Mutex
-	closed bool
+	mu         sync.Mutex
+	closed     bool
+	recordErrs []error
 }
 
 // Expect starts a trace Recorder for `specPath` and `model` and registers a
@@ -208,9 +233,14 @@ func Expect(tb testing.TB, specPath, model string, opts ...ExpectOption) *Record
 		tb.Helper()
 		rec.mu.Lock()
 		rec.closed = true
+		errs := append([]error(nil), rec.recordErrs...)
 		rec.mu.Unlock()
 
 		if tb.Failed() {
+			return
+		}
+		if len(errs) > 0 {
+			tb.Fatalf("spocktest: slog recording error: %v", errors.Join(errs...))
 			return
 		}
 		AssertConforms(tb, rec.trace, specPath, cfg.opts)
@@ -263,15 +293,27 @@ func (r *Recorder) Logger() *slog.Logger {
 	return slog.New(r.Handler())
 }
 
+func (r *Recorder) recordError(err error) error {
+	if err == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if !r.closed {
+		r.recordErrs = append(r.recordErrs, err)
+	}
+	r.mu.Unlock()
+	return err
+}
+
 // Handler returns a slog.Handler backed by this Recorder.
 func (r *Recorder) Handler() slog.Handler {
 	return &slogHandler{rec: r}
 }
 
 type slogHandler struct {
-	rec   *Recorder
-	attrs []slog.Attr
-	group string
+	rec    *Recorder
+	attrs  []slog.Attr
+	groups []string
 }
 
 func (h *slogHandler) Enabled(_ context.Context, level slog.Level) bool {
@@ -296,21 +338,21 @@ func (h *slogHandler) Handle(_ context.Context, record slog.Record) error {
 		}
 		switch kind {
 		case "init":
-			return h.rec.trace.Init(state)
+			return h.rec.recordError(h.rec.trace.Init(state))
 		case "observe":
-			return h.rec.trace.Observe(state)
+			return h.rec.recordError(h.rec.trace.Observe(state))
 		default:
-			return h.rec.trace.Step(action, state)
+			return h.rec.recordError(h.rec.trace.Step(action, state))
 		}
 	}
 
 	state := map[string]any{}
 	if !h.rec.actionsOnly {
 		for _, a := range h.attrs {
-			addAttr(state, h.group, a)
+			addAttr(state, h.groups, a)
 		}
 		record.Attrs(func(a slog.Attr) bool {
-			addAttr(state, h.group, a)
+			addAttr(state, h.groups, a)
 			return true
 		})
 	}
@@ -318,13 +360,13 @@ func (h *slogHandler) Handle(_ context.Context, record slog.Record) error {
 	msg := record.Message
 	switch {
 	case msg == "init":
-		return h.rec.trace.Init(state)
+		return h.rec.recordError(h.rec.trace.Init(state))
 	case msg == "start" && h.rec.trace.Len() == 0:
-		return h.rec.trace.Init(state)
+		return h.rec.recordError(h.rec.trace.Init(state))
 	case msg == "observe" || msg == "":
-		return h.rec.trace.Observe(state)
+		return h.rec.recordError(h.rec.trace.Observe(state))
 	default:
-		return h.rec.trace.Step(msg, state)
+		return h.rec.recordError(h.rec.trace.Step(msg, state))
 	}
 }
 
@@ -332,39 +374,47 @@ func (h *slogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	cp := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
 	cp = append(cp, h.attrs...)
 	cp = append(cp, attrs...)
-	return &slogHandler{rec: h.rec, attrs: cp, group: h.group}
+	return &slogHandler{rec: h.rec, attrs: cp, groups: h.groups}
 }
 
 func (h *slogHandler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
-	next := name
-	if h.group != "" {
-		next = h.group + "." + name
-	}
-	return &slogHandler{rec: h.rec, attrs: h.attrs, group: next}
+	next := make([]string, len(h.groups)+1)
+	copy(next, h.groups)
+	next[len(h.groups)] = name
+	return &slogHandler{rec: h.rec, attrs: h.attrs, groups: next}
 }
 
-func addAttr(dst map[string]any, group string, a slog.Attr) {
+func addAttr(dst map[string]any, groups []string, a slog.Attr) {
 	a.Value = a.Value.Resolve()
-	if a.Equal(slog.Attr{}) || a.Key == "" {
+	if a.Equal(slog.Attr{}) {
+		return
+	}
+	target := dst
+	for _, g := range groups {
+		sub, ok := target[g].(map[string]any)
+		if !ok {
+			sub = map[string]any{}
+			target[g] = sub
+		}
+		target = sub
+	}
+	if a.Value.Kind() == slog.KindGroup && a.Key == "" {
+		for _, sub := range a.Value.Group() {
+			addAttr(target, nil, sub)
+		}
+		return
+	}
+	if a.Key == "" {
 		return
 	}
 	val, ok := sanitizeSlogValue(a.Value)
 	if !ok {
 		return
 	}
-	if group == "" {
-		dst[a.Key] = val
-		return
-	}
-	sub, ok := dst[group].(map[string]any)
-	if !ok {
-		sub = map[string]any{}
-		dst[group] = sub
-	}
-	sub[a.Key] = val
+	target[a.Key] = val
 }
 
 func sanitizeSlogValue(v slog.Value) (any, bool) {
@@ -386,7 +436,7 @@ func sanitizeSlogValue(v slog.Value) (any, bool) {
 	case slog.KindGroup:
 		m := map[string]any{}
 		for _, a := range v.Group() {
-			addAttr(m, "", a)
+			addAttr(m, nil, a)
 		}
 		return m, true
 	case slog.KindAny:

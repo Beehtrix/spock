@@ -1,6 +1,7 @@
 """Zero-dependency trace recorder, logging bridge, and `spock trace` verifier."""
 
 from .coverage import CoverageResult, CoverageTracker
+from .drive import DriveContext, drive_object, drive_stdio, strip_action_prefix
 from .recorder import (
     EventMapper,
     LogMapper,
@@ -29,6 +30,7 @@ from .trace import Trace, sanitize_state, sanitize_value
 __all__ = [
     "CoverageResult",
     "CoverageTracker",
+    "DriveContext",
     "EXIT_FOR_KIND",
     "EventMapper",
     "LogMapper",
@@ -43,6 +45,8 @@ __all__ = [
     "assert_conforms",
     "check_trace",
     "current_recorder",
+    "drive_object",
+    "drive_stdio",
     "emit_init",
     "emit_observe",
     "emit_step",
@@ -51,4 +55,5 @@ __all__ = [
     "resolve_strict_coverage",
     "sanitize_state",
     "sanitize_value",
+    "strip_action_prefix",
 ]

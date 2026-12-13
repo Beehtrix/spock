@@ -163,6 +163,15 @@ export type ConformOptions = Readonly<{
   maxStates?: number | undefined;
   /** Subprocess timeout in milliseconds. Defaults to `30_000`. */
   timeoutMs?: number | undefined;
+  /**
+   * Control `spockd` daemon usage:
+   * - `true` passes `--daemon` (auto-starting `spockd` for warm JIT cache reuse)
+   * - `false` passes `--no-daemon` (forces local execution)
+   * - `undefined` uses Spock's default behavior.
+   */
+  daemon?: boolean | undefined;
+  /** Override the `spockd` Unix domain socket path (`--socket`). */
+  socket?: string | undefined;
   /** Optional suite coverage tracker to record matching traces into. */
   coverage?: CoverageTracker | undefined;
   /**

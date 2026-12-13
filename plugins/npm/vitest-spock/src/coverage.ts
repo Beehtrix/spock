@@ -111,10 +111,19 @@ export function evaluateCoverage(
     }
   }
 
+  const emptyTrackerViolation =
+    snapshot.traces === 0 && (req.requireAllActions === true || req.requireAllFields === true);
   const tooManyStutters = req.maxStutters !== undefined && snapshot.stutters > req.maxStutters;
-  const ok = missingActions.length === 0 && missingFields.length === 0 && !tooManyStutters;
+  const ok =
+    !emptyTrackerViolation &&
+    missingActions.length === 0 &&
+    missingFields.length === 0 &&
+    !tooManyStutters;
 
   const parts: string[] = [];
+  if (emptyTrackerViolation) {
+    parts.push("no conforming traces recorded (cannot verify requireAllActions/requireAllFields)");
+  }
   if (missingActions.length > 0) {
     parts.push(`missing required actions: ${missingActions.join(", ")}`);
   }

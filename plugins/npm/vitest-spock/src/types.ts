@@ -148,8 +148,21 @@ export interface CoverageTracker {
 export type ConformOptions = Readonly<{
   /** Model name declared in the `.spock` file (`--model`). */
   model?: string | undefined;
+  /** Source root for `use` imports (`--root`). */
+  root?: string | undefined;
+  /** Maximum candidate states tracked per trace line (`--max-states`). */
+  maxStates?: number | undefined;
   /** Override timeout in milliseconds for the `spock trace` process. */
   timeoutMs?: number | undefined;
+  /**
+   * Control `spockd` daemon usage:
+   * - `true` passes `--daemon` (auto-starting `spockd` for warm JIT cache reuse)
+   * - `false` passes `--no-daemon` (forces local execution)
+   * - `undefined` uses Spock's default behavior.
+   */
+  daemon?: boolean | undefined;
+  /** Override the `spockd` Unix domain socket path (`--socket`). */
+  socket?: string | undefined;
   /** Behavior when the `spock` binary is unavailable. Defaults to `"fail"`. */
   onMissingBinary?: MissingBinaryPolicy | undefined;
   /** Clear a live `SpockSession` buffer after validating. Defaults to `false`. */
@@ -215,8 +228,12 @@ export type TraceInput = Trace | SpockSession | readonly TraceLine[] | string;
 export type TraceCheckRequest = Readonly<{
   spec: string;
   model?: string | undefined;
+  root?: string | undefined;
+  maxStates?: number | undefined;
   ndjson: string;
   timeoutMs?: number | undefined;
+  daemon?: boolean | undefined;
+  socket?: string | undefined;
   onMissingBinary?: MissingBinaryPolicy | undefined;
 }>;
 
