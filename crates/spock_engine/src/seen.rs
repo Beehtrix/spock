@@ -141,13 +141,15 @@ impl Writer<'_> {
     fn append(&self, state: &[u32], mark: u64) {
         let set = self.set;
         let (chunk, offset) = (self.len / CHUNK, self.len % CHUNK);
-        let cell = &set.arenas[self.worker].chunks[chunk];
+        let arena = &set.arenas[self.worker];
+        let cell = &arena.chunks[chunk];
         let mut base = cell.load(Ordering::Acquire);
         if base.is_null() {
             // u64s, so every mark is 8-aligned: the stride is even.
             let words = vec![0u64; CHUNK * set.stride / 2].into_boxed_slice();
             base = Box::into_raw(words).cast::<u32>();
             cell.store(base, Ordering::Release);
+            arena.made.store(chunk + 1, Ordering::Release);
         }
         // SAFETY: only this writer writes its arena, and nothing published names this entry
         // yet, so no one reads it.
@@ -164,6 +166,8 @@ struct Arena {
     claimed: AtomicBool,
     /// States this arena's writer published.
     published: AtomicUsize,
+    /// Chunks this arena's writer allocated, in order (`0..made`).
+    made: AtomicUsize,
 }
 
 pub struct SeenSet {
@@ -201,6 +205,7 @@ impl SeenSet {
                 chunks: (0..CHUNKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
                 claimed: AtomicBool::new(false),
                 published: AtomicUsize::new(0),
+                made: AtomicUsize::new(0),
             })
             .collect();
         let mark_at = width.next_multiple_of(2);
@@ -380,9 +385,15 @@ impl SeenSet {
 
 impl Drop for SeenSet {
     fn drop(&mut self) {
-        for arena in &self.arenas {
-            for cell in &arena.chunks {
-                let base = cell.load(Ordering::Acquire);
+        for arena in &mut self.arenas {
+            // Each worker allocates its chunks in order `0..made`. The cells from `made` on were
+            // never written, and reading untouched zeroed pages brings half a MiB per arena into
+            // resident memory on macOS for nothing.
+            let made = *arena.made.get_mut();
+            for cell in &mut arena.chunks[..made] {
+                #[cfg(test)]
+                tests::READ.set(tests::READ.get() + 1);
+                let base = *cell.get_mut();
                 if !base.is_null() {
                     // SAFETY: allocated in `append` as a boxed slice of this many u64s.
                     drop(unsafe {
@@ -399,8 +410,25 @@ impl Drop for SeenSet {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::hash;
+
+    thread_local! {
+        /// How many cells of their chunk tables this thread's seen sets read as they drop.
+        pub(super) static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_dropped_seen_set_reads_only_the_chunks_it_made() {
+        let set = SeenSet::new(3, 4, 2);
+        let a = [1, 2, 3];
+        set.writer(0).insert(&a, hash::words(&a), 0);
+        READ.set(0);
+        drop(set);
+        assert_eq!(READ.get(), 1, "one chunk made, of {CHUNKS} in each of two arenas");
+    }
 
     #[test]
     fn a_state_is_new_once() {
