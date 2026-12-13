@@ -85,11 +85,10 @@ enum Command {
     /// exec, or `spock-dst-*` plugins) and `mode = drive` (closed-loop model-driven testing with
     /// automatic counterexample shrinking).
     Test(test_cmd::TestArgs),
-    /// Migrate a TLA+ (.tla and .cfg) specification into an idiomatic, statically typed `.spock` file.
+    /// Migrate a TLA+ (.tla and .cfg) or Quint (.qnt) specification into an idiomatic, statically typed `.spock` file.
     ///
     /// Infers static types (atoms, enums, Option<T>, tagged variants, ranges), normalizes relational
-    /// actions into functional Spock actions, applies semantics-preserving optimizations, and optionally
-    /// verifies state-space parity (`--verify`).
+    /// actions into functional Spock actions, and applies semantics-preserving optimizations.
     Migrate(migrate_cmd::MigrateArgs),
     /// Print spock's skill for coding agents: how to write, check and trace specs.
     ///
