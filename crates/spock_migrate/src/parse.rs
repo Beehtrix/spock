@@ -153,6 +153,9 @@ pub fn merge_extended_modules(modules: Vec<TlaModule>) -> TlaModule {
             }
         }
     }
+    // Remove any imported VARIABLE (e.g. `Stuttering`'s `VARIABLE vars`) that is shadowed by an
+    // operator definition (`vars == <<pc, lock>>`) in the extending module (e.g. `LockHS`).
+    merged.variables.retain(|v| !def_index.contains_key(v));
     merged
 }
 
@@ -227,21 +230,658 @@ pub fn expand_aliased_instances(merged: &mut TlaModule, dir: &Path) {
         }
     }
 
-    if alias_renames.is_empty() {
-        return;
+    if !alias_renames.is_empty() {
+        // Rewrite `Alias!Op` and `Alias!Op(args)` in existing defs (leaving `Alias!Spec` intact).
+        for d in &mut merged.defs {
+            d.body = rewrite_alias_refs(&d.body, &alias_renames);
+        }
+        for a in &mut merged.assumes {
+            a.expr = rewrite_alias_refs(&a.expr, &alias_renames);
+        }
+        // Prepend instanced defs so type inference sees them before dependent defs.
+        let mut existing = std::mem::take(&mut merged.defs);
+        added_defs.append(&mut existing);
+        merged.defs = added_defs;
     }
 
-    // Rewrite `Alias!Op` and `Alias!Op(args)` in existing defs (leaving `Alias!Spec` intact).
-    for d in &mut merged.defs {
-        d.body = rewrite_alias_refs(&d.body, &alias_renames);
+    // Lower higher-order operator calls (e.g. `ChooseOne(S, LAMBDA x : ...)`) and hoist recursive
+    // `LET f[x \in S] == ... f[y] ...` definitions into top-level recursive functions, and inline
+    // non-recursive parameterized `LET F(x, y) == body IN tail` definitions.
+    inline_higher_order_ops(merged);
+    hoist_recursive_let_funcs(merged);
+    inline_let_op_defs(merged);
+}
+
+/// Inline non-recursive parameterized `LET F(x, y) == body IN tail` operator definitions
+/// (e.g. `PaxosCommit`'s `LET Decided(rm, v) == ...`, `CarTalkPuzzle`'s `LET SolutionFor(w, B) == ...`).
+pub fn inline_let_op_defs(module: &mut TlaModule) {
+    for d in &mut module.defs {
+        d.body = inline_let_ops_in_expr(&d.body, 0);
     }
-    for a in &mut merged.assumes {
-        a.expr = rewrite_alias_refs(&a.expr, &alias_renames);
+    for a in &mut module.assumes {
+        a.expr = inline_let_ops_in_expr(&a.expr, 0);
     }
-    // Prepend instanced defs so type inference sees them before dependent defs.
-    let mut existing = std::mem::take(&mut merged.defs);
-    added_defs.append(&mut existing);
-    merged.defs = added_defs;
+}
+
+fn inline_let_ops_in_expr(expr: &Expr, depth: usize) -> Expr {
+    if depth > 12 {
+        return expr.clone();
+    }
+    let sp = expr.span;
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let mut remaining = Vec::new();
+        let mut local_ops: HashMap<String, OpDef> = HashMap::new();
+        for ld in defs {
+            let mut rew_body = inline_let_ops_in_expr(&ld.body, depth + 1);
+            if !local_ops.is_empty() {
+                rew_body = expand_local_op_calls(&rew_body, &local_ops, depth + 1);
+            }
+            if !ld.params.is_empty() && !expr_mentions_ident(&rew_body, &ld.name) {
+                let mut nd = ld.clone();
+                nd.body = rew_body;
+                local_ops.insert(ld.name.clone(), nd);
+            } else {
+                let mut nd = ld.clone();
+                nd.body = rew_body;
+                remaining.push(nd);
+            }
+        }
+        let mut new_body = inline_let_ops_in_expr(body, depth + 1);
+        if !local_ops.is_empty() {
+            new_body = expand_local_op_calls(&new_body, &local_ops, depth + 1);
+        }
+        if remaining.is_empty() {
+            return new_body;
+        }
+        return Expr::new(ExprKind::Let { defs: remaining, body: Box::new(new_body) }, sp);
+    }
+    map_expr_children(expr, &|c| inline_let_ops_in_expr(c, depth))
+}
+
+fn expand_local_op_calls(expr: &Expr, local_ops: &HashMap<String, OpDef>, depth: usize) -> Expr {
+    if depth > 16 {
+        return expr.clone();
+    }
+    if let ExprKind::Apply { callee, args } = &expr.kind
+        && let ExprKind::Ident(n) = &callee.kind
+        && let Some(def) = local_ops.get(n)
+        && def.params.len() == args.len()
+    {
+        let rew_args: Vec<Expr> =
+            args.iter().map(|a| expand_local_op_calls(a, local_ops, depth + 1)).collect();
+        let mut val_map = HashMap::new();
+        let mut fn_map = HashMap::new();
+        for (p, a) in def.params.iter().zip(rew_args) {
+            if p.arity > 0 {
+                fn_map.insert(p.name.clone(), a);
+            } else {
+                val_map.insert(p.name.clone(), a);
+            }
+        }
+        let subst = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
+        return expand_local_op_calls(&subst, local_ops, depth + 1);
+    }
+    map_expr_children(expr, &|c| expand_local_op_calls(c, local_ops, depth))
+}
+
+/// Inline calls to operators with higher-order parameters (`P(_)`, `Op(_, _)`) and beta-reduce
+/// `LAMBDA` / operator-reference arguments so Spock doesn't need higher-order function values.
+pub fn inline_higher_order_ops(module: &mut TlaModule) {
+    let ho_defs: HashMap<String, OpDef> = module
+        .defs
+        .iter()
+        .filter(|d| d.params.iter().any(|p| p.arity > 0))
+        .map(|d| (d.name.clone(), d.clone()))
+        .collect();
+    if ho_defs.is_empty() {
+        return;
+    }
+    for d in &mut module.defs {
+        if ho_defs.contains_key(&d.name) {
+            continue;
+        }
+        d.body = rewrite_ho_calls(&d.body, &ho_defs, 0);
+    }
+    for a in &mut module.assumes {
+        a.expr = rewrite_ho_calls(&a.expr, &ho_defs, 0);
+    }
+    module.defs.retain(|d| !ho_defs.contains_key(&d.name));
+}
+
+fn rewrite_ho_calls(expr: &Expr, ho_defs: &HashMap<String, OpDef>, depth: usize) -> Expr {
+    if depth > 8 {
+        return expr.clone();
+    }
+    if let ExprKind::Apply { callee, args } = &expr.kind
+        && let ExprKind::Ident(name) = &callee.kind
+        && let Some(def) = ho_defs.get(name)
+        && def.params.len() == args.len()
+    {
+        let rew_args: Vec<Expr> = args.iter().map(|a| rewrite_ho_calls(a, ho_defs, depth + 1)).collect();
+        let mut val_map: HashMap<String, Expr> = HashMap::new();
+        let mut fn_map: HashMap<String, Expr> = HashMap::new();
+        for (p, a) in def.params.iter().zip(rew_args) {
+            if p.arity > 0 {
+                fn_map.insert(p.name.clone(), a);
+            } else {
+                val_map.insert(p.name.clone(), a);
+            }
+        }
+        let body = subst_ho_expr(&def.body, &val_map, &fn_map, depth + 1);
+        return rewrite_ho_calls(&body, ho_defs, depth + 1);
+    }
+    map_expr_children(expr, &|c| rewrite_ho_calls(c, ho_defs, depth))
+}
+
+fn subst_ho_expr(
+    expr: &Expr,
+    val_map: &HashMap<String, Expr>,
+    fn_map: &HashMap<String, Expr>,
+    depth: usize,
+) -> Expr {
+    if depth > 12 {
+        return expr.clone();
+    }
+    let sp = expr.span;
+    match &expr.kind {
+        ExprKind::Ident(n) => {
+            if let Some(rep) = val_map.get(n) {
+                return rep.clone();
+            }
+            expr.clone()
+        }
+        ExprKind::Apply { callee, args } => {
+            let new_args: Vec<Expr> =
+                args.iter().map(|a| subst_ho_expr(a, val_map, fn_map, depth)).collect();
+            if let ExprKind::Ident(n) = &callee.kind
+                && let Some(ho_arg) = fn_map.get(n)
+            {
+                match &ho_arg.kind {
+                    ExprKind::Lambda { params, body } if params.len() == new_args.len() => {
+                        let mut inner_vals: HashMap<String, Expr> = HashMap::new();
+                        for (p, a) in params.iter().zip(new_args) {
+                            inner_vals.insert(p.clone(), a);
+                        }
+                        return subst_ho_expr(body, &inner_vals, &HashMap::new(), depth + 1);
+                    }
+                    _ => {
+                        return Expr::new(
+                            ExprKind::Apply { callee: Box::new(ho_arg.clone()), args: new_args },
+                            sp,
+                        );
+                    }
+                }
+            }
+            Expr::new(
+                ExprKind::Apply {
+                    callee: Box::new(subst_ho_expr(callee, val_map, fn_map, depth)),
+                    args: new_args,
+                },
+                sp,
+            )
+        }
+        ExprKind::Quant { kind, bounds, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            let new_bounds: Vec<QuantBound> = bounds
+                .iter()
+                .map(|b| {
+                    let dom = subst_ho_expr(&b.domain, &inner_vals, &inner_fns, depth);
+                    for p in &b.pats {
+                        for n in p.names() {
+                            inner_vals.remove(n);
+                            inner_fns.remove(n);
+                        }
+                    }
+                    QuantBound { pats: b.pats.clone(), domain: dom }
+                })
+                .collect();
+            Expr::new(
+                ExprKind::Quant {
+                    kind: *kind,
+                    bounds: new_bounds,
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        ExprKind::Choose { pat, domain, body } => {
+            let dom = domain.as_ref().map(|d| Box::new(subst_ho_expr(d, val_map, fn_map, depth)));
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            for n in pat.names() {
+                inner_vals.remove(n);
+                inner_fns.remove(n);
+            }
+            Expr::new(
+                ExprKind::Choose {
+                    pat: pat.clone(),
+                    domain: dom,
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            let dom = subst_ho_expr(&bound.domain, val_map, fn_map, depth);
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            for p in &bound.pats {
+                for n in p.names() {
+                    inner_vals.remove(n);
+                    inner_fns.remove(n);
+                }
+            }
+            Expr::new(
+                ExprKind::SetFilter {
+                    bound: Box::new(QuantBound { pats: bound.pats.clone(), domain: dom }),
+                    filter: Box::new(subst_ho_expr(filter, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        ExprKind::SetMap { expr: body, bounds } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            let new_bounds: Vec<QuantBound> = bounds
+                .iter()
+                .map(|b| {
+                    let dom = subst_ho_expr(&b.domain, &inner_vals, &inner_fns, depth);
+                    for p in &b.pats {
+                        for n in p.names() {
+                            inner_vals.remove(n);
+                            inner_fns.remove(n);
+                        }
+                    }
+                    QuantBound { pats: b.pats.clone(), domain: dom }
+                })
+                .collect();
+            Expr::new(
+                ExprKind::SetMap {
+                    expr: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                    bounds: new_bounds,
+                },
+                sp,
+            )
+        }
+        ExprKind::FuncLit { bounds, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            let new_bounds: Vec<QuantBound> = bounds
+                .iter()
+                .map(|b| {
+                    let dom = subst_ho_expr(&b.domain, &inner_vals, &inner_fns, depth);
+                    for p in &b.pats {
+                        for n in p.names() {
+                            inner_vals.remove(n);
+                            inner_fns.remove(n);
+                        }
+                    }
+                    QuantBound { pats: b.pats.clone(), domain: dom }
+                })
+                .collect();
+            Expr::new(
+                ExprKind::FuncLit {
+                    bounds: new_bounds,
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        ExprKind::Let { defs, body } => {
+            let mut inner_vals = val_map.clone();
+            let mut inner_fns = fn_map.clone();
+            let mut new_defs = Vec::with_capacity(defs.len());
+            for ld in defs {
+                let mut d_vals = inner_vals.clone();
+                let mut d_fns = inner_fns.clone();
+                for p in &ld.params {
+                    d_vals.remove(&p.name);
+                    d_fns.remove(&p.name);
+                }
+                let mut nd = ld.clone();
+                nd.body = subst_ho_expr(&ld.body, &d_vals, &d_fns, depth);
+                inner_vals.remove(&ld.name);
+                inner_fns.remove(&ld.name);
+                new_defs.push(nd);
+            }
+            Expr::new(
+                ExprKind::Let {
+                    defs: new_defs,
+                    body: Box::new(subst_ho_expr(body, &inner_vals, &inner_fns, depth)),
+                },
+                sp,
+            )
+        }
+        _ => map_expr_children(expr, &|c| subst_ho_expr(c, val_map, fn_map, depth)),
+    }
+}
+
+/// Hoist recursive `LET f[x \in S] == ... f[y] ... IN tail` into top-level recursive `OpDef`s
+/// `{parent}_{f}(x, ...)` and rewrite `f[arg]` into `{parent}_{f}(arg, ...)`.
+pub fn hoist_recursive_let_funcs(module: &mut TlaModule) {
+    let mut hoisted: Vec<OpDef> = Vec::new();
+    let existing_names: HashSet<String> = module.defs.iter().map(|d| d.name.clone()).collect();
+    let mut used_names = existing_names;
+    for d in &mut module.defs {
+        let outer_params: Vec<String> = d.params.iter().map(|p| p.name.clone()).collect();
+        d.body = hoist_rec_let_in_expr(&d.body, &d.name, &outer_params, &mut used_names, &mut hoisted);
+    }
+    if !hoisted.is_empty() {
+        let mut existing = std::mem::take(&mut module.defs);
+        hoisted.append(&mut existing);
+        module.defs = hoisted;
+    }
+}
+
+fn hoist_rec_let_in_expr(
+    expr: &Expr,
+    parent_name: &str,
+    outer_params: &[String],
+    used_names: &mut HashSet<String>,
+    hoisted: &mut Vec<OpDef>,
+) -> Expr {
+    let sp = expr.span;
+    if let ExprKind::Let { defs, body } = &expr.kind {
+        let mut remaining_defs = Vec::new();
+        let mut rewrites: Vec<(String, String, Vec<String>)> = Vec::new();
+        for ld in defs {
+            if ld.params.is_empty()
+                && let ExprKind::FuncLit { bounds, body: fbody } = &ld.body.kind
+                && bounds.len() == 1
+                && bounds[0].pats.len() == 1
+                && let BoundPat::Ident(param_name) = &bounds[0].pats[0]
+                && expr_mentions_ident(fbody, &ld.name)
+            {
+                let param_name = param_name.clone();
+                let mut fn_name = format!("{parent_name}_{}", ld.name);
+                let mut idx = 2;
+                while !used_names.insert(fn_name.clone()) {
+                    fn_name = format!("{parent_name}_{}_{idx}", ld.name);
+                    idx += 1;
+                }
+                let captured: Vec<String> = outer_params
+                    .iter()
+                    .filter(|op| *op != &param_name && expr_mentions_ident(fbody, op))
+                    .cloned()
+                    .collect();
+                let mut new_fbody = rewrite_func_apply_to_call(fbody, &ld.name, &fn_name, &captured);
+                for (old_f, new_f, cap) in &rewrites {
+                    new_fbody = rewrite_func_apply_to_call(&new_fbody, old_f, new_f, cap);
+                }
+                let mut params = vec![OpParam { name: param_name, arity: 0 }];
+                for c in &captured {
+                    params.push(OpParam { name: c.clone(), arity: 0 });
+                }
+                hoisted.push(OpDef {
+                    name: fn_name.clone(),
+                    params,
+                    body: new_fbody,
+                    is_local: true,
+                    is_recursive: true,
+                    span: ld.span,
+                });
+                rewrites.push((ld.name.clone(), fn_name, captured));
+            } else {
+                let mut nd = ld.clone();
+                nd.body = hoist_rec_let_in_expr(&nd.body, parent_name, outer_params, used_names, hoisted);
+                for (old_f, new_f, cap) in &rewrites {
+                    nd.body = rewrite_func_apply_to_call(&nd.body, old_f, new_f, cap);
+                }
+                remaining_defs.push(nd);
+            }
+        }
+        let mut new_body = hoist_rec_let_in_expr(body, parent_name, outer_params, used_names, hoisted);
+        for (old_f, new_f, cap) in &rewrites {
+            new_body = rewrite_func_apply_to_call(&new_body, old_f, new_f, cap);
+        }
+        if remaining_defs.is_empty() {
+            return new_body;
+        }
+        return Expr::new(ExprKind::Let { defs: remaining_defs, body: Box::new(new_body) }, sp);
+    }
+    map_expr_children_mut(expr, &mut |c| {
+        hoist_rec_let_in_expr(c, parent_name, outer_params, used_names, hoisted)
+    })
+}
+
+fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(n) => n == target,
+        ExprKind::Int(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::NatSet
+        | ExprKind::IntSet
+        | ExprKind::BoolSet
+        | ExprKind::StrSet
+        | ExprKind::PrevFuncVal
+        | ExprKind::Unsupported(_) => false,
+        ExprKind::Prefix(_, a) | ExprKind::Postfix(_, a) | ExprKind::FieldAccess(a, _) => {
+            expr_mentions_ident(a, target)
+        }
+        ExprKind::Infix(_, a, b) => expr_mentions_ident(a, target) || expr_mentions_ident(b, target),
+        ExprKind::ConjList(xs)
+        | ExprKind::DisjList(xs)
+        | ExprKind::SetLit(xs)
+        | ExprKind::TupleLit(xs) => xs.iter().any(|x| expr_mentions_ident(x, target)),
+        ExprKind::Apply { callee, args } | ExprKind::FuncApply { base: callee, args } => {
+            expr_mentions_ident(callee, target) || args.iter().any(|a| expr_mentions_ident(a, target))
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            expr_mentions_ident(cond, target)
+                || expr_mentions_ident(then_br, target)
+                || expr_mentions_ident(else_br, target)
+        }
+        ExprKind::Case { arms, other } => {
+            arms.iter().any(|(c, v)| expr_mentions_ident(c, target) || expr_mentions_ident(v, target))
+                || other.as_ref().is_some_and(|o| expr_mentions_ident(o, target))
+        }
+        ExprKind::Let { defs, body } => {
+            defs.iter().any(|d| expr_mentions_ident(&d.body, target)) || expr_mentions_ident(body, target)
+        }
+        ExprKind::Quant { bounds, body, .. }
+        | ExprKind::FuncLit { bounds, body }
+        | ExprKind::SetMap { expr: body, bounds } => {
+            bounds.iter().any(|b| expr_mentions_ident(&b.domain, target))
+                || expr_mentions_ident(body, target)
+        }
+        ExprKind::UnboundedQuant { body, .. } => expr_mentions_ident(body, target),
+        ExprKind::Choose { domain, body, .. } => {
+            domain.as_ref().is_some_and(|d| expr_mentions_ident(d, target))
+                || expr_mentions_ident(body, target)
+        }
+        ExprKind::SetFilter { bound, filter } => {
+            expr_mentions_ident(&bound.domain, target) || expr_mentions_ident(filter, target)
+        }
+        ExprKind::FuncSet { domain, codomain } => {
+            expr_mentions_ident(domain, target) || expr_mentions_ident(codomain, target)
+        }
+        ExprKind::RecordLit(fs) | ExprKind::RecordSet(fs) => {
+            fs.iter().any(|(_, v)| expr_mentions_ident(v, target))
+        }
+        ExprKind::Except { base, updates } => {
+            expr_mentions_ident(base, target)
+                || updates.iter().any(|u| {
+                    expr_mentions_ident(&u.value, target)
+                        || u.path.iter().any(|p| match p {
+                            ExceptStep::Index(es) => es.iter().any(|e| expr_mentions_ident(e, target)),
+                            ExceptStep::Field(_) => false,
+                        })
+                })
+        }
+        ExprKind::Stutter { action, vars, .. } | ExprKind::Fairness { action, vars, .. } => {
+            expr_mentions_ident(action, target) || expr_mentions_ident(vars, target)
+        }
+        ExprKind::Lambda { body, .. } => expr_mentions_ident(body, target),
+        ExprKind::ModuleRef { op, .. } => expr_mentions_ident(op, target),
+    }
+}
+
+fn rewrite_func_apply_to_call(
+    expr: &Expr,
+    old_name: &str,
+    new_fn: &str,
+    captured: &[String],
+) -> Expr {
+    let sp = expr.span;
+    if let ExprKind::FuncApply { base, args } = &expr.kind
+        && let ExprKind::Ident(n) = &base.kind
+        && n == old_name
+        && args.len() == 1
+    {
+        let mut new_args = vec![rewrite_func_apply_to_call(&args[0], old_name, new_fn, captured)];
+        for c in captured {
+            new_args.push(Expr::new(ExprKind::Ident(c.clone()), sp));
+        }
+        return Expr::new(
+            ExprKind::Apply {
+                callee: Box::new(Expr::new(ExprKind::Ident(new_fn.to_string()), base.span)),
+                args: new_args,
+            },
+            sp,
+        );
+    }
+    map_expr_children(expr, &|c| rewrite_func_apply_to_call(c, old_name, new_fn, captured))
+}
+
+fn map_expr_children<F: Fn(&Expr) -> Expr>(expr: &Expr, f: &F) -> Expr {
+    map_expr_children_mut(expr, &mut |c| f(c))
+}
+
+fn map_expr_children_mut<F: FnMut(&Expr) -> Expr>(expr: &Expr, f: &mut F) -> Expr {
+    let sp = expr.span;
+    let kind = match &expr.kind {
+        ExprKind::Ident(_)
+        | ExprKind::Int(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::NatSet
+        | ExprKind::IntSet
+        | ExprKind::BoolSet
+        | ExprKind::StrSet
+        | ExprKind::PrevFuncVal
+        | ExprKind::Unsupported(_) => {
+            return expr.clone();
+        }
+        ExprKind::Prefix(op, a) => ExprKind::Prefix(*op, Box::new(f(a))),
+        ExprKind::Postfix(op, a) => ExprKind::Postfix(*op, Box::new(f(a))),
+        ExprKind::Infix(op, a, b) => ExprKind::Infix(op.clone(), Box::new(f(a)), Box::new(f(b))),
+        ExprKind::ConjList(xs) => ExprKind::ConjList(xs.iter().map(&mut *f).collect()),
+        ExprKind::DisjList(xs) => ExprKind::DisjList(xs.iter().map(&mut *f).collect()),
+        ExprKind::Apply { callee, args } => ExprKind::Apply {
+            callee: Box::new(f(callee)),
+            args: args.iter().map(&mut *f).collect(),
+        },
+        ExprKind::FuncApply { base, args } => ExprKind::FuncApply {
+            base: Box::new(f(base)),
+            args: args.iter().map(&mut *f).collect(),
+        },
+        ExprKind::FieldAccess(a, field) => ExprKind::FieldAccess(Box::new(f(a)), field.clone()),
+        ExprKind::If { cond, then_br, else_br } => ExprKind::If {
+            cond: Box::new(f(cond)),
+            then_br: Box::new(f(then_br)),
+            else_br: Box::new(f(else_br)),
+        },
+        ExprKind::Case { arms, other } => ExprKind::Case {
+            arms: arms.iter().map(|(c, v)| (f(c), f(v))).collect(),
+            other: other.as_ref().map(|o| Box::new(f(o))),
+        },
+        ExprKind::Let { defs, body } => ExprKind::Let {
+            defs: defs
+                .iter()
+                .map(|d| {
+                    let mut nd = d.clone();
+                    nd.body = f(&d.body);
+                    nd
+                })
+                .collect(),
+            body: Box::new(f(body)),
+        },
+        ExprKind::Quant { kind, bounds, body } => ExprKind::Quant {
+            kind: *kind,
+            bounds: bounds
+                .iter()
+                .map(|b| QuantBound { pats: b.pats.clone(), domain: f(&b.domain) })
+                .collect(),
+            body: Box::new(f(body)),
+        },
+        ExprKind::UnboundedQuant { kind, vars, body } => ExprKind::UnboundedQuant {
+            kind: *kind,
+            vars: vars.clone(),
+            body: Box::new(f(body)),
+        },
+        ExprKind::Choose { pat, domain, body } => ExprKind::Choose {
+            pat: pat.clone(),
+            domain: domain.as_ref().map(|d| Box::new(f(d))),
+            body: Box::new(f(body)),
+        },
+        ExprKind::SetLit(xs) => ExprKind::SetLit(xs.iter().map(&mut *f).collect()),
+        ExprKind::SetFilter { bound, filter } => ExprKind::SetFilter {
+            bound: Box::new(QuantBound { pats: bound.pats.clone(), domain: f(&bound.domain) }),
+            filter: Box::new(f(filter)),
+        },
+        ExprKind::SetMap { expr: body, bounds } => ExprKind::SetMap {
+            expr: Box::new(f(body)),
+            bounds: bounds
+                .iter()
+                .map(|b| QuantBound { pats: b.pats.clone(), domain: f(&b.domain) })
+                .collect(),
+        },
+        ExprKind::TupleLit(xs) => ExprKind::TupleLit(xs.iter().map(&mut *f).collect()),
+        ExprKind::FuncLit { bounds, body } => ExprKind::FuncLit {
+            bounds: bounds
+                .iter()
+                .map(|b| QuantBound { pats: b.pats.clone(), domain: f(&b.domain) })
+                .collect(),
+            body: Box::new(f(body)),
+        },
+        ExprKind::FuncSet { domain, codomain } => {
+            ExprKind::FuncSet { domain: Box::new(f(domain)), codomain: Box::new(f(codomain)) }
+        }
+        ExprKind::RecordLit(fs) => {
+            ExprKind::RecordLit(fs.iter().map(|(k, v)| (k.clone(), f(v))).collect())
+        }
+        ExprKind::RecordSet(fs) => {
+            ExprKind::RecordSet(fs.iter().map(|(k, v)| (k.clone(), f(v))).collect())
+        }
+        ExprKind::Except { base, updates } => ExprKind::Except {
+            base: Box::new(f(base)),
+            updates: updates
+                .iter()
+                .map(|u| ExceptUpdate {
+                    path: u
+                        .path
+                        .iter()
+                        .map(|p| match p {
+                            ExceptStep::Field(n) => ExceptStep::Field(n.clone()),
+                            ExceptStep::Index(es) => {
+                                ExceptStep::Index(es.iter().map(&mut *f).collect())
+                            }
+                        })
+                        .collect(),
+                    value: f(&u.value),
+                })
+                .collect(),
+        },
+        ExprKind::Stutter { no_stutter, action, vars } => ExprKind::Stutter {
+            no_stutter: *no_stutter,
+            action: Box::new(f(action)),
+            vars: Box::new(f(vars)),
+        },
+        ExprKind::Fairness { strong, vars, action } => ExprKind::Fairness {
+            strong: *strong,
+            vars: Box::new(f(vars)),
+            action: Box::new(f(action)),
+        },
+        ExprKind::Lambda { params, body } => {
+            ExprKind::Lambda { params: params.clone(), body: Box::new(f(body)) }
+        }
+        ExprKind::ModuleRef { prefix, op } => {
+            ExprKind::ModuleRef { prefix: prefix.clone(), op: Box::new(f(op)) }
+        }
+    };
+    Expr::new(kind, sp)
 }
 
 fn find_module_file(mod_name: &str, dir: &Path) -> Option<PathBuf> {
@@ -253,6 +893,12 @@ fn find_module_file(mod_name: &str, dir: &Path) -> Option<PathBuf> {
         let up = parent.join(format!("{mod_name}.tla"));
         if up.exists() {
             return Some(up);
+        }
+        if let Some(gp) = parent.parent() {
+            let up2 = gp.join(format!("{mod_name}.tla"));
+            if up2.exists() {
+                return Some(up2);
+            }
         }
         if let Ok(entries) = std::fs::read_dir(parent) {
             for e in entries.flatten() {

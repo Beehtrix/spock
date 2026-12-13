@@ -77,57 +77,67 @@ def main(argv: list[str]) -> int:
             effective_cfg = str(tmp_cfg)
 
     spock = find_spock()
-    cmd = [spock, "migrate", tla_path]
-    if effective_cfg:
-        cmd.append(effective_cfg)
-    cmd.extend(["--verify", "--json"])
+    with tempfile.TemporaryDirectory(prefix="spock_tlc_run_") as tmpd:
+        out_spock = Path(tmpd) / "migrated.spock"
+        cmd = [spock, "migrate", tla_path]
+        if effective_cfg:
+            cmd.append(effective_cfg)
+        cmd.extend(["-o", str(out_spock), "--json"])
 
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    finally:
-        if tmp_cfg and tmp_cfg.exists():
-            tmp_cfg.unlink(missing_ok=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            if tmp_cfg and tmp_cfg.exists():
+                tmp_cfg.unlink(missing_ok=True)
 
-    try:
-        data = json.loads(proc.stdout)
-    except Exception:
-        print(proc.stderr or proc.stdout or f"spock migrate exited {proc.returncode}", file=sys.stderr)
+        try:
+            data = json.loads(proc.stdout)
+        except Exception:
+            print(proc.stderr or proc.stdout or f"spock migrate exited {proc.returncode}", file=sys.stderr)
+            return 150
+
+        tc_errs = data.get("typecheck_errors", [])
+        if tc_errs:
+            print("Error: migrated Spock spec failed typecheck:", file=sys.stderr)
+            for e in tc_errs[:10]:
+                print(f"  {e}", file=sys.stderr)
+            return 150
+
+        chk = subprocess.run(
+            [spock, "check", "--exact", "--json", str(out_spock)],
+            capture_output=True,
+            text=True,
+        )
+
+    line = next((ln for ln in chk.stdout.splitlines() if ln.strip().startswith("{")), "")
+    if not line:
+        print(chk.stderr or chk.stdout or f"spock check exited {chk.returncode}", file=sys.stderr)
         return 150
 
-    tc_errs = data.get("typecheck_errors", [])
-    if tc_errs:
-        print("Error: migrated Spock spec failed typecheck:", file=sys.stderr)
-        for e in tc_errs[:10]:
-            print(f"  {e}", file=sys.stderr)
-        return 150
-
-    v = data.get("verify")
-    if not v:
-        print("Error: no verification result from spock migrate", file=sys.stderr)
-        return 150
-
+    v = json.loads(line)
     generated = v.get("generated", 0)
     distinct = v.get("distinct", 0)
-    outcome = v.get("outcome", "")
+    out_obj = v.get("outcome", {})
+    kind = out_obj.get("kind", "") if isinstance(out_obj, dict) else str(out_obj)
 
-    if outcome == "Ok":
-        print(f"Model checking completed. No error has been found.")
+    if kind == "ok":
+        print("Model checking completed. No error has been found.")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 0
-    if "Deadlock" in outcome:
+    if kind == "deadlock":
         print("Error: Deadlock reached.")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 11
-    if "InvariantViolated" in outcome or "AssumptionFailed" in outcome or "ActionConstraint" in outcome:
-        print(f"Error: Invariant violated ({outcome}).")
+    if kind in ("invariant_violated", "assumption_failed", "action_constraint_violated"):
+        print(f"Error: Invariant violated ({kind}).")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 12
-    if "TemporalViolated" in outcome or "Liveness" in outcome or "PropertyViolated" in outcome:
-        print(f"Error: Temporal properties were violated ({outcome}).")
+    if kind in ("temporal_violated", "liveness_violated", "property_violated"):
+        print(f"Error: Temporal properties were violated ({kind}).")
         print(f"{generated} states generated, {distinct} distinct states found, 0 states left on queue.")
         return 13
 
-    print(f"Error: {outcome}", file=sys.stderr)
+    print(f"Error: {kind}", file=sys.stderr)
     return 150
 
 
