@@ -306,12 +306,17 @@ export class VerifierSandbox extends DurableObject<Env> {
     timeoutMs: number,
   ): Promise<void> {
     const container = this.getContainer();
+    const image = container.images.verifier;
+    if (!image) {
+      throw new Error("container image 'verifier' is not configured in cloudflare.config.ts");
+    }
+    const prevImage = await this.ctx.storage.get<string>("verifierImage").catch(() => undefined);
+    if (container.running && prevImage !== image) {
+      await container.destroy().catch(() => undefined);
+      this.syncedHashes.clear();
+    }
     if (!container.running) {
       this.syncedHashes.clear();
-      const image = container.images.verifier;
-      if (!image) {
-        throw new Error("container image 'verifier' is not configured in cloudflare.config.ts");
-      }
       container.start({
         image,
         instance: instanceType,
@@ -321,6 +326,7 @@ export class VerifierSandbox extends DurableObject<Env> {
           RUNNER_ID: `verifier-${this.ctx.id.toString().slice(0, 12)}`,
         },
       });
+      await this.ctx.storage.put("verifierImage", image).catch(() => undefined);
     }
     this.observeExit();
     await container.setInactivityTimeout(timeoutMs);
