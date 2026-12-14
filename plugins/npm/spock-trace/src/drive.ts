@@ -1,4 +1,6 @@
 import { createInterface } from "node:readline";
+
+import { stringify } from "./json.js";
 import type { TraceState } from "./types.js";
 
 /** Context passed to `DriveSpec.reset` when Spock starts a new run or shrink trial. */
@@ -196,7 +198,7 @@ export async function runDrive<S extends TraceState = TraceState>(
       const result = await dispatch(line);
       if (result.response !== undefined) {
         options?.onMessage?.("out", result.response);
-        await writeLine(output, `${JSON.stringify(result.response)}\n`);
+        await writeLine(output, `${stringify(result.response)}\n`);
       }
       if (result.quit) {
         rl.close();

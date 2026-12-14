@@ -1,3 +1,4 @@
+import { stringify } from "./json.js";
 import type { TraceState } from "./types.js";
 
 /** Default in-memory HTTP control-plane endpoint exposed by `spock-dst-wasm` (WASI P2). */
@@ -429,13 +430,13 @@ export class DstEmitter {
 
   /** Emit the initial state line (`{"state": ...}`). */
   init(state: TraceState): void {
-    this.#write(JSON.stringify({ state }));
+    this.#write(stringify({ state }));
     this.#count += 1;
   }
 
   /** Emit a transition with arguments (`{"action": ..., "args": [...], "state": ...}`). */
   step(action: string, args: readonly unknown[], state: TraceState): void {
-    this.#write(JSON.stringify({ action, args, state }));
+    this.#write(stringify({ action, args, state }));
     this.#count += 1;
   }
 

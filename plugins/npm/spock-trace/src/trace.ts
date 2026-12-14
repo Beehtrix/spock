@@ -1,3 +1,4 @@
+import { stringify } from "./json.js";
 import { isPlainObject } from "./sanitize.js";
 import type { Recorder, Trace, TraceArgs, TraceInput, TraceLine, TraceState } from "./types.js";
 
@@ -101,7 +102,7 @@ export function validateTraceLine(line: TraceLine, lineNumber?: number): TraceLi
 export function toNdjson(lines: readonly TraceLine[]): string {
   if (lines.length === 0) return "";
   return `${lines
-    .map((line, i) => JSON.stringify(validateTraceLine(line, i + 1)))
+    .map((line, i) => stringify(validateTraceLine(line, i + 1)))
     .join("\n")}\n`;
 }
 

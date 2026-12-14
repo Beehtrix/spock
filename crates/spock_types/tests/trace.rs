@@ -470,3 +470,31 @@ model m { init = State::init; next = State::stay; }
         .expect("empty object for Map is valid");
     assert_eq!(ok.events.len(), 1);
 }
+
+#[test]
+fn a_js_negative_zero_reads_as_the_integer_zero() {
+    // JavaScript has one number type, so an Int field that a program fills with
+    // `-0` reaches spock as `-0` or `-0.0`. Both name the integer 0: spock-trace
+    // keeps the sign only for float fields, and a trace that names an Int
+    // should still read back.
+    let source = "struct State { n: Int }
+impl State {
+    action init() -> State { State { n: 0 } }
+    action next(self) -> State { self }
+}
+model m {
+    init = State::init;
+    next = State::next;
+    deadlock = false;
+}
+";
+    let program = spock_types::load("t.spock", source, Some("m")).expect("it loads");
+    for text in ["{}\n{\"state\": {\"n\": -0}}\n", "{}\n{\"state\": {\"n\": -0.0}}\n"] {
+        let trace = read(&program, text);
+        assert_eq!(
+            trace.events[1].state,
+            Seen::Fields(vec![Seen::Is(Value::Int(0))]),
+            "for {text:?}"
+        );
+    }
+}

@@ -872,11 +872,15 @@ impl Reader<'_> {
             }
             (J::Number(n), Type::Int | Type::Range { .. }) => match n.as_i64() {
                 Some(n) => whole(Value::Int(n)),
+                // JS has one number type: an Int field that a program fills
+                // with `-0` arrives as `-0` or `-0.0`, which is the integer 0.
+                None if n.as_f64() == Some(-0.0) => whole(Value::Int(0)),
                 None => Err(expected()),
             },
             (J::Number(n), Type::Nat) => match n.as_i64() {
                 Some(n) if n >= 0 => whole(Value::Int(n)),
                 Some(n) => Err(format!("{path}: expected Nat, found {n}: a Nat is never negative")),
+                None if n.as_f64() == Some(-0.0) => whole(Value::Int(0)),
                 None => Err(expected()),
             },
             (J::String(name), Type::Def(id)) => match &program.def(*id).kind {
