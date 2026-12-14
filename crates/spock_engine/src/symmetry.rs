@@ -53,6 +53,9 @@ pub(crate) struct Symmetry {
     invariant_slots: Vec<u32>,
     /// Remaining slots ordered cheapest-first (scalar map slots -> atoms -> non-renamed -> compound).
     varying_slots: Vec<u32>,
+    /// Number of leading `varying_slots` that are pure immediate scalars or atoms (cost <= 1),
+    /// evaluated in Pass 1 without touching `Store` or `Renamer::value`.
+    prefix_len: usize,
     /// `varying_renamed[i] == renamed[varying_slots[i]]`.
     varying_renamed: Vec<bool>,
     /// For each renaming `k`, `varying_sources[k][i] == sources[k][varying_slots[i]]`.
@@ -170,6 +173,7 @@ impl Symmetry {
             }
         }
         varying_slots.sort_by_key(|&s| (slot_cost[s as usize], s));
+        let prefix_len = varying_slots.iter().take_while(|&&s| slot_cost[s as usize] <= 1).count();
         let varying_renamed: Vec<bool> =
             varying_slots.iter().map(|&s| renamed[s as usize]).collect();
         let varying_sources: Vec<Vec<u32>> = sources
@@ -182,6 +186,7 @@ impl Symmetry {
             sources,
             invariant_slots,
             varying_slots,
+            prefix_len,
             varying_renamed,
             varying_sources,
         }))
@@ -303,9 +308,28 @@ pub(crate) struct Renamer {
     cache_entries: usize,
     best: Vec<Word>,
     candidate: Vec<Word>,
+    /// Permutations tied for the minimum after the scalar/atom prefix pass (`usize::MAX` = identity).
+    min_perms: Vec<usize>,
     /// Reusable stack scratch buffers for zero-allocation recursive renaming.
     scratch: Vec<Word>,
     pairs: Vec<(Word, Word)>,
+}
+
+/// Fast inline compare for immediate words (Bool/Atom/Ctor/small Int), falling back to `order::cmp`.
+#[inline(always)]
+fn fast_cmp(store: &crate::store::Store, a: Word, b: Word) -> Ordering {
+    if !a.is_compound() && !b.is_compound() {
+        let (ta, tb) = (a.tag(), b.tag());
+        if ta == tb {
+            if matches!(ta, Tag::Bool | Tag::Atom | Tag::Ctor) {
+                return a.raw().cmp(&b.raw());
+            }
+            if let (Some(x), Some(y)) = (a.as_small(), b.as_small()) {
+                return x.cmp(&y);
+            }
+        }
+    }
+    order::cmp(store, a, b)
 }
 
 /// Cached renamings a worker keeps before it starts over.
@@ -341,18 +365,101 @@ impl Renamer {
             self.best.push(state[s as usize]);
         }
         let inv_len = self.best.len();
-        for &s in &sym.varying_slots {
+        let prefix = sym.prefix_len;
+        let varying_len = sym.varying_slots.len();
+        if prefix == 0 {
+            for &s in &sym.varying_slots {
+                self.best.push(state[s as usize]);
+            }
+            for (k, perm) in sym.perms.iter().enumerate() {
+                let sources = &sym.varying_sources[k];
+                let mut order = Ordering::Equal;
+                self.candidate.clear();
+                for (j, (&src, &renamed)) in sources.iter().zip(&sym.varying_renamed).enumerate() {
+                    let w = state[src as usize];
+                    let w = if renamed { self.value(heap, perm, Some(k), w) } else { w };
+                    let b = self.best[inv_len + j];
+                    if order == Ordering::Equal && w != b {
+                        order = fast_cmp(heap.store, w, b);
+                        if order == Ordering::Greater {
+                            break;
+                        }
+                    }
+                    self.candidate.push(w);
+                }
+                if order == Ordering::Less {
+                    self.best[inv_len..].copy_from_slice(&self.candidate);
+                }
+            }
+            return &self.best;
+        }
+        // Pass 1: filter permutations using ONLY the scalar/atom prefix (zero `Renamer::value`
+        // or `StoreWriter::intern` calls!). Only permutations tied for the minimum proceed to Pass 2.
+        for &s in &sym.varying_slots[..prefix] {
             self.best.push(state[s as usize]);
         }
+        self.min_perms.clear();
+        self.min_perms.push(usize::MAX); // identity
         for (k, perm) in sym.perms.iter().enumerate() {
             let sources = &sym.varying_sources[k];
             let mut order = Ordering::Equal;
             self.candidate.clear();
-            for (j, (&src, &renamed)) in sources.iter().zip(&sym.varying_renamed).enumerate() {
-                let w = state[src as usize];
-                let w = if renamed { self.value(heap, perm, Some(k), w) } else { w };
-                if order == Ordering::Equal && w != self.best[inv_len + j] {
-                    order = order::cmp(heap.store, w, self.best[inv_len + j]);
+            for j in 0..prefix {
+                let w = state[sources[j] as usize];
+                let w = if sym.varying_renamed[j] && w.tag() == Tag::Atom {
+                    perm.atom(w)
+                } else {
+                    w
+                };
+                let b = self.best[inv_len + j];
+                if order == Ordering::Equal && w != b {
+                    order = fast_cmp(heap.store, w, b);
+                    if order == Ordering::Greater {
+                        break;
+                    }
+                }
+                self.candidate.push(w);
+            }
+            match order {
+                Ordering::Greater => {}
+                Ordering::Equal => self.min_perms.push(k),
+                Ordering::Less => {
+                    self.best[inv_len..inv_len + prefix].copy_from_slice(&self.candidate);
+                    self.min_perms.clear();
+                    self.min_perms.push(k);
+                }
+            }
+        }
+        if prefix == varying_len {
+            return &self.best;
+        }
+        // Pass 2: evaluate compound suffix ONLY for the surviving `min_perms` (usually 1!).
+        let first = self.min_perms[0];
+        if first == usize::MAX {
+            for &s in &sym.varying_slots[prefix..] {
+                self.best.push(state[s as usize]);
+            }
+        } else {
+            let perm = &sym.perms[first];
+            let sources = &sym.varying_sources[first];
+            for j in prefix..varying_len {
+                let w = state[sources[j] as usize];
+                let w = if sym.varying_renamed[j] { self.value(heap, perm, Some(first), w) } else { w };
+                self.best.push(w);
+            }
+        }
+        for idx in 1..self.min_perms.len() {
+            let k = self.min_perms[idx];
+            let perm = &sym.perms[k];
+            let sources = &sym.varying_sources[k];
+            let mut order = Ordering::Equal;
+            self.candidate.clear();
+            for j in prefix..varying_len {
+                let w = state[sources[j] as usize];
+                let w = if sym.varying_renamed[j] { self.value(heap, perm, Some(k), w) } else { w };
+                let b = self.best[inv_len + j];
+                if order == Ordering::Equal && w != b {
+                    order = fast_cmp(heap.store, w, b);
                     if order == Ordering::Greater {
                         break;
                     }
@@ -360,7 +467,7 @@ impl Renamer {
                 self.candidate.push(w);
             }
             if order == Ordering::Less {
-                self.best[inv_len..].copy_from_slice(&self.candidate);
+                self.best[inv_len + prefix..].copy_from_slice(&self.candidate);
             }
         }
         &self.best

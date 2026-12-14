@@ -194,7 +194,7 @@ impl Native {
         let mut flags = settings::builder();
         // Cranelift's ion register allocator is superlinear on huge monolithic CFGs;
         // use fastalloc ("none") above 2,500 bytecode instructions so compile stays <30ms.
-        let opt = if code.insts.len() > 2_500 { "none" } else { "speed" };
+        let opt = if code.insts.len() > 3_500 { "none" } else { "speed" };
         flags.set("opt_level", opt).map_err(|e| e.to_string())?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?

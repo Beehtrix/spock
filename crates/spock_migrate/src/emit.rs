@@ -3332,7 +3332,10 @@ impl<'a> Emitter<'a> {
             // Auto-unwrap `Option<T>` when a non-Option `T` is expected (including non-finite
             // `Option<Int>` via `match` and `Option<Sum>` -> `T`!).
             let unwrapped = if inner.is_finite_type(self.env) {
-                format!("(choose _opt_v: {} {{ {raw} == Some(_opt_v) }})", inner.render())
+                format!(
+                    "(match {raw} {{ Some(_opt_v) => _opt_v, None => (choose _opt_v: {} {{ false }}) }})",
+                    inner.render()
+                )
             } else {
                 let def_s = self.emit_default_val(&inner);
                 format!("(match {raw} {{ Some(_opt_v) => _opt_v, None => {def_s} }})")
@@ -4041,7 +4044,8 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 // If `Seq<T>` is expected for `[i \in 1..N |-> body(i)]` (e.g. CheckpointCoordination's
-                // `BlankLog`, `WriteLog`, `MergeLogs`), lower to `_seq_from_k(N, fn(i: Int) { body(i) })`!
+                // `BlankLog`, `WriteLog`, `MergeLogs`), unroll small known constants `0..=8` directly
+                // into a flat sequence literal, otherwise lower to `_seq_from_k(N, fn(i: Int) { body(i) })`!
                 if let Some(Ty::Seq(et)) = expected
                     && bounds.len() == 1
                     && bounds[0].pats.len() == 1
@@ -4049,12 +4053,6 @@ impl<'a> Emitter<'a> {
                     && let Some(hi_s) = self.try_seq_upper_bound(&bounds[0].domain, scope)
                 {
                     let elem_ty_str = et.render();
-                    let idx = self.seq_from_helpers.len();
-                    let helper = self
-                        .seq_from_helpers
-                        .entry(elem_ty_str.clone())
-                        .or_insert_with(|| format!("_seq_from_{idx}"))
-                        .clone();
                     let mut inner = scope.clone();
                     let sp_i = fresh_local_name(iv, &inner);
                     inner.locals.insert(iv.clone(), sp_i.clone());
@@ -4063,6 +4061,44 @@ impl<'a> Emitter<'a> {
                     if val_s == "None" && matches!(et.as_ref(), Ty::Option(_)) {
                         val_s = format!("{{ let _none: {elem_ty_str} = None; _none }}");
                     }
+                    let const_n: Option<i64> = hi_s.parse::<i64>().ok().or_else(|| {
+                        let cname = if let ExprKind::Infix(InfixOp::Range, _, hi) = &bounds[0].domain.kind
+                            && let ExprKind::Ident(cn) = &hi.kind
+                        {
+                            Some(cn.as_str())
+                        } else {
+                            None
+                        };
+                        self.cfg
+                            .constants
+                            .iter()
+                            .find(|c| {
+                                cname.is_some_and(|n| c.name == n)
+                                    || to_snake(&c.name).to_ascii_uppercase() == hi_s
+                                    || c.name == hi_s
+                            })
+                            .and_then(|c| match &c.kind {
+                                crate::cfg::AssignKind::Value(crate::cfg::CfgVal::Int(k)) => Some(*k),
+                                _ => None,
+                            })
+                    });
+                    if let Some(n) = const_n
+                        && (0..=8).contains(&n)
+                    {
+                        if n == 0 {
+                            return "[]".into();
+                        }
+                        let elems: Vec<String> = (1..=n)
+                            .map(|k| format!("{{ let {sp_i}: Int = {k}; {val_s} }}"))
+                            .collect();
+                        return format!("[{}]", elems.join(", "));
+                    }
+                    let idx = self.seq_from_helpers.len();
+                    let helper = self
+                        .seq_from_helpers
+                        .entry(elem_ty_str.clone())
+                        .or_insert_with(|| format!("_seq_from_{idx}"))
+                        .clone();
                     return format!("{helper}({hi_s}, fn({sp_i}: Int) {{ {val_s} }})");
                 }
                 let mut inner = scope.clone();
@@ -4178,7 +4214,7 @@ impl<'a> Emitter<'a> {
                     let idx = (n - 1) as usize;
                     if inner.is_finite_type(self.env) {
                         return format!(
-                            "(choose _opt_v: {} {{ {b_raw} == Some(_opt_v) }}).{idx}",
+                            "(match {b_raw} {{ Some(_opt_v) => _opt_v.{idx}, None => (choose _opt_v: {} {{ false }}).{idx} }})",
                             inner.render(),
                         );
                     }
@@ -4401,31 +4437,40 @@ impl<'a> Emitter<'a> {
                 let mut bty = self.guess_expr_ty(base, scope);
                 if let Some(Ty::Option(inner)) = &bty {
                     if let Ty::Struct(stn) = inner.as_ref() {
-                        let set_s = self.set_expr_for_type(inner);
-                        if !set_s.contains("TODO") {
-                            return format!(
-                                "(choose _opt_v in {set_s} {{ {b} == Some(_opt_v) }}).{}",
-                                to_snake(field)
-                            );
-                        }
                         if let Some(sd) = self.env.structs.get(stn)
                             && let Some((_, fty)) = sd.fields.iter().find(|(k, _)| k == field)
                         {
-                            let def_s = self.emit_default_val(fty);
+                            let def_s = if fty.is_finite_type(self.env) {
+                                format!("(choose _opt_v: {} {{ false }})", fty.render())
+                            } else {
+                                self.emit_default_val(fty)
+                            };
                             return format!(
                                 "(match {b} {{ Some(_ov) => _ov.{}, None => {def_s} }})",
+                                to_snake(field),
+                            );
+                        }
+                        let set_s = self.set_expr_for_type(inner);
+                        if !set_s.contains("TODO") {
+                            return format!(
+                                "(match {b} {{ Some(_opt_v) => _opt_v.{}, None => (choose _opt_v in {set_s} {{ false }}).{} }})",
+                                to_snake(field),
                                 to_snake(field),
                             );
                         }
                     } else if let Ty::TaggedEnum(tn) = inner.as_ref()
                         && inner.is_finite_type(self.env)
                     {
-                        b = format!("(choose _opt_v: {tn} {{ {b} == Some(_opt_v) }})");
+                        b = format!(
+                            "(match {b} {{ Some(_opt_v) => _opt_v, None => (choose _opt_v: {tn} {{ false }}) }})"
+                        );
                         bty = Some((**inner).clone());
                     } else if let Ty::Sum(sn) = inner.as_ref()
                         && inner.is_finite_type(self.env)
                     {
-                        b = format!("(choose _opt_v: {sn} {{ {b} == Some(_opt_v) }})");
+                        b = format!(
+                            "(match {b} {{ Some(_opt_v) => _opt_v, None => (choose _opt_v: {sn} {{ false }}) }})"
+                        );
                         bty = Some((**inner).clone());
                     }
                 }
@@ -6608,7 +6653,7 @@ impl<'a> Emitter<'a> {
                                 Ty::Option(inner) => {
                                     let ir = inner.render();
                                     format!(
-                                        "Some(((choose _opt_v: {ir} {{ {e_var} == Some(_opt_v) }}).1, (choose _opt_v: {ir} {{ {e_var} == Some(_opt_v) }}).0))"
+                                        "(match {e_var} {{ Some(_opt_v) => Some((_opt_v.1, _opt_v.0)), None => Some(((choose _opt_v: {ir} {{ false }}).1, (choose _opt_v: {ir} {{ false }}).0)) }})"
                                     )
                                 }
                                 _ => format!("({e_var}.1, {e_var}.0)"),
@@ -6716,7 +6761,7 @@ impl<'a> Emitter<'a> {
                         .clone();
                     let edges_expr = if let Some(ir) = edge_opt_inner {
                         format!(
-                            "{{(choose _opt_v: {ir} {{ _e == Some(_opt_v) }}) for _e in {g_recv}.edge}}"
+                            "{{(match _e {{ Some(_opt_v) => _opt_v, None => (choose _opt_v: {ir} {{ false }}) }}) for _e in {g_recv}.edge}}"
                         )
                     } else {
                         format!("{g_recv}.edge")

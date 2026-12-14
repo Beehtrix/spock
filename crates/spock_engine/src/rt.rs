@@ -424,9 +424,12 @@ impl<'s> Heap<'s> {
     /// The union of a set of sets.
     pub fn union_all(&mut self, s: Word) -> Word {
         let store = self.store;
-        let mut out: Vec<Word> =
-            store.words(s).iter().flat_map(|t| store.words(*t).iter().copied()).collect();
-        self.set(&mut out)
+        let mut out = self.take_scratch();
+        for &t in store.words(s) {
+            out.extend_from_slice(store.words(t));
+        }
+        self.distinct(&mut out);
+        self.intern_scratch(Kind::Set, out)
     }
 
     /// Every subset of `s`.
@@ -749,9 +752,14 @@ impl<'s> Heap<'s> {
     pub fn put(&mut self, m: Word, k: Word, v: Word) -> Word {
         let store = self.store;
         let words = store.words(m);
+        let found = self.find(m, k);
+        if let Ok(i) = found
+            && words[2 * i + 1] == v
+        {
+            return m;
+        }
         let mut out = self.take_scratch();
-        match self.find(m, k) {
-            Ok(i) if words[2 * i + 1] == v => return m,
+        match found {
             Ok(i) => {
                 out.extend_from_slice(words);
                 out[2 * i + 1] = v;
@@ -893,6 +901,15 @@ impl<'s> Heap<'s> {
 
     /// The constructor `ctor` (a `Ctor` word) with a payload.
     pub fn data(&mut self, ctor: Word, fields: &[Word]) -> Word {
+        if fields.len() == 1 {
+            return self.writer.intern(Kind::Data, &[ctor, fields[0]]);
+        }
+        if fields.len() <= 7 {
+            let mut buf = [Word::FALSE; 8];
+            buf[0] = ctor;
+            buf[1..=fields.len()].copy_from_slice(fields);
+            return self.writer.intern(Kind::Data, &buf[..=fields.len()]);
+        }
         let mut out = self.take_scratch();
         out.push(ctor);
         out.extend_from_slice(fields);

@@ -16,6 +16,12 @@ fn fold(a: u64, b: u64) -> u64 {
 #[inline]
 pub fn words(words: &[u32]) -> u64 {
     let (pairs, last) = words.as_chunks::<2>();
+    #[cfg(target_endian = "little")]
+    let at = |i: usize| {
+        // SAFETY: `pairs[i]` is 8 contiguous bytes inside `words`.
+        unsafe { (pairs.as_ptr().add(i) as *const u64).read_unaligned() }
+    };
+    #[cfg(not(target_endian = "little"))]
     let at = |i: usize| u64::from(pairs[i][0]) | (u64::from(pairs[i][1]) << 32);
     let h = mix(K0 ^ words.len() as u64, pairs.len(), at);
     let h = match last {
@@ -33,25 +39,36 @@ pub(crate) fn words64(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
 
 /// Mixes `n` words into `seed`: wyhash's multiply of two words, each folding in what came
 /// before, in two lanes four words at a time, then in one, two at a time, and the last word
-/// alone. A multiply waits for the one before in its lane, so two lanes take half the time.
+/// alone. Specialized for `n <= 3` to skip the 2-lane setup multiply.
 #[inline(always)]
 fn mix(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
-    let (mut a, mut b) = (seed, seed ^ K2);
-    let mut i = 0;
-    while i + 4 <= n {
-        a = fold(at(i) ^ K1, at(i + 1) ^ a);
-        b = fold(at(i + 2) ^ K2, at(i + 3) ^ b);
-        i += 4;
+    match n {
+        0 => seed,
+        1 => fold(seed ^ at(0), K1),
+        2 => fold(at(0) ^ K1, at(1) ^ seed),
+        3 => {
+            let h = fold(at(0) ^ K1, at(1) ^ seed);
+            fold(h ^ at(2), K2)
+        }
+        _ => {
+            let (mut a, mut b) = (seed, seed ^ K2);
+            let mut i = 0;
+            while i + 4 <= n {
+                a = fold(at(i) ^ K1, at(i + 1) ^ a);
+                b = fold(at(i + 2) ^ K2, at(i + 3) ^ b);
+                i += 4;
+            }
+            let mut h = fold(a ^ K0, b ^ K1);
+            while i + 2 <= n {
+                h = fold(at(i) ^ K1, at(i + 1) ^ h);
+                i += 2;
+            }
+            if i < n {
+                h = fold(h ^ at(i), K1);
+            }
+            h
+        }
     }
-    let mut h = fold(a ^ K0, b ^ K1);
-    while i + 2 <= n {
-        h = fold(at(i) ^ K1, at(i + 1) ^ h);
-        i += 2;
-    }
-    if i < n {
-        h = fold(h ^ at(i), K1);
-    }
-    h
 }
 
 #[cfg(test)]

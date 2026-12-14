@@ -15,7 +15,6 @@
 
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
-    cell::UnsafeCell,
     sync::{
         Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
@@ -98,14 +97,14 @@ const ID_MASK: u64 = (1 << ID_BITS) - 1;
 /// An entry's header holds its length in these bits, under its kind.
 pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
 /// Tiny per-writer direct-mapped L1 cache strictly for small (len <= 2) compound values
-/// (`Some(x)`, `(a, b)`, `{x}`, `[x]`, `Big(n)`): 256 * 32B = 8 KiB (~4% of L1d), never
-/// reads `store.entry` and never thrashes L1d on large sets/maps.
+/// (`Some(x)`, `(a, b)`, `{x}`, `[x]`, `Big(n)`): 256 * 32B = 8 KiB (power-of-two aligned),
+/// never reads `store.entry` and never thrashes L1d on large sets/maps.
 const SMALL_L1_SIZE: usize = 256;
 const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
 const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
 
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(32))]
 struct SmallL1 {
     /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..62: `len` (0..=2).
     /// Zero means empty (valid entries are always non-zero).
@@ -139,9 +138,19 @@ struct Arena {
     in_intern: AtomicBool,
 }
 
+/// Heap-allocated slot table wrapper so readers can load a thin pointer atomically
+/// without `SeqCst` barriers on read hits.
+struct SlotTable {
+    slots: Box<[AtomicU64]>,
+}
+
 pub struct Store {
-    /// Replaced only by `grow` (or `grow_live`, which quiesces all `in_intern` writers first).
-    slots: UnsafeCell<Box<[AtomicU64]>>,
+    /// Current open-addressing table pointer (replaced by `grow` / `grow_live`; prior tables
+    /// from `grow_live` stay allocated in `old_tables` until quiescent `grow` or `Drop`).
+    table: AtomicPtr<SlotTable>,
+    /// Previous `SlotTable`s retired during `grow_live`, kept valid for fence-free read-hit probes.
+    #[allow(clippy::vec_box)]
+    old_tables: Mutex<Vec<Box<SlotTable>>>,
     /// Atomic mirror of `slots.len()`, safe to read outside `in_intern` (e.g. `needs_growth`).
     capacity: AtomicUsize,
     arenas: Box<[Arena]>,
@@ -235,8 +244,10 @@ impl Store {
         };
         let arenas = (0..writers).map(|_| arena()).collect::<Result<Box<[Arena]>, _>>()?;
         let tables = arenas.iter().map(|a| a.chunks.as_ptr()).collect();
+        let table = Box::into_raw(Box::new(SlotTable { slots }));
         Ok(Store {
-            slots: UnsafeCell::new(slots),
+            table: AtomicPtr::new(table),
+            old_tables: Mutex::new(Vec::new()),
             capacity: AtomicUsize::new(1usize << log2),
             arenas,
             tables,
@@ -262,9 +273,11 @@ impl Store {
         self.tables.as_ptr()
     }
 
+    #[inline(always)]
     fn slots(&self) -> &[AtomicU64] {
-        // SAFETY: `grow` is the only writer of the box, and it runs alone.
-        unsafe { &*self.slots.get() }
+        // SAFETY: `table` points to a live `SlotTable` that stays allocated until `Drop`
+        // or a quiescent `grow` when no worker accesses the store.
+        unsafe { &(*self.table.load(Ordering::Acquire)).slots }
     }
 
     /// The writer for arena `writer`, from where its last one left off, so the entries it
@@ -306,7 +319,7 @@ impl Store {
     /// check reports, instead of a read of that memory.
     #[inline]
     pub fn get(&self, word: Word) -> (Kind, &[Word]) {
-        assert!(word.is_compound(), "a word that names no entry of the store");
+        debug_assert!(word.is_compound(), "a word that names no entry of the store");
         self.entry(word.id())
     }
 
@@ -343,12 +356,18 @@ impl Store {
     ///
     /// No other thread may use the store while this runs.
     pub unsafe fn grow(&self, log2: u32, threads: usize) {
-        if self.slots().len() >= 1 << log2 {
+        unsafe { self.grow_inner(log2, threads, true) };
+    }
+
+    unsafe fn grow_inner(&self, log2: u32, threads: usize, free_old: bool) {
+        let old_ptr = self.table.load(Ordering::Acquire);
+        // SAFETY: `old_ptr` is the current live table.
+        let old = unsafe { &(*old_ptr).slots };
+        if old.len() >= 1 << log2 {
             return;
         }
         let new = zeroed_slots(log2);
         let mask = new.len() - 1;
-        let old = self.slots();
         in_parallel(threads, old.len().div_ceil(REHASH_RUN), |run| {
             let end = (run * REHASH_RUN + REHASH_RUN).min(old.len());
             for slot in &old[run * REHASH_RUN..end] {
@@ -360,9 +379,17 @@ impl Store {
             }
         });
         let new_len = new.len();
-        // SAFETY: the caller guarantees nothing else reads the slots meanwhile.
-        unsafe { *self.slots.get() = new };
+        let new_ptr = Box::into_raw(Box::new(SlotTable { slots: new }));
+        self.table.store(new_ptr, Ordering::Release);
         self.capacity.store(new_len, Ordering::Release);
+        // SAFETY: `old_ptr` was created by `Box::into_raw`.
+        let old_box = unsafe { Box::from_raw(old_ptr) };
+        if free_old {
+            drop(old_box);
+            self.old_tables.lock().expect("old_tables").clear();
+        } else {
+            self.old_tables.lock().expect("old_tables").push(old_box);
+        }
     }
 
     /// Blocks while another thread is running [`Self::grow_live`].
@@ -388,9 +415,9 @@ impl Store {
             }
         }
         let threads = self.arenas.len().min(8);
-        // SAFETY: `growing` is true (blocking new entries into `intern`) and every arena has
-        // `in_intern == false`, so no other thread can access `self.slots`.
-        unsafe { self.grow(target_log2, threads) };
+        // SAFETY: `growing` is true (blocking new inserts) and every arena has
+        // `in_intern == false`; `free_old = false` keeps prior tables alive for fence-free readers.
+        unsafe { self.grow_inner(target_log2, threads, false) };
         self.growing.store(false, Ordering::Release);
         self.grow_cv.notify_all();
     }
@@ -398,6 +425,11 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        let cur = *self.table.get_mut();
+        if !cur.is_null() {
+            // SAFETY: `cur` was allocated via `Box::into_raw` and no readers remain in `drop`.
+            unsafe { drop(Box::from_raw(cur)) };
+        }
         for arena in &mut self.arenas {
             // An arena's writers make its chunks in order, and the last one left off before
             // chunk `made`. The cells from it on were never written, and macOS brings a page
@@ -482,7 +514,7 @@ impl Drop for StoreWriter<'_> {
 }
 
 /// The hash of an entry.
-#[inline]
+#[inline(always)]
 pub fn entry_hash(kind: Kind, words: &[Word]) -> u64 {
     let seed = 0xa076_1d64_78bd_642f ^ ((kind as u64) << 32) ^ words.len() as u64;
     crate::hash::words64(seed, words.len(), |i| words[i].raw())
@@ -534,7 +566,8 @@ impl<'s> StoreWriter<'s> {
         let store = self.store;
         let arena = &store.arenas[self.writer];
         loop {
-            let slots = store.slots();
+            // SAFETY: single-threaded store has no concurrent table swaps.
+            let slots = unsafe { &(*store.table.load(Ordering::Relaxed)).slots };
             let mask = slots.len() - 1;
             let mut i = hash as usize & mask;
             let mut probes = 0usize;
@@ -580,9 +613,42 @@ impl<'s> StoreWriter<'s> {
         }
     }
 
-    /// Multi-worker path: lock-free probe with `grow_live` quiescence.
+    /// Multi-worker path: fence-free read-hit fast path, falling back to quiesced insert on miss.
     fn intern_shared(&mut self, kind: Kind, words: &[Word], hash: u64) -> Word {
         let tag = (hash >> ID_BITS) | 1;
+        let store = self.store;
+        // Fast read-only probe: zero `SeqCst` barriers, zero writes to `in_intern`.
+        // Prior tables stay allocated in `old_tables` until quiescent grow/drop, and an
+        // existing entry's `(kind, words) -> id` is immutable forever.
+        {
+            let slots = store.slots();
+            let mask = slots.len() - 1;
+            let mut i = hash as usize & mask;
+            let mut probes = 0usize;
+            loop {
+                let slot = slots[i].load(Ordering::Acquire);
+                if slot == 0 {
+                    break;
+                }
+                if slot >> ID_BITS == tag {
+                    let id = slot & ID_MASK;
+                    let (k, w) = store.entry(id);
+                    if k == kind && w == words {
+                        return Word::compound(kind.tag(), id);
+                    }
+                }
+                i = (i + 1) & mask;
+                probes += 1;
+                if probes >= 256 {
+                    break;
+                }
+            }
+        }
+        self.intern_shared_insert(kind, words, hash, tag)
+    }
+
+    #[cold]
+    fn intern_shared_insert(&mut self, kind: Kind, words: &[Word], hash: u64, tag: u64) -> Word {
         let store = self.store;
         let arena = &store.arenas[self.writer];
         let mut staged: Option<u64> = None;

@@ -148,20 +148,13 @@ impl<'s> Iter<'s> {
     }
 }
 
-/// A call: where to return, and, for a call to a function already running, the running
-/// call's values the new one's body overwrites.
-struct Frame<'s> {
+/// A call: where to return, and, for a call to a function already running, the starting
+/// offsets into the VM's flat saved stacks (`saved_regs`, `saved_iters`, `saved_builders`).
+struct Frame {
     func: u32,
     ret: usize,
     dst: Reg,
-    saved: Option<Saved<'s>>,
-}
-
-/// A function's registers, loops and builders, of a call another call to it interrupts.
-struct Saved<'s> {
-    regs: Vec<Word>,
-    iters: Vec<Iter<'s>>,
-    builders: Vec<Builder>,
+    saved: Option<(usize, usize, usize)>,
 }
 
 /// The words a `BuildStart` to `BuildFinish` collects. Machine code pushes a word itself
@@ -244,7 +237,11 @@ pub(crate) struct Vm<'c, 's> {
     epochs: Vec<u64>,
     builders: Vec<Builder>,
     stack: Vec<u32>,
-    frames: Vec<Frame<'s>>,
+    frames: Vec<Frame>,
+    /// Reusable flat stacks for recursive `CallFn` frame saves (zero per-call heap allocs).
+    saved_regs: Vec<Word>,
+    saved_iters: Vec<Iter<'s>>,
+    saved_builders: Vec<Builder>,
     /// How many of the frames are calls to each function.
     running: Vec<u32>,
     args: Vec<Word>,
@@ -275,6 +272,9 @@ impl<'c, 's> Vm<'c, 's> {
             builders: (0..code.builders).map(|_| Builder::default()).collect(),
             stack: Vec::with_capacity(64),
             frames: Vec::new(),
+            saved_regs: Vec::new(),
+            saved_iters: Vec::new(),
+            saved_builders: Vec::new(),
             running: vec![0; code.functions.len()],
             args: Vec::new(),
             next: vec![Word::FALSE; vars],
@@ -301,6 +301,9 @@ impl<'c, 's> Vm<'c, 's> {
         for frame in self.frames.drain(..) {
             self.running[frame.func as usize] -= 1;
         }
+        self.saved_regs.clear();
+        self.saved_iters.clear();
+        self.saved_builders.clear();
         self.step_budget = prev;
         r
     }
@@ -325,6 +328,9 @@ impl<'c, 's> Vm<'c, 's> {
         for frame in self.frames.drain(..) {
             self.running[frame.func as usize] -= 1;
         }
+        self.saved_regs.clear();
+        self.saved_iters.clear();
+        self.saved_builders.clear();
         r
     }
 
@@ -341,15 +347,17 @@ impl<'c, 's> Vm<'c, 's> {
         }
         let saved = (self.running[func as usize] > 0).then(|| {
             let (r, i, b) = (f.regs, f.iters, f.builders);
-            Saved {
-                regs: self.regs[r.0 as usize..r.1 as usize].to_vec(),
-                iters: (i.0..i.1)
-                    .map(|i| std::mem::replace(&mut self.iters[i as usize], Iter::empty()))
-                    .collect(),
-                builders: (b.0..b.1)
-                    .map(|b| std::mem::take(&mut self.builders[b as usize]))
-                    .collect(),
+            let rs = self.saved_regs.len();
+            let is = self.saved_iters.len();
+            let bs = self.saved_builders.len();
+            self.saved_regs.extend_from_slice(&self.regs[r.0 as usize..r.1 as usize]);
+            for k in i.0..i.1 {
+                self.saved_iters.push(std::mem::replace(&mut self.iters[k as usize], Iter::empty()));
             }
+            for k in b.0..b.1 {
+                self.saved_builders.push(std::mem::take(&mut self.builders[k as usize]));
+            }
+            (rs, is, bs)
         });
         self.running[func as usize] += 1;
         self.frames.push(Frame { func, ret, dst, saved });
@@ -540,14 +548,15 @@ impl<'c, 's> Vm<'c, 's> {
         let v = self.regs[src as usize];
         let frame = self.frames.pop().expect("a frame");
         self.running[frame.func as usize] -= 1;
-        if let Some(saved) = frame.saved {
+        if let Some((rs, is, bs)) = frame.saved {
             let f = &self.code.functions[frame.func as usize];
             let (r, i, b) = (f.regs, f.iters, f.builders);
-            self.regs[r.0 as usize..r.1 as usize].copy_from_slice(&saved.regs);
-            for (k, iter) in (i.0..i.1).zip(saved.iters) {
+            self.regs[r.0 as usize..r.1 as usize].copy_from_slice(&self.saved_regs[rs..]);
+            self.saved_regs.truncate(rs);
+            for (k, iter) in (i.0..i.1).zip(self.saved_iters.drain(is..)) {
                 self.iters[k as usize] = iter;
             }
-            for (k, builder) in (b.0..b.1).zip(saved.builders) {
+            for (k, builder) in (b.0..b.1).zip(self.saved_builders.drain(bs..)) {
                 self.builders[k as usize] = builder;
             }
         }

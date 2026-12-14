@@ -268,6 +268,61 @@ fn collect_pattern_locals(pat: &Pattern, out: &mut Vec<LocalId>) {
     }
 }
 
+/// Checks whether `choose x in S { all y in S' { x <= y } }` (or `y <= x`, `x >= y`)
+/// is an exact integer/range extremum over the same pure set expression `S`.
+fn match_choose_extremum(x: LocalId, set_expr: &Expr, body: &Expr, p: &Program) -> Option<Op1> {
+    let Type::Set(elem_ty) = p.ty(set_expr.ty) else {
+        return None;
+    };
+    if !matches!(p.ty(*elem_ty), Type::Int | Type::Nat | Type::Range { .. }) {
+        return None;
+    }
+    let ExprKind::Quant { exists: false, binders, body: qbody } = &body.kind else {
+        return None;
+    };
+    if binders.len() != 1 {
+        return None;
+    }
+    let (y, Domain::Set(inner_set)) = &binders[0] else {
+        return None;
+    };
+    if !same_simple_expr(set_expr, inner_set) {
+        return None;
+    }
+    let ExprKind::Binary(op, lhs, rhs) = &qbody.kind else {
+        return None;
+    };
+    let is_x = |e: &Expr| matches!(e.kind, ExprKind::Local(l) if l == x);
+    let is_y = |e: &Expr| matches!(e.kind, ExprKind::Local(l) if l == *y);
+    match op {
+        BinOp::Le if is_x(lhs) && is_y(rhs) => Some(Op1::Min),
+        BinOp::Ge if is_y(lhs) && is_x(rhs) => Some(Op1::Min),
+        BinOp::Le if is_y(lhs) && is_x(rhs) => Some(Op1::Max),
+        BinOp::Ge if is_x(lhs) && is_y(rhs) => Some(Op1::Max),
+        _ => None,
+    }
+}
+
+fn same_simple_expr(a: &Expr, b: &Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (ExprKind::Local(x), ExprKind::Local(y)) => x == y,
+        (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
+        (ExprKind::Field(ea, fa), ExprKind::Field(eb, fb)) => fa == fb && same_simple_expr(ea, eb),
+        (ExprKind::Component(ea, ia), ExprKind::Component(eb, ib)) => {
+            ia == ib && same_simple_expr(ea, eb)
+        }
+        (ExprKind::Index(ea, ka), ExprKind::Index(eb, kb)) => {
+            same_simple_expr(ea, eb) && same_simple_expr(ka, kb)
+        }
+        (ExprKind::Call(fa, aa), ExprKind::Call(fb, ab)) => {
+            fa == fb
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab).all(|(x, y)| same_simple_expr(x, y))
+        }
+        _ => false,
+    }
+}
+
 /// Whether `e` loops or calls, so that computing it once is worth a cache.
 fn costly(e: &Expr) -> bool {
     let mut costly = false;
@@ -504,6 +559,12 @@ struct Compiler<'p, 'h, 's> {
     in_const: bool,
     /// Cached compile-time evaluations of 0-arg pure functions (`None` = cannot fold / exceeded budget).
     const_fns: HashMap<FnId, Option<Word>>,
+    /// Per-entry lazy memoization for costly `self`-only methods (`FnId -> (cache_reg, thunk_lbl)`).
+    cur_memo: Option<HashMap<FnId, (Reg, Label)>>,
+    /// Thunks pending emission at the end of the current entry.
+    cur_memo_pending: Vec<(FnId, Reg, Label)>,
+    /// Functions currently being compiled as a `cur_memo` thunk (guards re-entrancy).
+    cur_memo_active: std::collections::HashSet<FnId>,
 }
 
 /// The bodies of the actions compiled, each with what can leave its loops moved out of it.
@@ -548,6 +609,9 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             arms: None,
             in_const: false,
             const_fns: HashMap::new(),
+            cur_memo: None,
+            cur_memo_pending: Vec::new(),
+            cur_memo_active: std::collections::HashSet::new(),
         }
     }
 
@@ -723,7 +787,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
 
         let result = compiled.ok()?;
         let mut vm = Vm::new(&code, 0);
-        vm.run_bounded(self.heap, &Entry { at, result }, 200_000).ok()?;
+        vm.run_bounded(self.heap, &Entry { at, result }, 2_000_000).ok()?;
         Some(vm.regs[result as usize])
     }
 
@@ -774,8 +838,10 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                     && self.is_closed_const(v, bound, seen_fns, depth + 1)
             }),
             ExprKind::Builtin(b, args) => {
-                // Never eagerly materialize potentially huge subsets/maps or ranges > FOLD_MAX.
-                if matches!(b, Builtin::Subsets | Builtin::Maps) {
+                // Never eagerly materialize potentially huge maps or ranges > FOLD_MAX.
+                // `Builtin::Subsets` is allowed because `eval_const_expr` enforces both
+                // `MAX_SUBSETS_OF` and the bounded VM step limit.
+                if matches!(b, Builtin::Maps) {
                     return false;
                 }
                 if matches!(b, Builtin::RangeSet | Builtin::RangeSetExcl) {
@@ -910,12 +976,60 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
+    /// Begins per-entry lazy memoization of costly `self`-only pure functions.
+    /// Returns `(init_lbl, body_lbl)` to be finalized by [`Self::end_cur_memo`].
+    fn begin_cur_memo(&mut self) -> Option<(Label, Label)> {
+        if self.arms.is_some() || self.in_const {
+            return None;
+        }
+        let init_lbl = self.label();
+        let body_lbl = self.label();
+        self.emit(Inst::Jump { to: init_lbl });
+        self.place(body_lbl);
+        self.cur_memo = Some(HashMap::new());
+        self.cur_memo_pending.clear();
+        Some((init_lbl, body_lbl))
+    }
+
+    /// Emits all pending `cur_memo` thunks and the `init_lbl` register-reset stub.
+    fn end_cur_memo(&mut self, labels: Option<(Label, Label)>) -> R<()> {
+        let Some((init_lbl, body_lbl)) = labels else {
+            return Ok(());
+        };
+        let saved_span = self.span;
+        while let Some((f, cache_reg, thunk_lbl)) = self.cur_memo_pending.pop() {
+            let func = &self.p.fns[f.index()];
+            self.span = func.span;
+            self.place(thunk_lbl);
+            let mut sub = Scope::new(func.locals.len());
+            if func.params == 1 {
+                sub.set(LocalId(0), Bind::State(Src::Cur));
+            }
+            self.cur_memo_active.insert(f);
+            let val = self.expr(&func.body, &mut sub)?;
+            self.cur_memo_active.remove(&f);
+            self.emit(Inst::Move { dst: cache_reg, src: val });
+            self.emit(Inst::Ret);
+        }
+        self.span = saved_span;
+        let memo = self.cur_memo.take().unwrap_or_default();
+        self.place(init_lbl);
+        let mut regs: Vec<Reg> = memo.values().map(|&(r, _)| r).collect();
+        regs.sort_unstable();
+        for r in regs {
+            self.emit(Inst::Const { dst: r, w: Word::ABSENT });
+        }
+        self.emit(Inst::Jump { to: body_lbl });
+        Ok(())
+    }
+
     fn action_entry(&mut self, id: ActionId, has_self: bool) -> R<Entry> {
         let p = self.p;
         let a = &p.actions[id.index()];
         self.span = a.span;
         let at = self.label();
         self.place(at);
+        let memo = if has_self { self.begin_cur_memo() } else { None };
         let mut scope = Scope::new(a.locals.len());
         if has_self {
             scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
@@ -925,6 +1039,7 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.step(&body, &mut scope, Yield::Emit)?;
         self.actions.pop();
         self.emit(Inst::Ret);
+        self.end_cur_memo(memo)?;
         self.check_size()?;
         Ok(Entry { at, result: 0 })
     }
@@ -935,12 +1050,14 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = a.span;
         let at = self.label();
         self.place(at);
+        let memo = self.begin_cur_memo();
         let mut scope = Scope::new(a.locals.len());
         scope.set_at(LocalId(0), Bind::State(Src::Cur), 0);
         self.actions.push(Frame { action: owner, args: Vec::new(), names: true });
         self.step(body, &mut scope, Yield::Emit)?;
         self.actions.pop();
         self.emit(Inst::Ret);
+        self.end_cur_memo(memo)?;
         self.check_size()?;
         Ok(Entry { at, result: 0 })
     }
@@ -954,14 +1071,16 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         self.span = func.span;
         let at = self.label();
         self.place(at);
+        let memo = self.begin_cur_memo();
         let mut scope = Scope::new(func.locals.len());
         for (i, src) in srcs.iter().enumerate() {
             scope.set(LocalId(i as u32), Bind::State(*src));
         }
         self.reads = (srcs == [Src::Cur]).then_some(Fields::NONE);
         let result = self.expr(&func.body, &mut scope)?;
-        let reads = self.reads.take().unwrap_or(Fields::ALL);
         self.emit(Inst::Ret);
+        self.end_cur_memo(memo)?;
+        let reads = self.reads.take().unwrap_or(Fields::ALL);
         self.check_size()?;
         Ok((Entry { at, result }, reads))
     }
@@ -1127,6 +1246,21 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 })
             }
             Step::OneOf { local, domain, then } => {
+                if !self.splits
+                    && let Domain::Set(set_expr) = domain
+                    && let ExprKind::Builtin(Builtin::Subsets, sub_args) = &set_expr.kind
+                    && let Some(compiled) = self.try_bounded_subsets_step(
+                        *local,
+                        &sub_args[0],
+                        set_expr.span,
+                        then,
+                        scope,
+                        y,
+                    )?
+                {
+                    let () = compiled;
+                    return Ok(());
+                }
                 let it = self.code.iters;
                 let defer_map = matches!(y, Yield::Emit)
                     && matches!(domain, Domain::Set(s) if matches!(s.kind, ExprKind::Builtin(Builtin::Maps, _)))
@@ -1179,6 +1313,121 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 self.bind_action(*local, *action, args, then, scope, y)
             }
         }
+    }
+
+    /// Algebraic powerset tightening for `any r in D.subsets() { require r <= hi; require lo <= r; ... }`.
+    /// Shrinks `D` to `D' = D & hi` (and if lower bounds `lo` exist, checks `lo <= D'`, streams
+    /// `delta in (D' - lo).subsets()`, and sets `r = lo | delta`). Returns `Ok(Some(()))` if applied.
+    fn try_bounded_subsets_step(
+        &mut self,
+        local: LocalId,
+        dom_expr: &Expr,
+        subsets_span: Span,
+        then: &Step,
+        scope: &mut Scope,
+        y: Yield,
+    ) -> R<Option<()>> {
+        fn expr_uses_local(e: &Expr, target: LocalId) -> bool {
+            let mut found = false;
+            e.visit(&mut |n| {
+                if matches!(n.kind, ExprKind::Local(l) if l == target) {
+                    found = true;
+                }
+            });
+            found
+        }
+        fn collect_bounds<'e>(
+            cond: &'e Expr,
+            target: LocalId,
+            upper: &mut Vec<&'e Expr>,
+            lower: &mut Vec<&'e Expr>,
+        ) -> bool {
+            match &cond.kind {
+                ExprKind::Binary(BinOp::And, a, b) => {
+                    let ok_a = collect_bounds(a, target, upper, lower);
+                    let ok_b = collect_bounds(b, target, upper, lower);
+                    ok_a && ok_b
+                }
+                ExprKind::Binary(BinOp::Subset, a, b) => {
+                    if matches!(a.kind, ExprKind::Local(l) if l == target)
+                        && !expr_uses_local(b, target)
+                    {
+                        upper.push(b);
+                        true
+                    } else if matches!(b.kind, ExprKind::Local(l) if l == target)
+                        && !expr_uses_local(a, target)
+                    {
+                        lower.push(a);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        let mut upper = Vec::new();
+        let mut lower = Vec::new();
+        let mut cur = then;
+        while let Step::If { cond, then: next, otherwise } = cur
+            && matches!(otherwise.as_ref(), Step::Stop)
+        {
+            let u0 = upper.len();
+            let l0 = lower.len();
+            if collect_bounds(cond, local, &mut upper, &mut lower) {
+                cur = next;
+            } else {
+                upper.truncate(u0);
+                lower.truncate(l0);
+                break;
+            }
+        }
+        if upper.is_empty() && lower.is_empty() {
+            return Ok(None);
+        }
+        let mut d = self.expr(dom_expr, scope)?;
+        for hi in upper {
+            let hi_r = self.expr(hi, scope)?;
+            d = self.op2(Op2::Intersect, d, hi_r);
+        }
+        let mut lo_reg: Option<Reg> = None;
+        for lo in lower {
+            let r = self.expr(lo, scope)?;
+            lo_reg = Some(match lo_reg {
+                Some(prev) => self.op2(Op2::Union, prev, r),
+                None => r,
+            });
+        }
+        let skip_all = self.label();
+        let stream_src = if let Some(lo) = lo_reg {
+            let ok = self.op2(Op2::Subset, lo, d);
+            self.emit(Inst::Test { cond: ok, when: false, to: skip_all });
+            self.op2(Op2::Diff, d, lo)
+        } else {
+            d
+        };
+        let it = self.code.iters;
+        self.code.iters += 1;
+        let outer = std::mem::replace(&mut self.span, subsets_span);
+        self.emit(Inst::IterSubsets { it, src: stream_src });
+        self.span = outer;
+        let (top, done) = (self.label(), self.label());
+        let raw = self.reg();
+        self.place(top);
+        self.emit(Inst::IterNext { it, dst: raw, done });
+        let sub = self.op2(Op2::SubsetAt, stream_src, raw);
+        let elem = match lo_reg {
+            Some(lo) => self.op2(Op2::Union, lo, sub),
+            None => sub,
+        };
+        self.loops.push(it);
+        scope.set_at(local, Bind::Reg(elem), self.loops.len() as u32);
+        self.step(cur, scope, y)?;
+        self.loops.pop();
+        self.emit(Inst::Jump { to: top });
+        self.place(done);
+        self.place(skip_all);
+        Ok(Some(()))
     }
 
     /// The body of action `id`, with what can leave its loops moved out of them.
@@ -1863,6 +2112,15 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 dst
             }
             ExprKind::Choose { local, domain, body } => {
+                // O(1) Min / Max recognition:
+                // `choose x in S { all y in S { x <= y } }` -> `S.min()`
+                // `choose x in S { all y in S { y <= x } }` -> `S.max()`
+                if let Domain::Set(set_expr) = domain.as_ref()
+                    && let Some(op1) = match_choose_extremum(*local, set_expr, body, self.p)
+                {
+                    let s = self.expr(set_expr, scope)?;
+                    return Ok(self.op1(op1, s));
+                }
                 let dst = self.reg();
                 let found = self.label();
                 self.each(domain, scope, |c, scope, elem| {
@@ -2431,6 +2689,144 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
+    /// Compiles a recursive set-fold function
+    /// `fn F(a0.., s) { if s.is_empty() { base } else { let x = choose x in s { true }; term(x) <op> F(a0.., s - {x}) } }`
+    /// into a zero-allocation inline `IterStart(s)` accumulator loop.
+    fn try_set_fold_loop(
+        &mut self,
+        f: FnId,
+        args: &[Expr],
+        scope: &mut Scope,
+    ) -> R<Option<Reg>> {
+        let func = &self.p.fns[f.index()];
+        let ExprKind::If { cond, then: base_expr, otherwise } = &func.body.kind else {
+            return Ok(None);
+        };
+        let s_param: Option<usize> = match &cond.kind {
+            ExprKind::Binary(BinOp::Eq, lhs, rhs) => {
+                let len_local = |e: &Expr| match &e.kind {
+                    ExprKind::Builtin(Builtin::Len, a) => match a[0].kind {
+                        ExprKind::Local(l) if l.index() < args.len() => Some(l.index()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let set_local = |e: &Expr| match e.kind {
+                    ExprKind::Local(l) if l.index() < args.len() => Some(l.index()),
+                    _ => None,
+                };
+                let is_zero = |e: &Expr| matches!(e.kind, ExprKind::Int(0));
+                let is_empty_set = |e: &Expr| matches!(&e.kind, ExprKind::Set(xs) if xs.is_empty());
+                if is_zero(rhs) {
+                    len_local(lhs)
+                } else if is_zero(lhs) {
+                    len_local(rhs)
+                } else if is_empty_set(rhs) {
+                    set_local(lhs)
+                } else if is_empty_set(lhs) {
+                    set_local(rhs)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(s_idx) = s_param else {
+            return Ok(None);
+        };
+        let s_local = LocalId(s_idx as u32);
+        let ExprKind::Let { local: x_local, value: x_val, body: step_body } = &otherwise.kind
+        else {
+            return Ok(None);
+        };
+        let ExprKind::Choose { domain, body: cbody, .. } = &x_val.kind else {
+            return Ok(None);
+        };
+        if !matches!(cbody.kind, ExprKind::Bool(true))
+            || !matches!(domain.as_ref(), Domain::Set(d) if matches!(d.kind, ExprKind::Local(l) if l == s_local))
+        {
+            return Ok(None);
+        }
+        let ExprKind::Binary(bin_op, lhs, rhs) = &step_body.kind else {
+            return Ok(None);
+        };
+        let op2 = match bin_op {
+            BinOp::Add => Op2::Add,
+            BinOp::Mul => Op2::Mul,
+            BinOp::Union => Op2::Union,
+            BinOp::Intersect => Op2::Intersect,
+            _ => return Ok(None),
+        };
+        let is_rec_call = |e: &Expr| -> bool {
+            let ExprKind::Call(cf, cargs) = &e.kind else {
+                return false;
+            };
+            if *cf != f || cargs.len() != args.len() {
+                return false;
+            }
+            cargs.iter().enumerate().all(|(i, ca)| {
+                if i == s_idx {
+                    matches!(
+                        &ca.kind,
+                        ExprKind::Binary(BinOp::Diff, a, b)
+                            if matches!(a.kind, ExprKind::Local(l) if l == s_local)
+                                && matches!(&b.kind, ExprKind::Set(xs) if xs.len() == 1 && matches!(xs[0].kind, ExprKind::Local(lx) if lx == *x_local))
+                    )
+                } else {
+                    matches!(ca.kind, ExprKind::Local(l) if l == LocalId(i as u32))
+                }
+            })
+        };
+        let term_expr = if is_rec_call(rhs) {
+            lhs.as_ref()
+        } else if is_rec_call(lhs) {
+            rhs.as_ref()
+        } else {
+            return Ok(None);
+        };
+        let mut ok = true;
+        let check = |e: &Expr, ok: &mut bool| {
+            e.visit(&mut |n| {
+                if matches!(n.kind, ExprKind::Call(cf, _) if cf == f)
+                    || matches!(n.kind, ExprKind::Local(l) if l == s_local)
+                {
+                    *ok = false;
+                }
+            });
+        };
+        check(term_expr, &mut ok);
+        check(base_expr.as_ref(), &mut ok);
+        if !ok {
+            return Ok(None);
+        }
+        let mut sub = Scope::new(func.locals.len());
+        let mut s_reg = 0;
+        for (i, a) in args.iter().enumerate() {
+            let r = self.expr(a, scope)?;
+            if i == s_idx {
+                s_reg = r;
+            }
+            sub.set(LocalId(i as u32), Bind::Reg(r));
+        }
+        let base_r = self.expr(base_expr.as_ref(), &mut sub)?;
+        let acc = self.reg();
+        self.emit(Inst::Move { dst: acc, src: base_r });
+        let it = self.code.iters;
+        self.code.iters += 1;
+        self.emit(Inst::IterStart { it, src: s_reg });
+        let (top, done) = (self.label(), self.label());
+        let elem = self.reg();
+        self.place(top);
+        self.emit(Inst::IterNext { it, dst: elem, done });
+        sub.set(*x_local, Bind::Reg(elem));
+        let t = self.expr(term_expr, &mut sub)?;
+        let next_acc = self.op2(op2, acc, t);
+        self.emit(Inst::Move { dst: acc, src: next_acc });
+        self.emit(Inst::Jump { to: top });
+        self.place(done);
+        Ok(Some(acc))
+    }
+
     fn call(&mut self, f: FnId, args: &[Expr], scope: &mut Scope) -> R<Reg> {
         let p = self.p;
         let func = &p.fns[f.index()];
@@ -2449,6 +2845,34 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
                 if let Some(w) = folded {
                     return Ok(self.konst(w));
                 }
+            }
+            // If a costly 0-arg closed pure function exceeded the compile-time fold budget
+            // (e.g. `test()` in `MCReachabilityTestAllGraphs`), memoize it once per entry!
+            if self.cur_memo.is_some()
+                && !func.recursive
+                && !self.cur_memo_active.contains(&f)
+                && costly(&func.body)
+            {
+                let existing = self.cur_memo.as_ref().and_then(|m| m.get(&f).copied());
+                let (cache_reg, thunk_lbl) = match existing {
+                    Some(pair) => pair,
+                    None => {
+                        let r = self.reg();
+                        let l = self.label();
+                        if let Some(m) = &mut self.cur_memo {
+                            m.insert(f, (r, l));
+                        }
+                        self.cur_memo_pending.push((f, r, l));
+                        (r, l)
+                    }
+                };
+                let absent = self.konst(Word::ABSENT);
+                let is_absent = self.op2(Op2::Eq, cache_reg, absent);
+                let hit = self.label();
+                self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
+                self.emit(Inst::Call { to: thunk_lbl });
+                self.place(hit);
+                return Ok(cache_reg);
             }
         }
         if !args.is_empty()
@@ -2475,6 +2899,43 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             let rel = self.expr(&args[0], scope)?;
             let roots = self.expr(&args[1], scope)?;
             return Ok(self.op2(Op2::RelReachable, rel, roots));
+        }
+        if args.len() == 1
+            && self.cur_memo.is_some()
+            && !self.in_const
+            && self.arms.is_none()
+            && !func.recursive
+            && !self.cur_memo_active.contains(&f)
+            && self.state_of(&args[0], scope) == Some(Src::Cur)
+            && costly(&func.body)
+        {
+            let existing = self.cur_memo.as_ref().and_then(|m| m.get(&f).copied());
+            let (cache_reg, thunk_lbl) = match existing {
+                Some(pair) => pair,
+                None => {
+                    let r = self.reg();
+                    let l = self.label();
+                    if let Some(m) = &mut self.cur_memo {
+                        m.insert(f, (r, l));
+                    }
+                    self.cur_memo_pending.push((f, r, l));
+                    (r, l)
+                }
+            };
+            let absent = self.konst(Word::ABSENT);
+            let is_absent = self.op2(Op2::Eq, cache_reg, absent);
+            let hit = self.label();
+            self.emit(Inst::Test { cond: is_absent, when: false, to: hit });
+            self.emit(Inst::Call { to: thunk_lbl });
+            self.place(hit);
+            return Ok(cache_reg);
+        }
+        if func.recursive
+            && !self.in_const
+            && self.arms.is_none()
+            && let Some(res) = self.try_set_fold_loop(f, args, scope)?
+        {
+            return Ok(res);
         }
         if func.recursive || self.inlined >= MAX_INLINED {
             let regs: Vec<Reg> = args.iter().map(|a| self.expr(a, scope)).collect::<R<_>>()?;
