@@ -261,6 +261,8 @@ function StatusIcon({ status }: { status: JobRecord["status"] }) {
       return <XCircleIcon size={13} weight="fill" className="text-rose-500 shrink-0" />;
     case "error":
       return <WarningCircleIcon size={13} weight="fill" className="text-amber-500 shrink-0" />;
+    case "cancelled":
+      return <XCircleIcon size={13} className="text-[var(--spock-ink-3)] shrink-0" />;
   }
 }
 
@@ -391,7 +393,7 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [jobFilter, setJobFilter] = useState<"all" | "running" | "failed">("all");
+  const [jobFilter, setJobFilter] = useState<"all" | "running" | "passed" | "failed">("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(
     initialRoute.tab === "jobs" ? initialRoute.itemId : null,
   );
@@ -633,6 +635,7 @@ export function App() {
   );
   const filteredJobs = useMemo(() => {
     if (jobFilter === "running") return jobs.filter((j) => j.status === "running");
+    if (jobFilter === "passed") return jobs.filter((j) => j.status === "passed");
     if (jobFilter === "failed")
       return jobs.filter((j) => j.status === "failed" || j.status === "error");
     return jobs;
@@ -947,11 +950,6 @@ export function App() {
             <BugIcon size={15} weight={tab === "findings" ? "fill" : "regular"} />
             {!collapsed && <span className="truncate">Findings</span>}
           </span>
-          {!collapsed && (
-            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-              {verifiedFindingsCount > 0 ? `${verifiedFindingsCount}/${findings.length}` : findings.length}
-            </span>
-          )}
         </a>
 
         <a
@@ -964,13 +962,6 @@ export function App() {
             <RobotIcon size={15} weight={tab === "campaigns" ? "fill" : "regular"} />
             {!collapsed && <span className="truncate">Campaigns</span>}
           </span>
-          {!collapsed && (
-            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-              {campaigns.filter((c) => c.status === "running").length > 0
-                ? `${campaigns.filter((c) => c.status === "running").length}/${campaigns.length}`
-                : campaigns.length}
-            </span>
-          )}
         </a>
 
         <a
@@ -983,11 +974,6 @@ export function App() {
             <TerminalWindowIcon size={15} weight={tab === "jobs" ? "fill" : "regular"} />
             {!collapsed && <span className="truncate">Jobs</span>}
           </span>
-          {!collapsed && (
-            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-              {runningCount > 0 ? `${runningCount}/${jobs.length}` : jobs.length}
-            </span>
-          )}
         </a>
 
         <a
@@ -1012,9 +998,6 @@ export function App() {
             <HardDrivesIcon size={15} weight={tab === "snapshots" ? "fill" : "regular"} />
             {!collapsed && <span className="truncate">Snapshots</span>}
           </span>
-          {!collapsed && (
-            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">{snapshots.length}</span>
-          )}
         </a>
 
         <a
@@ -1152,32 +1135,14 @@ export function App() {
 
           <div className="flex items-center gap-1.5 shrink-0">
             {tab === "jobs" && (
-              <>
-                <div className="inline-flex items-center rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] p-0.5">
-                  {(["all", "running", "failed"] as const).map((f) => (
-                    <button
-                      key={f}
-                      type="button"
-                      onClick={() => setJobFilter(f)}
-                      className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
-                        jobFilter === f
-                          ? "bg-[var(--spock-surface)] text-[var(--spock-ink)] font-semibold shadow-2xs"
-                          : "text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
-                      }`}
-                    >
-                      {f}
-                    </button>
-                  ))}
-                </div>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  icon={<PlayIcon size={12} weight="fill" />}
-                  onClick={() => navigate("run")}
-                >
-                  Run
-                </Button>
-              </>
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<PlayIcon size={12} weight="fill" />}
+                onClick={() => navigate("run")}
+              >
+                Run
+              </Button>
             )}
 
             {tab === "run" && (
@@ -1285,6 +1250,22 @@ export function App() {
         {tab === "jobs" && (
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
             <div className="w-full lg:w-[320px] xl:w-[350px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-col min-h-0 max-h-[38vh] lg:max-h-none">
+              <div className="px-2.5 py-2 border-b border-[var(--spock-hair)] flex items-center gap-1 shrink-0">
+                {(["all", "running", "passed", "failed"] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setJobFilter(f)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
+                      jobFilter === f
+                        ? "bg-[var(--spock-paper)] text-[var(--spock-ink)] font-semibold border border-[var(--spock-hair)]"
+                        : "text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)] border border-transparent"
+                    }`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
               {filteredJobs.length === 0 ? (
                 <div className="p-4">
                   <Empty
@@ -1312,7 +1293,7 @@ export function App() {
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <StatusIcon status={job.status} />
-                            <span className="font-mono text-[10px] font-semibold uppercase text-[var(--spock-ink-3)] shrink-0">
+                            <span className="font-mono text-[10px] font-bold uppercase tracking-wide text-[var(--spock-ink)] shrink-0">
                               {job.kind}
                             </span>
                             <span className="font-mono text-xs font-medium text-[var(--spock-ink)] truncate">
@@ -1324,13 +1305,10 @@ export function App() {
                             {formatAgo(job.startedAt)}
                           </span>
                         </div>
-                        <div className="flex items-center justify-between text-[10px] font-mono text-[var(--spock-ink-3)] gap-2 mt-0.5 pl-5">
-                          <span className="truncate">
-                            {job.shardsCompleted}/{job.shardsRequested} shards
-                            {job.wallMs != null ? ` · ${job.wallMs}ms` : ""}
-                            {job.summary ? ` · ${job.summary}` : ""}
-                          </span>
-                          <span className="shrink-0 uppercase">{job.status}</span>
+                        <div className="text-[10px] font-mono text-[var(--spock-ink-3)] truncate mt-0.5 pl-5">
+                          {job.shardsCompleted}/{job.shardsRequested} shards
+                          {job.wallMs != null ? ` · ${job.wallMs}ms` : ""}
+                          {job.summary ? ` · ${job.summary}` : ""}
                         </div>
                       </button>
                     );
