@@ -617,30 +617,27 @@ for (const stage of document.querySelectorAll('[data-code-stage]')) {
   }
 })();
 
-// Expandable rows + URL sync for the AlloyKit-style Unified Benchmark Matrix (/benchmarks).
+// Expandable rows + URL sync + copy buttons for the Unified Benchmark Matrix (/benchmarks).
 (function initBenchmarkMatrix() {
-  const shell = document.querySelector('[data-umatrix]');
-  if (!shell) return;
+  const root = document.querySelector('[data-benchmarks-root]');
+  if (!root) return;
 
-  const rows = [...shell.querySelectorAll('tr.umatrix-row[data-bench-slug]')];
+  const findDetail = (slug) => root.querySelector('tr.umatrix-detail-row[data-detail-for="' + slug + '"]');
+
   const toggle = (row) => {
     const slug = row.dataset.benchSlug;
-    const detailId = row.getAttribute('aria-controls');
-    const detail = detailId ? document.getElementById(detailId) : null;
+    if (!slug) return;
+    const detail = findDetail(slug);
     if (!detail) return;
     const opening = detail.hidden;
 
-    // Collapse any other open drawer inside the same table.
     const tbody = row.closest('tbody');
     if (tbody) {
       for (const other of tbody.querySelectorAll('tr.umatrix-row.is-open')) {
         if (other === row) continue;
         other.classList.remove('is-open');
         other.setAttribute('aria-expanded', 'false');
-        const oc = other.querySelector('.umatrix-chev');
-        if (oc) oc.classList.remove('is-open');
-        const odId = other.getAttribute('aria-controls');
-        const od = odId ? document.getElementById(odId) : null;
+        const od = other.dataset.benchSlug ? findDetail(other.dataset.benchSlug) : null;
         if (od) od.hidden = true;
       }
     }
@@ -648,16 +645,14 @@ for (const stage of document.querySelectorAll('[data-code-stage]')) {
     detail.hidden = !opening;
     row.classList.toggle('is-open', opening);
     row.setAttribute('aria-expanded', String(opening));
-    const chev = row.querySelector('.umatrix-chev');
-    if (chev) chev.classList.toggle('is-open', opening);
 
     if (window.history && window.history.replaceState) {
-      const nextUrl = opening && slug ? '/benchmarks/' + encodeURIComponent(slug) : '/benchmarks';
+      const nextUrl = opening ? '/benchmarks/' + encodeURIComponent(slug) : '/benchmarks';
       window.history.replaceState(null, '', nextUrl);
     }
   };
 
-  for (const row of rows) {
+  for (const row of root.querySelectorAll('tr.umatrix-row[data-bench-slug]')) {
     row.addEventListener('click', (e) => {
       if (e.target.closest('a, button')) return;
       toggle(row);
@@ -667,6 +662,23 @@ for (const stage of document.querySelectorAll('[data-code-stage]')) {
         e.preventDefault();
         toggle(row);
       }
+    });
+  }
+
+  for (const btn of root.querySelectorAll('button[data-copy-cmd], button[data-copy-link]')) {
+    btn.addEventListener('click', async () => {
+      const cmd = btn.getAttribute('data-copy-cmd');
+      const link = btn.getAttribute('data-copy-link');
+      const text = cmd ?? (link ? window.location.origin + link : '');
+      if (!text) return;
+      const orig = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied!';
+      } catch {
+        btn.textContent = 'Copied';
+      }
+      setTimeout(() => { btn.textContent = orig; }, 1400);
     });
   }
 })();

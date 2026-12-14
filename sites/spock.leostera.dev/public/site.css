@@ -2241,55 +2241,77 @@ body:not(.play) > main {
 
 /* ── AlloyKit-style Unified Benchmark Matrix (/benchmarks) ──────────────── */
 
-.umatrix-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+.umatrix-page {
+  padding-bottom: 56px;
 }
 
-.umatrix-toolbar {
-  display: flex;
-  justify-content: center;
-  align-items: center;
+.umatrix-section {
+  margin-top: 28px;
 }
 
-.umatrix-runtime-seg {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+.umatrix-section-head {
+  margin-bottom: 14px;
 }
 
-.umatrix-rt-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  border: 0;
-  background: transparent;
-  color: var(--ink-2);
-  font: inherit;
-  font-size: 13.5px;
-  font-weight: 700;
-  padding: 7px 16px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
-}
-
-.umatrix-rt-btn:hover {
+.umatrix-section-head h2 {
+  margin: 0 0 4px;
+  font-family: var(--font-display);
+  font-size: clamp(18px, 2vw, 22px);
+  font-weight: 750;
+  letter-spacing: -0.02em;
   color: var(--ink);
 }
 
-.umatrix-rt-btn[aria-selected="true"] {
-  background: var(--ink);
-  color: var(--paper);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+.umatrix-section-head p {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-muted);
+}
+
+.umatrix-wrap {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.umatrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.umatrix-table thead th {
+  padding: 11px 14px;
+  text-align: left;
+  font: 700 11px/1.2 var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+  background: var(--surface-tint);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.umatrix-table thead th.is-num {
+  text-align: right;
+}
+
+.umatrix-table thead th.is-spock {
+  color: var(--teal);
+}
+
+.umatrix-group-row th {
+  padding: 8px 14px;
+  text-align: left;
+  font: 700 11px/1.3 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  background: var(--surface-tint);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .umatrix-row {
@@ -2297,12 +2319,22 @@ body:not(.play) > main {
   transition: background 100ms ease;
 }
 
+.umatrix-row td {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
 .umatrix-row:hover {
   background: var(--surface-tint);
 }
 
+.umatrix-row:focus {
+  outline: none;
+}
+
 .umatrix-row:focus-visible {
-  outline: 2px solid var(--ink);
+  outline: 2px solid var(--teal);
   outline-offset: -2px;
 }
 
@@ -2310,116 +2342,146 @@ body:not(.play) > main {
   background: var(--surface-tint);
 }
 
-.umatrix-row.is-open th,
 .umatrix-row.is-open td {
   border-bottom-color: transparent;
 }
 
-.umatrix-sut {
+.umatrix-col-name {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 220px;
 }
 
-.umatrix-sut-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.umatrix-kind {
+.umatrix-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-width: 36px;
   flex-shrink: 0;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 750;
+  font: 750 10.5px/1.2 var(--font-mono);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  padding: 2px 6px;
+  padding: 3px 6px;
   border-radius: 6px;
   background: var(--surface-tint);
-  color: var(--ink-2);
+  color: var(--ink-soft);
   border: 1px solid var(--border);
 }
 
-.umatrix-kind.is-arena {
+.umatrix-badge.is-arena {
   background: var(--ink);
-  color: var(--paper);
+  color: var(--surface);
   border-color: var(--ink);
 }
 
-.umatrix-chev {
-  font-size: 12px;
-  color: var(--ink-3);
-  margin-left: auto;
-  padding-left: 6px;
-  transition: transform 140ms ease, color 140ms ease;
+.umatrix-name-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
-.umatrix-row:hover .umatrix-chev,
-.umatrix-chev.is-open {
+.umatrix-name {
+  font-weight: 700;
   color: var(--ink);
+  line-height: 1.25;
 }
 
-.umatrix-chev.is-open {
+.umatrix-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.25;
+}
+
+.umatrix-caret {
+  margin-left: auto;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 5px solid var(--ink-muted);
+  opacity: 0.65;
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.umatrix-row:hover .umatrix-caret,
+.umatrix-row.is-open .umatrix-caret {
+  opacity: 1;
+}
+
+.umatrix-row.is-open .umatrix-caret {
   transform: rotate(180deg);
 }
 
 .umatrix-ok {
-  font-size: 13px;
-  font-weight: 700;
+  font: 700 12.5px/1 var(--font-mono);
   color: var(--teal);
   white-space: nowrap;
 }
 
-.umatrix-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  font-variant-numeric: tabular-nums;
+.umatrix-col-num {
+  text-align: right;
+  font-family: var(--font-mono);
+  color: var(--ink-soft);
+  white-space: nowrap;
 }
 
-.umatrix-headline {
-  font-family: var(--font-mono);
-  font-size: 14.5px;
-  font-weight: 800;
-  line-height: 1.15;
+.umatrix-col-metric {
+  white-space: nowrap;
+}
+
+.umatrix-delta {
+  display: block;
+  font: 800 14px/1.2 var(--font-mono);
   color: var(--teal);
   letter-spacing: -0.02em;
 }
 
-.umatrix-headline.is-neutral {
-  color: var(--ink-2);
+.umatrix-pair {
+  display: block;
+  margin-top: 2px;
+  font: 500 11.5px/1.2 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.umatrix-pair b {
+  color: var(--ink);
   font-weight: 700;
 }
 
-.umatrix-pair {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.25;
+.umatrix-col-cell {
+  white-space: nowrap;
 }
 
-.umatrix-before {
-  color: var(--ink-3);
-  font-weight: 500;
+.umatrix-cell-val {
+  display: block;
+  font: 700 13.5px/1.2 var(--font-mono);
+  color: var(--ink);
 }
 
-.umatrix-arrow {
-  color: var(--ink-3);
+.umatrix-col-cell.is-best .umatrix-cell-val {
+  color: var(--teal);
+}
+
+.umatrix-cell-sub {
+  display: block;
+  margin-top: 2px;
+  font: 500 11px/1.2 var(--font-mono);
+  color: var(--ink-muted);
+}
+
+.umatrix-cell-err {
+  font: 600 11.5px/1 var(--font-mono);
+  color: #b45309;
+}
+
+.umatrix-cell-na {
+  font: 500 11.5px/1 var(--font-mono);
+  color: var(--ink-muted);
   opacity: 0.65;
 }
 
-.umatrix-after {
-  color: var(--ink);
-  font-weight: 650;
-}
+/* ── Expanded Operational Telemetry Drawer (AlloyKit-faithful) ──────────── */
 
 .umatrix-detail-row > td {
   padding: 0;
@@ -2429,10 +2491,10 @@ body:not(.play) > main {
 }
 
 .umatrix-card {
-  padding: 8px 18px 18px;
+  padding: 12px 18px 18px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
 }
 
 .umatrix-card-top {
@@ -2443,141 +2505,163 @@ body:not(.play) > main {
   flex-wrap: wrap;
 }
 
-.umatrix-card-summary {
+.umatrix-summary {
   margin: 0;
-  flex: 1 1 320px;
-  font-size: 14px;
+  flex: 1 1 340px;
+  font-size: 13.5px;
   line-height: 1.55;
-  color: var(--ink-2);
+  color: var(--ink-soft);
 }
 
-.umatrix-card-actions {
+.umatrix-actions {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
-.umatrix-card-btn {
+.umatrix-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 6px 12px;
   border-radius: 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   background: var(--surface);
   color: var(--ink);
   font: 600 12.5px/1.2 var(--font-sans);
   text-decoration: none;
   cursor: pointer;
-  transition: border-color 120ms ease, background 120ms ease;
+  transition: border-color 120ms ease, color 120ms ease;
 }
 
-.umatrix-card-btn:hover {
-  border-color: var(--ink-3);
+.umatrix-btn:hover {
+  border-color: var(--teal);
+  color: var(--teal);
 }
 
-.umatrix-card-btn.is-primary {
+.umatrix-btn-primary {
   background: var(--ink);
-  color: var(--paper);
+  color: var(--surface);
   border-color: var(--ink);
 }
 
+.umatrix-btn-primary:hover {
+  background: var(--teal);
+  border-color: var(--teal);
+  color: #ffffff;
+}
+
+/* Flat borderless 4-column telemetry facts strip (AlloyKit style) */
 .umatrix-facts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 24px;
-  padding: 10px 14px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 20px;
+  padding: 12px 16px;
   border-radius: 10px;
-  border: 1px solid var(--border);
   background: var(--surface);
 }
 
 .umatrix-fact {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  min-width: 0;
 }
 
-.umatrix-fact span {
+.umatrix-fact-k {
   font: 700 10.5px/1.2 var(--font-mono);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--ink-3);
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
 }
 
-.umatrix-fact strong {
+.umatrix-fact-v {
   font: 700 13.5px/1.3 var(--font-mono);
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 
-.umatrix-fact strong.is-good {
+.umatrix-fact-v.is-good {
   color: var(--teal);
 }
 
+/* Side-by-side 2-column telemetry panels (Scaling bars + Live RSS plot) */
+.umatrix-viz-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.umatrix-viz-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .umatrix-viz-box {
-  padding: 12px 14px;
+  padding: 14px 16px;
   border-radius: 10px;
-  border: 1px solid var(--border);
   background: var(--surface);
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 
 .umatrix-viz-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
-.umatrix-subhead {
-  font: 750 11.5px/1.2 var(--font-mono);
+.umatrix-viz-title {
+  font: 700 11px/1.2 var(--font-mono);
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--ink-3);
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
 }
 
 .umatrix-viz-legend {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--ink-2);
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
-.umatrix-viz-legend i {
+.umatrix-dot {
   display: inline-block;
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 3px;
+  margin-left: 4px;
 }
 
-.umatrix-viz-legend i.is-ours {
+.umatrix-dot.is-ours {
   background: var(--teal);
 }
 
-.umatrix-viz-legend i.is-other {
-  background: var(--ink-3);
-  opacity: 0.45;
+.umatrix-dot.is-base {
+  background: var(--ink-muted);
+  opacity: 0.4;
 }
 
-.umatrix-pct-list {
+.umatrix-bars {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.umatrix-pct-row {
+.umatrix-bar-row {
   display: grid;
-  grid-template-columns: 155px minmax(100px, 1fr) 74px 56px;
+  grid-template-columns: 124px minmax(72px, 1fr) 66px 52px;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   font-size: 12.5px;
 }
 
-.umatrix-pct-key {
+.umatrix-bar-label {
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -2585,43 +2669,91 @@ body:not(.play) > main {
   white-space: nowrap;
 }
 
-.umatrix-pct-svg {
+.umatrix-bar-svg {
   width: 100%;
   height: 10px;
   display: block;
 }
 
-.umatrix-svg-track {
+.umatrix-bar-track {
   fill: var(--surface-tint);
 }
 
-.umatrix-svg-fill.is-ours {
+.umatrix-bar-ours {
   fill: var(--teal);
 }
 
-.umatrix-svg-fill.is-other {
-  fill: var(--ink-3);
-  opacity: 0.45;
+.umatrix-bar-base {
+  fill: var(--ink-muted);
+  opacity: 0.4;
 }
 
-.umatrix-pct-nums {
+.umatrix-bar-val {
   text-align: right;
-  font-family: var(--font-mono);
-  font-weight: 650;
+  font: 650 12px/1 var(--font-mono);
   color: var(--ink);
-  font-variant-numeric: tabular-nums;
 }
 
-.umatrix-pct-ratio {
+.umatrix-bar-ratio {
   text-align: right;
-  font-family: var(--font-mono);
-  font-weight: 750;
-  font-size: 12px;
-  color: var(--ink-2);
+  font: 750 12px/1 var(--font-mono);
+  color: var(--ink-muted);
 }
 
-.umatrix-pct-ratio.is-ours {
+.umatrix-bar-ratio.is-ours {
   color: var(--teal);
+}
+
+/* Live RSS / Telemetry SVG polyline plot */
+.umatrix-plot-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.umatrix-gridline {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.umatrix-axis {
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.umatrix-tick {
+  font: 500 9.5px/1 var(--font-mono);
+  fill: var(--ink-muted);
+}
+
+.umatrix-plot-area {
+  fill: var(--teal);
+  opacity: 0.08;
+}
+
+.umatrix-plot-line {
+  fill: none;
+  stroke: var(--teal);
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.umatrix-plot-dot {
+  fill: var(--teal);
+}
+
+.umatrix-plot-end {
+  font: 700 10.5px/1 var(--font-mono);
+  fill: var(--teal);
+}
+
+.umatrix-viz-caption {
+  margin-top: auto;
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
 .umatrix-card-foot {
@@ -2630,26 +2762,34 @@ body:not(.play) > main {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  padding-top: 4px;
   font-size: 12px;
-  color: var(--ink-3);
+  color: var(--ink-muted);
 }
 
 .umatrix-cmd {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  padding: 3px 8px;
+  font: 500 11.5px/1.3 var(--font-mono);
+  padding: 4px 9px;
   border-radius: 6px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  color: var(--ink-2);
+  color: var(--ink-soft);
   max-width: 100%;
   overflow-x: auto;
 }
 
+@media (max-width: 900px) {
+  .umatrix-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .umatrix-viz-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 640px) {
-  .umatrix-pct-row {
-    grid-template-columns: 115px minmax(60px, 1fr) 64px 48px;
-    gap: 8px;
+  .umatrix-bar-row {
+    grid-template-columns: 98px minmax(52px, 1fr) 58px 44px;
+    gap: 7px;
     font-size: 12px;
   }
 }

@@ -274,8 +274,10 @@ describe('spock.leostera.dev worker', () => {
     expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
     const html = await res!.text();
     expect(html).toContain('<h1 id="bench-title">Benchmarks</h1>');
-    expect(html).toContain('bm-ok');
-    expect(html).toContain('bm-na');
+    expect(html).toContain('umatrix-facts');
+    expect(html).toContain('umatrix-plot-line');
+    expect(html).toContain('umatrix-cell-na');
+    expect(html).toContain('Live RSS across exploration');
     expect(html).not.toContain('2080 Ti');
     expect(html).not.toContain('Back to spock');
     expect(html).toContain('umatrix-row');

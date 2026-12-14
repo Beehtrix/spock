@@ -1,0 +1,836 @@
+{
+  "date": "2026-12-14",
+  "machine": "Apple M4 Pro (12 workers, 16-core Metal GPU, 48 GB RAM)",
+  "entries": {
+    "btree-1w": {
+      "distinct": 374727,
+      "generated": 2820091,
+      "depth": 38,
+      "throughputPerSec": 881711,
+      "bytesPerState": 1041,
+      "peakRssMb": 372,
+      "avgCpuPct": 191,
+      "compileOverheadMs": 27,
+      "rssSeriesMb": [
+        8.2,
+        72.2,
+        115.9,
+        142.6,
+        184.4,
+        210.9,
+        230.3,
+        263.1,
+        297.7,
+        333.1,
+        351.9,
+        370.1
+      ],
+      "wallMs12w": 425,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 3183.4,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 727,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 432.7,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 425,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 425
+    },
+    "allocator-impl-1w": {
+      "distinct": 17701,
+      "generated": 64414,
+      "depth": 16,
+      "throughputPerSec": 46217,
+      "bytesPerState": 7049,
+      "peakRssMb": 119,
+      "avgCpuPct": 109,
+      "compileOverheadMs": 25.3,
+      "rssSeriesMb": [
+        28.2,
+        45.7,
+        57.4,
+        58.9,
+        58.9,
+        58.9,
+        58.9,
+        65.9,
+        75.4,
+        85.6,
+        100.1,
+        108.6
+      ],
+      "wallMs12w": 383,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 782.2,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 468.6,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 428.4,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 383,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 383
+    },
+    "paxos-commit-1w": {
+      "distinct": 1321761,
+      "generated": 15242979,
+      "depth": 28,
+      "throughputPerSec": 1777994,
+      "bytesPerState": 164,
+      "peakRssMb": 206.3,
+      "avgCpuPct": 448,
+      "compileOverheadMs": 26.7,
+      "rssSeriesMb": [
+        33.3,
+        49.2,
+        61,
+        72.1,
+        97.1,
+        107.6,
+        117.4,
+        129.8,
+        171.2,
+        179.2,
+        188.1,
+        194.1
+      ],
+      "wallMs12w": 843.2,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 3609.2,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 1406.5,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 1015,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 843.2,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 843.2,
+      "gpuMs": 743.4,
+      "gpuUsed": true
+    },
+    "paxos-commit-2": {
+      "distinct": 1321761,
+      "generated": 15242979,
+      "depth": 28,
+      "throughputPerSec": 1777994,
+      "bytesPerState": 164,
+      "peakRssMb": 206.3,
+      "avgCpuPct": 448,
+      "compileOverheadMs": 26.7,
+      "rssSeriesMb": [
+        33.3,
+        49.2,
+        61,
+        72.1,
+        97.1,
+        107.6,
+        117.4,
+        129.8,
+        171.2,
+        179.2,
+        188.1,
+        194.1
+      ],
+      "wallMs12w": 843.2,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 3609.2,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 1406.5,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 1015,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 843.2,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 843.2,
+      "gpuMs": 743.4,
+      "gpuUsed": true
+    },
+    "paxos-1w": {
+      "distinct": 185369,
+      "generated": 1350916,
+      "depth": 25,
+      "throughputPerSec": 458721,
+      "bytesPerState": 728,
+      "peakRssMb": 128.7,
+      "avgCpuPct": 130,
+      "compileOverheadMs": 18.6,
+      "rssSeriesMb": [
+        62.5,
+        75.8,
+        75.8,
+        75.8,
+        75.8,
+        76.9,
+        78.8,
+        80.7,
+        82.8,
+        84.8,
+        86.9,
+        88.9
+      ],
+      "wallMs12w": 404.1,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 1223.3,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 1216,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 605.4,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 404.1,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 404.1
+    },
+    "readers-writers-1w": {
+      "distinct": 21527,
+      "generated": 59674,
+      "depth": 13,
+      "throughputPerSec": 90184,
+      "bytesPerState": 2767,
+      "peakRssMb": 56.8,
+      "avgCpuPct": 41,
+      "compileOverheadMs": 11.9,
+      "rssSeriesMb": [
+        36,
+        37.4,
+        40.1,
+        42.8,
+        47.2,
+        47.3,
+        49.8,
+        50,
+        50,
+        50,
+        50.5,
+        51.2
+      ],
+      "wallMs12w": 238.7,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 423.3,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 242.2,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 178.6,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 238.7,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 178.6
+    },
+    "readers-writers-4": {
+      "distinct": 21527,
+      "generated": 59674,
+      "depth": 13,
+      "throughputPerSec": 90184,
+      "bytesPerState": 2767,
+      "peakRssMb": 56.8,
+      "avgCpuPct": 41,
+      "compileOverheadMs": 11.9,
+      "rssSeriesMb": [
+        36,
+        37.4,
+        40.1,
+        42.8,
+        47.2,
+        47.3,
+        49.8,
+        50,
+        50,
+        50,
+        50.5,
+        51.2
+      ],
+      "wallMs12w": 238.7,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 423.3,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 242.2,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 178.6,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 238.7,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 178.6
+    },
+    "lamport-mutex-1w": {
+      "distinct": 724274,
+      "generated": 2729079,
+      "depth": 61,
+      "throughputPerSec": 2457665,
+      "bytesPerState": 193,
+      "peakRssMb": 133.2,
+      "avgCpuPct": 119,
+      "compileOverheadMs": 19.2,
+      "rssSeriesMb": [
+        31.3,
+        44.3,
+        55.2,
+        62.2,
+        71,
+        80.3,
+        83.8,
+        90.3,
+        110.3,
+        110.7,
+        117.5,
+        124
+      ],
+      "wallMs12w": 294.7,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 963.7,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 339.3,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 269.2,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 294.7,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 269.2,
+      "gpuMs": 460.6,
+      "gpuUsed": true
+    },
+    "lamport-mutex-3": {
+      "distinct": 724274,
+      "generated": 2729079,
+      "depth": 61,
+      "throughputPerSec": 2457665,
+      "bytesPerState": 193,
+      "peakRssMb": 133.2,
+      "avgCpuPct": 119,
+      "compileOverheadMs": 19.2,
+      "rssSeriesMb": [
+        31.3,
+        44.3,
+        55.2,
+        62.2,
+        71,
+        80.3,
+        83.8,
+        90.3,
+        110.3,
+        110.7,
+        117.5,
+        124
+      ],
+      "wallMs12w": 294.7,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 963.7,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 339.3,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 269.2,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 294.7,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 269.2,
+      "gpuMs": 460.6,
+      "gpuUsed": true
+    },
+    "bakery-2": {
+      "distinct": 655200,
+      "generated": 3403584,
+      "depth": 1,
+      "throughputPerSec": 1701818,
+      "bytesPerState": 429,
+      "peakRssMb": 267.9,
+      "avgCpuPct": 103,
+      "compileOverheadMs": 25,
+      "rssSeriesMb": [
+        22.4,
+        63.1,
+        82.8,
+        111.7,
+        132.6,
+        161.4,
+        197.7,
+        216.4,
+        230.9,
+        257.8,
+        257.8,
+        257.8
+      ],
+      "wallMs12w": 385,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 1163.8,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 467.4,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 377.8,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 385,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 377.8
+    },
+    "cf1s-folklore-4": {
+      "distinct": 2057174,
+      "generated": 22438432,
+      "depth": 25,
+      "throughputPerSec": 717736,
+      "bytesPerState": 845,
+      "peakRssMb": 1657.8,
+      "avgCpuPct": 199,
+      "compileOverheadMs": 71.3,
+      "rssSeriesMb": [
+        18.9,
+        179.6,
+        299.4,
+        396.2,
+        565.2,
+        696.5,
+        803.9,
+        920.6,
+        1044,
+        1416.2,
+        1560.5,
+        905.5
+      ],
+      "wallMs12w": 2866.2,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 4295.8,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 3997.7,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 2172,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 2866.2,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 2172
+    },
+    "boulanger-3": {
+      "distinct": 7866982,
+      "generated": 63482135,
+      "depth": 84,
+      "throughputPerSec": 2453984,
+      "bytesPerState": 222,
+      "peakRssMb": 1663,
+      "avgCpuPct": 485,
+      "compileOverheadMs": 44.3,
+      "rssSeriesMb": [
+        22.1,
+        263.7,
+        417.3,
+        575,
+        624.1,
+        678.3,
+        715.9,
+        758.6,
+        859.6,
+        1218.8,
+        1457.5,
+        1655.7
+      ],
+      "wallMs12w": 3205.8,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 29186.7,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 6424.7,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 3443.7,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 3205.8,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 3205.8
+    },
+    "slush-medium": {
+      "distinct": 9886336,
+      "generated": 65138523,
+      "depth": 90,
+      "throughputPerSec": 3322245,
+      "bytesPerState": 226,
+      "peakRssMb": 2133.3,
+      "avgCpuPct": 547,
+      "compileOverheadMs": 47,
+      "rssSeriesMb": [
+        25.9,
+        210,
+        385.6,
+        607.9,
+        762.1,
+        1043.2,
+        1213.4,
+        1365,
+        1512.2,
+        1883.6,
+        2038.6,
+        1586.6
+      ],
+      "wallMs12w": 2975.8,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 12027.4,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 4302.9,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 3154.3,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 2975.8,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 2975.8
+    },
+    "ewd426-7": {
+      "distinct": 46656,
+      "generated": 248832,
+      "depth": 1,
+      "throughputPerSec": 757403,
+      "bytesPerState": 1157,
+      "peakRssMb": 51.5,
+      "avgCpuPct": 4,
+      "compileOverheadMs": 18.5,
+      "rssSeriesMb": [
+        46.8,
+        46.8,
+        46.8,
+        46.8,
+        46.8,
+        46.8,
+        51.5,
+        51.5,
+        51.5,
+        51.5,
+        51.5,
+        51.5
+      ],
+      "wallMs12w": 61.6,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 82.4,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 70.2,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 58.6,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 61.6,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 58.6
+    },
+    "two-phase-9": {
+      "distinct": 288,
+      "generated": 1146,
+      "depth": 11,
+      "throughputPerSec": 6115,
+      "bytesPerState": 43691,
+      "peakRssMb": 12,
+      "avgCpuPct": 100,
+      "compileOverheadMs": 40.2,
+      "rssSeriesMb": [
+        8,
+        8.4,
+        8.7,
+        9.1,
+        9.5,
+        9.8,
+        10.2,
+        10.5,
+        10.9,
+        11.3,
+        11.6,
+        12
+      ],
+      "wallMs12w": 47.1,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 18.8,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 17.2,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 50.1,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 47.1,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 17.2,
+      "gpuMs": 497.7,
+      "gpuUsed": true
+    },
+    "tcommit-14": {
+      "distinct": 34,
+      "generated": 94,
+      "depth": 7,
+      "throughputPerSec": 2194,
+      "bytesPerState": 370086,
+      "peakRssMb": 12,
+      "avgCpuPct": 100,
+      "compileOverheadMs": 14.9,
+      "rssSeriesMb": [
+        8,
+        8.4,
+        8.7,
+        9.1,
+        9.5,
+        9.8,
+        10.2,
+        10.5,
+        10.9,
+        11.3,
+        11.6,
+        12
+      ],
+      "wallMs12w": 15.5,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 14.7,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 14.8,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 14.9,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 15.5,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 14.7,
+      "gpuMs": 201.8,
+      "gpuUsed": true
+    },
+    "dijkstra-mutex-4": {
+      "distinct": 33288512,
+      "generated": 146157716,
+      "depth": 89,
+      "throughputPerSec": 40834779,
+      "bytesPerState": 189,
+      "peakRssMb": 5999.2,
+      "avgCpuPct": 494,
+      "compileOverheadMs": 213.3,
+      "rssSeriesMb": [
+        29.8,
+        889.3,
+        1496.7,
+        2288.9,
+        2798.6,
+        3761,
+        4286.3,
+        4745.7,
+        5068.4,
+        5243.1,
+        5634.3,
+        1357.5
+      ],
+      "wallMs12w": 7713.6,
+      "scaling": [
+        {
+          "label": "1 worker",
+          "ms": 25368.1,
+          "workers": 1
+        },
+        {
+          "label": "4 workers",
+          "ms": 10836.4,
+          "workers": 4
+        },
+        {
+          "label": "8 workers",
+          "ms": 8331,
+          "workers": 8
+        },
+        {
+          "label": "12 workers",
+          "ms": 7713.6,
+          "workers": 12
+        }
+      ],
+      "cpuBestMs": 7713.6,
+      "gpuMs": 815.2,
+      "gpuUsed": true
+    }
+  }
+}
