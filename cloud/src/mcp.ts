@@ -67,6 +67,13 @@ export interface McpHandlerDeps {
     opts?: {
       model?: string;
       gatewayId?: string;
+      reasoningEffort?: "off" | "low" | "medium" | "high";
+      temperature?: number | null;
+      topP?: number | null;
+      maxTokens?: number;
+      budgetUsd?: number | null;
+      maxTokensTotal?: number | null;
+      durationMs?: number;
       repoArtifactHash?: string;
       vendorArtifactHash?: string;
       maxIterations?: number;
@@ -226,19 +233,26 @@ export const MCP_TOOLS = [
   {
     name: "spock_cloud_campaign_start",
     description:
-      "Start autonomous Phase 2 CampaignAgent bug-hunting on a campaign (auto-stages public GitHub tarball into R2 if needed; uses Cloudflare AI binding).",
+      "Start autonomous Phase 2 CampaignAgent bug-hunting on a campaign (auto-stages public GitHub tarball into R2 if needed; inherits saved Campaign Defaults from Settings).",
     inputSchema: {
       type: "object",
       properties: {
         campaign_id: { type: "string", description: "Existing campaign ID to start" },
         model: {
           type: "string",
-          description: "Model catalog ID (default anthropic/claude-sonnet-4-5)",
+          description: "Model ID (default from Settings, e.g. @cf/deepseek-ai/deepseek-v4-pro-0813)",
         },
         gateway_id: { type: "string", description: "Cloudflare AI Gateway ID (default 'default')" },
+        reasoning_effort: { type: "string", enum: ["off", "low", "medium", "high"] },
+        temperature: { type: "number", minimum: 0, maximum: 2 },
+        top_p: { type: "number", minimum: 0, maximum: 1 },
+        max_tokens: { type: "integer", minimum: 256, maximum: 65536 },
+        budget_usd: { type: "number", minimum: 0.05 },
+        max_tokens_total: { type: "integer", minimum: 1000 },
+        duration_ms: { type: "integer", minimum: 60000 },
         repo_artifact_hash: { type: "string", description: "Optional staged repo tarball sha256" },
         vendor_artifact_hash: { type: "string", description: "Optional staged vendor tarball sha256" },
-        max_iterations: { type: "integer", minimum: 1, maximum: 200, default: 40 },
+        max_iterations: { type: "integer", minimum: 1, maximum: 200 },
       },
       required: ["campaign_id"],
       additionalProperties: false,
@@ -620,6 +634,20 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         const out = await deps.startCampaign(campaignId, {
           model: typeof args.model === "string" ? args.model : undefined,
           gatewayId: typeof args.gateway_id === "string" ? args.gateway_id : undefined,
+          reasoningEffort:
+            args.reasoning_effort === "off" ||
+            args.reasoning_effort === "low" ||
+            args.reasoning_effort === "medium" ||
+            args.reasoning_effort === "high"
+              ? args.reasoning_effort
+              : undefined,
+          temperature: typeof args.temperature === "number" ? args.temperature : undefined,
+          topP: typeof args.top_p === "number" ? args.top_p : undefined,
+          maxTokens: typeof args.max_tokens === "number" ? args.max_tokens : undefined,
+          budgetUsd: typeof args.budget_usd === "number" ? args.budget_usd : undefined,
+          maxTokensTotal:
+            typeof args.max_tokens_total === "number" ? args.max_tokens_total : undefined,
+          durationMs: typeof args.duration_ms === "number" ? args.duration_ms : undefined,
           repoArtifactHash:
             typeof args.repo_artifact_hash === "string" ? args.repo_artifact_hash : undefined,
           vendorArtifactHash:

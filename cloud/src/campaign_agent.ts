@@ -12,7 +12,15 @@
 // - Hard budget (`budgetUsd`), wall-clock (`durationMs`), and iteration (`maxIterations`)
 //   caps are enforced in Durable Object state before every LLM turn and `alarm()`.
 
-import type { CampaignStatus, FindingSeverity } from "./storage.ts";
+import type { CampaignStatus, FindingSeverity, ReasoningEffort } from "./storage.ts";
+
+export interface AiModelSearchItem {
+  readonly id?: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly task?: { readonly name?: string };
+  readonly properties?: ReadonlyArray<{ readonly property_id: string; readonly value: string }>;
+}
 
 export interface AiBindingLike {
   run(
@@ -20,6 +28,23 @@ export interface AiBindingLike {
     input: Record<string, unknown>,
     options?: { gateway?: { id: string; skipCache?: boolean; metadata?: Record<string, string> } },
   ): Promise<unknown>;
+  models?(params?: {
+    task?: string;
+    per_page?: number;
+    page?: number;
+    search?: string;
+    hide_experimental?: boolean;
+  }): Promise<AiModelSearchItem[]>;
+}
+
+export interface AiModelOption {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly source: "workers-ai" | "ai-gateway";
+  readonly supportsReasoning: boolean;
+  readonly supportsTools: boolean;
+  readonly description?: string;
 }
 
 export interface CampaignLogEntry {
@@ -51,13 +76,18 @@ export interface CampaignAgentState {
   readonly vendorArtifactHash?: string;
   readonly model: string;
   readonly gatewayId: string;
+  readonly reasoningEffort: ReasoningEffort;
+  readonly temperature: number | null;
+  readonly topP: number | null;
+  readonly maxTokens: number;
   readonly notes?: string;
   readonly status: CampaignStatus;
   readonly startedAt: number;
   readonly updatedAt: number;
   readonly finishedAt?: number;
   readonly durationMs: number;
-  readonly budgetUsd: number;
+  readonly budgetUsd: number | null;
+  readonly maxTokensTotal: number | null;
   readonly spentUsd: number;
   readonly maxIterations: number;
   readonly iteration: number;
@@ -80,7 +110,12 @@ export interface CampaignStartInput {
   readonly vendorArtifactHash?: string;
   readonly model?: string;
   readonly gatewayId?: string;
-  readonly budgetUsd?: number;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly temperature?: number | null;
+  readonly topP?: number | null;
+  readonly maxTokens?: number;
+  readonly budgetUsd?: number | null;
+  readonly maxTokensTotal?: number | null;
   readonly durationMs?: number;
   readonly maxIterations?: number;
   readonly notes?: string;
@@ -144,8 +179,10 @@ export interface CampaignAlarmStorage {
   deleteAlarm(): Promise<void>;
 }
 
-export const DEFAULT_CAMPAIGN_MODEL = "anthropic/claude-sonnet-4-5";
+export const DEFAULT_CAMPAIGN_MODEL = "@cf/deepseek-ai/deepseek-v4-pro-0813";
 export const DEFAULT_CAMPAIGN_GATEWAY = "default";
+export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium";
+export const DEFAULT_MAX_TOKENS = 8192;
 export const DEFAULT_BUDGET_USD = 2.0;
 export const DEFAULT_DURATION_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_ITERATIONS = 40;
@@ -153,6 +190,200 @@ const MAX_STORED_LOGS = 400;
 const MAX_HISTORY_MESSAGES = 36;
 const STEP_ALARM_DELAY_MS = 500;
 const CONTAINER_USD_PER_SEC = 0.00004; // Conservative standard-2 compute estimate
+
+const RECOMMENDED_WORKERS_AI_ORDER: readonly string[] = [
+  "@cf/deepseek-ai/deepseek-v4-pro-0813",
+  "@cf/deepseek-ai/deepseek-v4-flash-0731",
+  "@cf/moonshotai/kimi-k2.7-code",
+  "@cf/moonshotai/kimi-k2.6",
+  "@cf/moonshotai/kimi-k2.5",
+  "@cf/zai-org/glm-5.3",
+  "@cf/zai-org/glm-5.3-flash",
+  "@cf/zai-org/glm-5.2",
+  "@cf/qwen/qwen3.8-27b",
+  "@cf/qwen/qwen3-30b-a3b-fp8",
+  "@cf/qwen/qwq-32b",
+  "@cf/openai/gpt-oss-120b",
+  "@cf/openai/gpt-oss-20b",
+  "@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
+  "@cf/qwen/qwen2.5-coder-32b-instruct",
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/google/gemma-4-26b-a4b-it",
+];
+
+const AI_GATEWAY_CATALOG_MODELS: readonly AiModelOption[] = [
+  {
+    id: "anthropic/claude-sonnet-5.5",
+    label: "Claude Sonnet 5.5",
+    provider: "Anthropic",
+    source: "ai-gateway",
+    supportsReasoning: true,
+    supportsTools: true,
+    description: "AI Gateway Unified Billing",
+  },
+  {
+    id: "anthropic/claude-opus-5.5",
+    label: "Claude Opus 5.5",
+    provider: "Anthropic",
+    source: "ai-gateway",
+    supportsReasoning: true,
+    supportsTools: true,
+    description: "AI Gateway Unified Billing",
+  },
+  {
+    id: "openai/gpt-5.2",
+    label: "GPT-5.2",
+    provider: "OpenAI",
+    source: "ai-gateway",
+    supportsReasoning: true,
+    supportsTools: true,
+    description: "AI Gateway Unified Billing",
+  },
+  {
+    id: "openai/gpt-4.1",
+    label: "GPT-4.1",
+    provider: "OpenAI",
+    source: "ai-gateway",
+    supportsReasoning: false,
+    supportsTools: true,
+    description: "AI Gateway Unified Billing",
+  },
+  {
+    id: "google-ai-studio/gemini-2.5-pro",
+    label: "Gemini 2.5 Pro",
+    provider: "Google",
+    source: "ai-gateway",
+    supportsReasoning: true,
+    supportsTools: true,
+    description: "AI Gateway Unified Billing",
+  },
+  {
+    id: "deepseek/deepseek-reasoner",
+    label: "DeepSeek Reasoner",
+    provider: "DeepSeek",
+    source: "ai-gateway",
+    supportsReasoning: true,
+    supportsTools: true,
+    description: "AI Gateway Unified Billing",
+  },
+];
+
+function inferReasoningSupport(modelId: string): boolean {
+  const m = modelId.toLowerCase();
+  return (
+    m.includes("deepseek-v4") ||
+    m.includes("deepseek-r1") ||
+    m.includes("reasoner") ||
+    m.includes("qwq") ||
+    m.includes("qwen3") ||
+    m.includes("kimi-k2") ||
+    m.includes("glm-5") ||
+    m.includes("gpt-oss") ||
+    m.includes("claude-sonnet-5") ||
+    m.includes("claude-opus-5") ||
+    m.includes("claude-sonnet-4") ||
+    m.includes("claude-opus-4") ||
+    m.includes("gpt-5") ||
+    m.includes("o3") ||
+    m.includes("o4") ||
+    m.includes("gemini-2.5")
+  );
+}
+
+function formatWorkersAiLabel(name: string): { provider: string; label: string } {
+  const parts = name.replace(/^@(cf|hf)\//, "").split("/");
+  const author = parts[0] ?? "Workers AI";
+  const slug = parts.slice(1).join("/") || name;
+  return { provider: author, label: slug };
+}
+
+let cachedModels: { at: number; items: AiModelOption[] } | null = null;
+const MODELS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function clearModelsCache(): void {
+  cachedModels = null;
+}
+
+/** Query available text-generation models live from the `env.AI` binding + AI Gateway catalog. */
+export async function listAvailableModels(ai?: AiBindingLike): Promise<AiModelOption[]> {
+  if (cachedModels && Date.now() - cachedModels.at < MODELS_CACHE_TTL_MS) {
+    return cachedModels.items;
+  }
+
+  const workersModels: AiModelOption[] = [];
+  if (ai && typeof ai.models === "function") {
+    try {
+      const raw = await ai.models({ task: "Text Generation", per_page: 100 });
+      if (Array.isArray(raw)) {
+        for (const m of raw) {
+          if (!m || typeof m.name !== "string" || !m.name.trim()) continue;
+          const props = Array.isArray(m.properties) ? m.properties : [];
+          const hasFunctionCalling = props.some(
+            (p) =>
+              p.property_id === "function_calling" &&
+              String(p.value).toLowerCase() === "true",
+          );
+          const isDeprecated = props.some(
+            (p) => p.property_id === "planned_deprecation_date" && Boolean(p.value),
+          );
+          if (isDeprecated) continue;
+          const { provider, label } = formatWorkersAiLabel(m.name);
+          workersModels.push({
+            id: m.name,
+            label,
+            provider: `Workers AI · ${provider}`,
+            source: "workers-ai",
+            supportsReasoning: inferReasoningSupport(m.name),
+            supportsTools:
+              hasFunctionCalling ||
+              RECOMMENDED_WORKERS_AI_ORDER.includes(m.name),
+            ...(typeof m.description === "string"
+              ? { description: m.description.slice(0, 140) }
+              : {}),
+          });
+        }
+      }
+    } catch {
+      // Fall back to known Workers AI models if binding search fails locally
+    }
+  }
+
+  if (workersModels.length === 0) {
+    for (const id of RECOMMENDED_WORKERS_AI_ORDER) {
+      const { provider, label } = formatWorkersAiLabel(id);
+      workersModels.push({
+        id,
+        label,
+        provider: `Workers AI · ${provider}`,
+        source: "workers-ai",
+        supportsReasoning: inferReasoningSupport(id),
+        supportsTools: true,
+      });
+    }
+  }
+
+  // Sort Workers AI models: recommended order first, then tool-capable, then alphabetical.
+  const rank = new Map(RECOMMENDED_WORKERS_AI_ORDER.map((id, i) => [id, i]));
+  workersModels.sort((a, b) => {
+    const ra = rank.has(a.id) ? rank.get(a.id)! : 1000;
+    const rb = rank.has(b.id) ? rank.get(b.id)! : 1000;
+    if (ra !== rb) return ra - rb;
+    if (a.supportsTools !== b.supportsTools) return a.supportsTools ? -1 : 1;
+    return a.id.localeCompare(b.id);
+  });
+
+  const seen = new Set<string>();
+  const merged: AiModelOption[] = [];
+  for (const m of [...workersModels, ...AI_GATEWAY_CATALOG_MODELS]) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    merged.push(m);
+  }
+
+  cachedModels = { at: Date.now(), items: merged };
+  return merged;
+}
 
 /** Conservative per-million token USD pricing for hard budget metering. */
 export function estimateLlmCostUsd(
@@ -484,12 +715,29 @@ export class CampaignAgentCore {
       ...(input.vendorArtifactHash ? { vendorArtifactHash: input.vendorArtifactHash } : {}),
       model: input.model?.trim() || DEFAULT_CAMPAIGN_MODEL,
       gatewayId: input.gatewayId?.trim() || DEFAULT_CAMPAIGN_GATEWAY,
+      reasoningEffort: input.reasoningEffort ?? DEFAULT_REASONING_EFFORT,
+      temperature: input.temperature ?? null,
+      topP: input.topP ?? null,
+      maxTokens: Math.min(65536, Math.max(256, input.maxTokens ?? DEFAULT_MAX_TOKENS)),
       ...(input.notes ? { notes: input.notes } : {}),
       status: "running",
       startedAt: now,
       updatedAt: now,
       durationMs: Math.max(60_000, input.durationMs ?? DEFAULT_DURATION_MS),
-      budgetUsd: Math.max(0.05, input.budgetUsd ?? DEFAULT_BUDGET_USD),
+      budgetUsd:
+        input.budgetUsd === null
+          ? null
+          : input.budgetUsd !== undefined
+            ? Math.max(0.05, input.budgetUsd)
+            : input.maxTokensTotal
+              ? null
+              : DEFAULT_BUDGET_USD,
+      maxTokensTotal:
+        input.maxTokensTotal === null
+          ? null
+          : input.maxTokensTotal !== undefined
+            ? Math.max(1000, Math.floor(input.maxTokensTotal))
+            : null,
       spentUsd: 0,
       maxIterations: Math.min(200, Math.max(1, input.maxIterations ?? DEFAULT_MAX_ITERATIONS)),
       iteration: 0,
@@ -509,10 +757,17 @@ export class CampaignAgentCore {
     ];
     await this.storage.put("messages", initialMessages);
     await this.storage.put("logs", []);
+    const limitDesc = [
+      state.budgetUsd !== null ? `budget=$${state.budgetUsd.toFixed(2)}` : null,
+      state.maxTokensTotal !== null ? `max_tokens_total=${state.maxTokensTotal.toLocaleString()}` : null,
+      `duration=${Math.round(state.durationMs / 60_000)}m`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
     await this.appendLog(
       state.campaignId,
       "info",
-      `Campaign started: ${state.repo}@${state.baseSha.slice(0, 10)} · model=${state.model} · gateway=${state.gatewayId} · budget=$${state.budgetUsd.toFixed(2)} · duration=${Math.round(state.durationMs / 60_000)}m`,
+      `Campaign started: ${state.repo}@${state.baseSha.slice(0, 10)} · model=${state.model} · thinking=${state.reasoningEffort} · max_tokens=${state.maxTokens} · gateway=${state.gatewayId} · ${limitDesc}`,
     );
     await this.saveState(state);
     await this.storage.setAlarm(now + 200);
@@ -575,7 +830,7 @@ export class CampaignAgentCore {
       await this.appendLog(state.campaignId, "warn", state.summary!);
       return this.saveState(state);
     }
-    if (state.spentUsd >= state.budgetUsd) {
+    if (state.budgetUsd !== null && state.spentUsd >= state.budgetUsd) {
       await this.storage.deleteAlarm();
       state = {
         ...state,
@@ -583,6 +838,19 @@ export class CampaignAgentCore {
         updatedAt: now,
         finishedAt: now,
         summary: `Budget cap reached ($${state.spentUsd.toFixed(4)} / $${state.budgetUsd.toFixed(2)}).`,
+      };
+      await this.appendLog(state.campaignId, "warn", state.summary!);
+      return this.saveState(state);
+    }
+    const totalTokensSoFar = state.inputTokens + state.outputTokens;
+    if (state.maxTokensTotal !== null && totalTokensSoFar >= state.maxTokensTotal) {
+      await this.storage.deleteAlarm();
+      state = {
+        ...state,
+        status: "budget_exhausted",
+        updatedAt: now,
+        finishedAt: now,
+        summary: `Token cap reached (${totalTokensSoFar.toLocaleString()} / ${state.maxTokensTotal.toLocaleString()} tokens).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
       return this.saveState(state);
@@ -607,20 +875,34 @@ export class CampaignAgentCore {
     // 2. Invoke model via Cloudflare AI binding + AI Gateway (zero env vars).
     let turn: NormalizedLlmTurn;
     try {
-      const rawResp = await this.ai.run(
-        state.model,
-        {
-          messages,
-          tools: CAMPAIGN_TOOLS,
-          max_tokens: 4096,
+      const sanitizedMessages = messages.map((m) => ({
+        ...m,
+        content: typeof m.content === "string" ? m.content : "",
+      }));
+      const aiInput: Record<string, unknown> = {
+        messages: sanitizedMessages,
+        tools: CAMPAIGN_TOOLS,
+        max_tokens: state.maxTokens,
+      };
+      if (
+        state.reasoningEffort &&
+        state.reasoningEffort !== "off" &&
+        inferReasoningSupport(state.model)
+      ) {
+        aiInput.reasoning_effort = state.reasoningEffort;
+      }
+      if (state.temperature !== null && state.temperature !== undefined) {
+        aiInput.temperature = state.temperature;
+      }
+      if (state.topP !== null && state.topP !== undefined) {
+        aiInput.top_p = state.topP;
+      }
+      const rawResp = await this.ai.run(state.model, aiInput, {
+        gateway: {
+          id: state.gatewayId,
+          metadata: { campaignId: state.campaignId, repo: state.repo },
         },
-        {
-          gateway: {
-            id: state.gatewayId,
-            metadata: { campaignId: state.campaignId, repo: state.repo },
-          },
-        },
-      );
+      });
       turn = normalizeAiResponse(rawResp);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -658,9 +940,10 @@ export class CampaignAgentCore {
       );
     }
 
+    // Workers AI requires `content` to always be a string (never `null`), even on tool_calls turns.
     const assistantMsg: CampaignAgentMessage = {
       role: "assistant",
-      content: turn.content,
+      content: turn.content ?? "",
       ...(turn.toolCalls.length > 0
         ? {
             tool_calls: turn.toolCalls.map((tc) => ({
@@ -855,7 +1138,7 @@ export class CampaignAgentCore {
     }
 
     // Re-check caps after tool execution before scheduling next alarm.
-    if (state.spentUsd >= state.budgetUsd) {
+    if (state.budgetUsd !== null && state.spentUsd >= state.budgetUsd) {
       await this.storage.deleteAlarm();
       state = {
         ...state,
@@ -863,6 +1146,19 @@ export class CampaignAgentCore {
         updatedAt: this.now(),
         finishedAt: this.now(),
         summary: `Budget cap reached ($${state.spentUsd.toFixed(4)} / $${state.budgetUsd.toFixed(2)}).`,
+      };
+      await this.appendLog(state.campaignId, "warn", state.summary!);
+      return this.saveState(state);
+    }
+    const postTokens = state.inputTokens + state.outputTokens;
+    if (state.maxTokensTotal !== null && postTokens >= state.maxTokensTotal) {
+      await this.storage.deleteAlarm();
+      state = {
+        ...state,
+        status: "budget_exhausted",
+        updatedAt: this.now(),
+        finishedAt: this.now(),
+        summary: `Token cap reached (${postTokens.toLocaleString()} / ${state.maxTokensTotal.toLocaleString()} tokens).`,
       };
       await this.appendLog(state.campaignId, "warn", state.summary!);
       return this.saveState(state);

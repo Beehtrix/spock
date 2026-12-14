@@ -5,6 +5,7 @@
 import { DurableObject } from "cloudflare:workers";
 import type { CampaignLogEntry } from "./campaign_agent.ts";
 import type {
+  CampaignDefaults,
   CampaignRecord,
   FindingRecord,
   JobLogEntry,
@@ -19,6 +20,7 @@ export type CloudEvent =
   | { type: "job:finished"; job: JobRecord }
   | { type: "job:log"; jobId: string; entry: JobLogEntry }
   | { type: "config:updated"; config: RunnerConfig }
+  | { type: "campaign_defaults:updated"; defaults: CampaignDefaults }
   | { type: "snapshot:created"; snapshot: SnapshotRecord }
   | { type: "campaign:created"; campaign: CampaignRecord }
   | { type: "campaign:updated"; campaign: CampaignRecord }

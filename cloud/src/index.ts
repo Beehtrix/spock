@@ -44,6 +44,7 @@ import {
   type CampaignAgentState,
   type CampaignLogEntry,
   type CampaignStartInput,
+  listAvailableModels,
 } from "./campaign_agent.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
 import { handleMcpRequest, type McpFindingSubmitInput } from "./mcp.ts";
@@ -62,12 +63,14 @@ import {
   sha256Hex,
 } from "./protocol.ts";
 import {
+  type CampaignDefaults,
   type CampaignStatus,
   type FindingRecord,
   type FindingSeverity,
   type FindingStatus,
   type InstanceTypeName,
   type KeystoneTableLike,
+  type ReasoningEffort,
   type RunnerConfig,
   SpockStorage,
   VALID_INSTANCE_TYPES,
@@ -1252,20 +1255,67 @@ app.put("/api/config", handlePutConfig);
 app.get("/admin/api/config", handleGetConfig);
 app.put("/admin/api/config", handlePutConfig);
 
+// Live KeystoneDB campaign defaults + available AI models from `env.AI.models()`.
+async function handleGetModels(c: AppContext) {
+  const models = await listAvailableModels(c.env.AI);
+  return c.json({ models });
+}
+async function handleGetCampaignDefaults(c: AppContext) {
+  const defaults = await c.get("storage").getCampaignDefaults();
+  return c.json({ defaults });
+}
+async function handlePutCampaignDefaults(c: AppContext) {
+  let body: {
+    model?: string;
+    gatewayId?: string;
+    reasoningEffort?: ReasoningEffort | string;
+    temperature?: number | null;
+    topP?: number | null;
+    maxTokens?: number;
+    budgetUsd?: number | null;
+    maxTokensTotal?: number | null;
+    durationMs?: number;
+    maxIterations?: number;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  try {
+    const defaults: CampaignDefaults = await c
+      .get("storage")
+      .updateCampaignDefaults(body, c.get("identity").user);
+    c.get("publish")({ type: "campaign_defaults:updated", defaults });
+    return c.json({ defaults });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+}
+
+app.get("/v1/models", handleGetModels);
+app.get("/api/models", handleGetModels);
+app.get("/v1/campaign-defaults", handleGetCampaignDefaults);
+app.put("/v1/campaign-defaults", handlePutCampaignDefaults);
+app.get("/api/campaign-defaults", handleGetCampaignDefaults);
+app.put("/api/campaign-defaults", handlePutCampaignDefaults);
+
 // Dashboard APIs (`/api/*` + backwards-compatible `/admin/api/*`).
 async function handleOverview(c: AppContext) {
   const storage = c.get("storage");
   const identity = c.get("identity");
   await storage.reapStaleVerifyingFindings().catch(() => undefined);
-  const [active, recent, stats, config, snapshots, findings, campaigns] = await Promise.all([
-    storage.listActiveJobs(50),
-    storage.listRecentJobs(50),
-    storage.storageStats(),
-    storage.getRunnerConfig(),
-    storage.listSnapshots({ limit: 50 }),
-    storage.listFindings({ limit: 100 }),
-    storage.listCampaigns(50),
-  ]);
+  const [active, recent, stats, config, campaignDefaults, snapshots, findings, campaigns] =
+    await Promise.all([
+      storage.listActiveJobs(50),
+      storage.listRecentJobs(50),
+      storage.storageStats(),
+      storage.getRunnerConfig(),
+      storage.getCampaignDefaults(),
+      storage.listSnapshots({ limit: 50 }),
+      storage.listFindings({ limit: 100 }),
+      storage.listCampaigns(50),
+    ]);
   return c.json({
     service: "spock-cloud",
     version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
@@ -1282,6 +1332,7 @@ async function handleOverview(c: AppContext) {
       scheduling_policy: "durable-object",
     },
     config,
+    campaign_defaults: campaignDefaults,
     storage: stats,
     active_jobs: active,
     recent_jobs: recent,
@@ -1865,11 +1916,16 @@ async function handleCreateCampaign(c: AppContext) {
     visibility?: string;
     ecosystem?: string;
     duration_ms?: number;
-    budget_usd?: number;
+    budget_usd?: number | null;
+    max_tokens_total?: number | null;
     notes?: string;
     start_now?: boolean;
     model?: string;
     gateway_id?: string;
+    reasoning_effort?: ReasoningEffort;
+    temperature?: number | null;
+    top_p?: number | null;
+    max_tokens?: number;
     max_iterations?: number;
     repo_artifact_hash?: string;
     vendor_artifact_hash?: string;
@@ -1886,14 +1942,27 @@ async function handleCreateCampaign(c: AppContext) {
   }
   const storage = c.get("storage");
   const publish = c.get("publish");
+  const defaults = await storage.getCampaignDefaults();
+  const effectiveDurationMs =
+    typeof body.duration_ms === "number" ? body.duration_ms : defaults.durationMs;
+  const effectiveBudgetUsd =
+    "budget_usd" in body ? (body.budget_usd ?? null) : defaults.budgetUsd;
+  const effectiveMaxTokensTotal =
+    "max_tokens_total" in body ? (body.max_tokens_total ?? null) : defaults.maxTokensTotal;
+  if (effectiveBudgetUsd === null && effectiveMaxTokensTotal === null) {
+    return c.json(
+      { error: "campaigns require a time limit plus either budget_usd or max_tokens_total" },
+      400,
+    );
+  }
   const campaign = await storage.createCampaign({
     id: crypto.randomUUID(),
     repo,
     baseSha,
     visibility: body.visibility === "private" ? "private" : "public",
     ecosystem: typeof body.ecosystem === "string" ? body.ecosystem.trim() : undefined,
-    durationMs: typeof body.duration_ms === "number" ? body.duration_ms : undefined,
-    budgetUsd: typeof body.budget_usd === "number" ? body.budget_usd : undefined,
+    durationMs: effectiveDurationMs,
+    ...(effectiveBudgetUsd !== null ? { budgetUsd: effectiveBudgetUsd } : {}),
     notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : undefined,
     user: c.get("identity").user,
   });
@@ -1903,6 +1972,13 @@ async function handleCreateCampaign(c: AppContext) {
       const started = await startCampaignService(c.env, storage, publish, campaign.id, {
         model: body.model,
         gatewayId: body.gateway_id,
+        reasoningEffort: body.reasoning_effort,
+        temperature: "temperature" in body ? body.temperature : undefined,
+        topP: "top_p" in body ? body.top_p : undefined,
+        maxTokens: body.max_tokens,
+        budgetUsd: effectiveBudgetUsd,
+        maxTokensTotal: effectiveMaxTokensTotal,
+        durationMs: effectiveDurationMs,
         maxIterations: body.max_iterations,
         repoArtifactHash: body.repo_artifact_hash,
         vendorArtifactHash: body.vendor_artifact_hash,
@@ -1949,6 +2025,13 @@ async function startCampaignService(
   opts: {
     model?: string;
     gatewayId?: string;
+    reasoningEffort?: ReasoningEffort;
+    temperature?: number | null;
+    topP?: number | null;
+    maxTokens?: number;
+    budgetUsd?: number | null;
+    maxTokensTotal?: number | null;
+    durationMs?: number;
     repoArtifactHash?: string;
     vendorArtifactHash?: string;
     maxIterations?: number;
@@ -1957,8 +2040,24 @@ async function startCampaignService(
   if (!env.CAMPAIGN_AGENT) {
     throw new Error("CAMPAIGN_AGENT Durable Object binding is not configured");
   }
-  const campaign = await storage.getCampaign(campaignId);
+  const [campaign, defaults] = await Promise.all([
+    storage.getCampaign(campaignId),
+    storage.getCampaignDefaults(),
+  ]);
   if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
+
+  const effectiveDurationMs = opts.durationMs ?? campaign.durationMs ?? defaults.durationMs;
+  const effectiveBudgetUsd =
+    opts.budgetUsd !== undefined
+      ? opts.budgetUsd
+      : campaign.budgetUsd !== undefined
+        ? campaign.budgetUsd
+        : defaults.budgetUsd;
+  const effectiveMaxTokensTotal =
+    opts.maxTokensTotal !== undefined ? opts.maxTokensTotal : defaults.maxTokensTotal;
+  if (effectiveBudgetUsd === null && effectiveMaxTokensTotal === null) {
+    throw new Error("campaigns require a time limit plus either budget_usd or max_tokens_total");
+  }
 
   let repoHash = opts.repoArtifactHash?.trim() || "";
   if (!repoHash) {
@@ -1983,11 +2082,16 @@ async function startCampaignService(
       ecosystem: campaign.ecosystem ?? "python",
       repoArtifactHash: repoHash,
       ...(opts.vendorArtifactHash ? { vendorArtifactHash: opts.vendorArtifactHash } : {}),
-      ...(opts.model ? { model: opts.model } : {}),
-      ...(opts.gatewayId ? { gatewayId: opts.gatewayId } : {}),
-      ...(campaign.budgetUsd !== undefined ? { budgetUsd: campaign.budgetUsd } : {}),
-      ...(campaign.durationMs !== undefined ? { durationMs: campaign.durationMs } : {}),
-      ...(opts.maxIterations !== undefined ? { maxIterations: opts.maxIterations } : {}),
+      model: opts.model?.trim() || defaults.model,
+      gatewayId: opts.gatewayId?.trim() || defaults.gatewayId,
+      reasoningEffort: opts.reasoningEffort ?? defaults.reasoningEffort,
+      temperature: opts.temperature !== undefined ? opts.temperature : defaults.temperature,
+      topP: opts.topP !== undefined ? opts.topP : defaults.topP,
+      maxTokens: opts.maxTokens ?? defaults.maxTokens,
+      budgetUsd: effectiveBudgetUsd,
+      maxTokensTotal: effectiveMaxTokensTotal,
+      durationMs: effectiveDurationMs,
+      maxIterations: opts.maxIterations ?? defaults.maxIterations,
       ...(campaign.notes ? { notes: campaign.notes } : {}),
     } satisfies CampaignStartInput),
   });
@@ -2082,6 +2186,13 @@ async function handleStartCampaign(c: AppContext) {
   let body: {
     model?: string;
     gateway_id?: string;
+    reasoning_effort?: ReasoningEffort;
+    temperature?: number | null;
+    top_p?: number | null;
+    max_tokens?: number;
+    budget_usd?: number | null;
+    max_tokens_total?: number | null;
+    duration_ms?: number;
     repo_artifact_hash?: string;
     vendor_artifact_hash?: string;
     max_iterations?: number;
@@ -2096,6 +2207,13 @@ async function handleStartCampaign(c: AppContext) {
     const out = await startCampaignService(c.env, c.get("storage"), c.get("publish"), id, {
       model: body.model,
       gatewayId: body.gateway_id,
+      reasoningEffort: body.reasoning_effort,
+      temperature: "temperature" in body ? body.temperature : undefined,
+      topP: "top_p" in body ? body.top_p : undefined,
+      maxTokens: body.max_tokens,
+      budgetUsd: "budget_usd" in body ? body.budget_usd : undefined,
+      maxTokensTotal: "max_tokens_total" in body ? body.max_tokens_total : undefined,
+      durationMs: body.duration_ms,
       repoArtifactHash: body.repo_artifact_hash,
       vendorArtifactHash: body.vendor_artifact_hash,
       maxIterations: body.max_iterations,

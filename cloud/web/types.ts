@@ -132,6 +132,33 @@ export interface CampaignLogEntry {
   message: string;
 }
 
+export type ReasoningEffort = "off" | "low" | "medium" | "high";
+
+export interface CampaignDefaults {
+  model: string;
+  gatewayId: string;
+  reasoningEffort: ReasoningEffort;
+  temperature: number | null;
+  topP: number | null;
+  maxTokens: number;
+  budgetUsd: number | null;
+  maxTokensTotal: number | null;
+  durationMs: number;
+  maxIterations: number;
+  updatedAt: number;
+  updatedBy?: string;
+}
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+  provider: string;
+  source: "workers-ai" | "ai-gateway";
+  supportsReasoning: boolean;
+  supportsTools: boolean;
+  description?: string;
+}
+
 export interface CampaignAgentState {
   campaignId: string;
   repo: string;
@@ -141,12 +168,17 @@ export interface CampaignAgentState {
   repoArtifactHash: string;
   model: string;
   gatewayId: string;
+  reasoningEffort?: ReasoningEffort;
+  temperature?: number | null;
+  topP?: number | null;
+  maxTokens?: number;
   status: string;
   startedAt: number;
   updatedAt: number;
   finishedAt?: number;
   durationMs: number;
-  budgetUsd: number;
+  budgetUsd: number | null;
+  maxTokensTotal?: number | null;
   spentUsd: number;
   maxIterations: number;
   iteration: number;
@@ -168,6 +200,7 @@ export interface OverviewResponse {
   mcp_endpoint: string;
   ws_endpoint: string;
   config: RunnerConfig;
+  campaign_defaults?: CampaignDefaults;
   storage: {
     engine: string;
     artifacts?: { rows: number; liveBytes: number; shards: number };
@@ -188,6 +221,7 @@ export type CloudEvent =
   | { type: "job:finished"; job: JobRecord }
   | { type: "job:log"; jobId: string; entry: JobLogEntry }
   | { type: "config:updated"; config: RunnerConfig }
+  | { type: "campaign_defaults:updated"; defaults: CampaignDefaults }
   | { type: "snapshot:created"; snapshot: SnapshotRecord }
   | { type: "campaign:created"; campaign: CampaignRecord }
   | { type: "campaign:updated"; campaign: CampaignRecord }

@@ -140,6 +140,37 @@ export const VALID_INSTANCE_TYPES: ReadonlySet<InstanceTypeName> = new Set<Insta
   "standard-4",
 ]);
 
+export type ReasoningEffort = "off" | "low" | "medium" | "high";
+
+export interface CampaignDefaults {
+  readonly model: string;
+  readonly gatewayId: string;
+  readonly reasoningEffort: ReasoningEffort;
+  readonly temperature: number | null;
+  readonly topP: number | null;
+  readonly maxTokens: number;
+  readonly budgetUsd: number | null;
+  readonly maxTokensTotal: number | null;
+  readonly durationMs: number;
+  readonly maxIterations: number;
+  readonly updatedAt: number;
+  readonly updatedBy?: string;
+}
+
+export const DEFAULT_CAMPAIGN_DEFAULTS: CampaignDefaults = {
+  model: "@cf/deepseek-ai/deepseek-v4-pro-0813",
+  gatewayId: "default",
+  reasoningEffort: "medium",
+  temperature: null,
+  topP: null,
+  maxTokens: 8192,
+  budgetUsd: 2.0,
+  maxTokensTotal: 500_000,
+  durationMs: 30 * 60 * 1000,
+  maxIterations: 40,
+  updatedAt: 0,
+};
+
 export type RepoVisibility = "public" | "private";
 export type CampaignStatus =
   | "active"
@@ -804,6 +835,218 @@ export class SpockStorage {
       ...(updatedBy ? { updatedBy } : {}),
     };
     await this.config.put(["runner"], next as unknown as JsonValue);
+    return next;
+  }
+
+  async getCampaignDefaults(): Promise<CampaignDefaults> {
+    const res = await this.config.get(["campaign_defaults"]);
+    const raw = asRecord(res.value);
+    if (!res.found || !raw) return { ...DEFAULT_CAMPAIGN_DEFAULTS };
+    const effort = raw.reasoningEffort;
+    return {
+      model:
+        typeof raw.model === "string" && raw.model.trim()
+          ? raw.model.trim()
+          : DEFAULT_CAMPAIGN_DEFAULTS.model,
+      gatewayId:
+        typeof raw.gatewayId === "string" && raw.gatewayId.trim()
+          ? raw.gatewayId.trim()
+          : DEFAULT_CAMPAIGN_DEFAULTS.gatewayId,
+      reasoningEffort:
+        effort === "off" || effort === "low" || effort === "medium" || effort === "high"
+          ? effort
+          : DEFAULT_CAMPAIGN_DEFAULTS.reasoningEffort,
+      temperature:
+        typeof raw.temperature === "number" && Number.isFinite(raw.temperature)
+          ? raw.temperature
+          : null,
+      topP: typeof raw.topP === "number" && Number.isFinite(raw.topP) ? raw.topP : null,
+      maxTokens:
+        typeof raw.maxTokens === "number" && Number.isInteger(raw.maxTokens) && raw.maxTokens >= 256
+          ? raw.maxTokens
+          : DEFAULT_CAMPAIGN_DEFAULTS.maxTokens,
+      budgetUsd:
+        raw.budgetUsd === null
+          ? null
+          : typeof raw.budgetUsd === "number" && Number.isFinite(raw.budgetUsd) && raw.budgetUsd >= 0.05
+            ? raw.budgetUsd
+            : DEFAULT_CAMPAIGN_DEFAULTS.budgetUsd,
+      maxTokensTotal:
+        raw.maxTokensTotal === null
+          ? null
+          : typeof raw.maxTokensTotal === "number" &&
+              Number.isInteger(raw.maxTokensTotal) &&
+              raw.maxTokensTotal >= 1000
+            ? raw.maxTokensTotal
+            : DEFAULT_CAMPAIGN_DEFAULTS.maxTokensTotal,
+      durationMs:
+        typeof raw.durationMs === "number" && Number.isInteger(raw.durationMs) && raw.durationMs >= 60_000
+          ? raw.durationMs
+          : DEFAULT_CAMPAIGN_DEFAULTS.durationMs,
+      maxIterations:
+        typeof raw.maxIterations === "number" &&
+        Number.isInteger(raw.maxIterations) &&
+        raw.maxIterations >= 1
+          ? raw.maxIterations
+          : DEFAULT_CAMPAIGN_DEFAULTS.maxIterations,
+      updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+      ...(typeof raw.updatedBy === "string" ? { updatedBy: raw.updatedBy } : {}),
+    };
+  }
+
+  async updateCampaignDefaults(
+    patch: {
+      model?: string;
+      gatewayId?: string;
+      reasoningEffort?: ReasoningEffort | string;
+      temperature?: number | null;
+      topP?: number | null;
+      maxTokens?: number;
+      budgetUsd?: number | null;
+      maxTokensTotal?: number | null;
+      durationMs?: number;
+      maxIterations?: number;
+    },
+    updatedBy?: string,
+  ): Promise<CampaignDefaults> {
+    const cur = await this.getCampaignDefaults();
+    let model = cur.model;
+    if (patch.model !== undefined) {
+      const m = patch.model.trim();
+      if (!m || m.length > 160) throw new Error("model must be a non-empty model ID");
+      model = m;
+    }
+    let gatewayId = cur.gatewayId;
+    if (patch.gatewayId !== undefined) {
+      const g = patch.gatewayId.trim();
+      if (!g || g.length > 80) throw new Error("gatewayId must be non-empty");
+      gatewayId = g;
+    }
+    let reasoningEffort = cur.reasoningEffort;
+    if (patch.reasoningEffort !== undefined) {
+      if (
+        patch.reasoningEffort !== "off" &&
+        patch.reasoningEffort !== "low" &&
+        patch.reasoningEffort !== "medium" &&
+        patch.reasoningEffort !== "high"
+      ) {
+        throw new Error("reasoningEffort must be one of: off, low, medium, high");
+      }
+      reasoningEffort = patch.reasoningEffort;
+    }
+    let temperature = cur.temperature;
+    if ("temperature" in patch) {
+      if (patch.temperature === null) {
+        temperature = null;
+      } else if (
+        typeof patch.temperature === "number" &&
+        Number.isFinite(patch.temperature) &&
+        patch.temperature >= 0 &&
+        patch.temperature <= 2
+      ) {
+        temperature = Number(patch.temperature.toFixed(2));
+      } else {
+        throw new Error("temperature must be between 0 and 2, or null");
+      }
+    }
+    let topP = cur.topP;
+    if ("topP" in patch) {
+      if (patch.topP === null) {
+        topP = null;
+      } else if (
+        typeof patch.topP === "number" &&
+        Number.isFinite(patch.topP) &&
+        patch.topP > 0 &&
+        patch.topP <= 1
+      ) {
+        topP = Number(patch.topP.toFixed(2));
+      } else {
+        throw new Error("topP must be between 0 and 1, or null");
+      }
+    }
+    let maxTokens = cur.maxTokens;
+    if (patch.maxTokens !== undefined) {
+      if (
+        typeof patch.maxTokens !== "number" ||
+        !Number.isInteger(patch.maxTokens) ||
+        patch.maxTokens < 256 ||
+        patch.maxTokens > 65536
+      ) {
+        throw new Error("maxTokens must be an integer between 256 and 65536");
+      }
+      maxTokens = patch.maxTokens;
+    }
+    let budgetUsd = cur.budgetUsd;
+    if ("budgetUsd" in patch) {
+      if (patch.budgetUsd === null) {
+        budgetUsd = null;
+      } else if (
+        typeof patch.budgetUsd === "number" &&
+        Number.isFinite(patch.budgetUsd) &&
+        patch.budgetUsd >= 0.05 &&
+        patch.budgetUsd <= 1000
+      ) {
+        budgetUsd = Number(patch.budgetUsd.toFixed(2));
+      } else {
+        throw new Error("budgetUsd must be between 0.05 and 1000, or null");
+      }
+    }
+    let maxTokensTotal = cur.maxTokensTotal;
+    if ("maxTokensTotal" in patch) {
+      if (patch.maxTokensTotal === null) {
+        maxTokensTotal = null;
+      } else if (
+        typeof patch.maxTokensTotal === "number" &&
+        Number.isInteger(patch.maxTokensTotal) &&
+        patch.maxTokensTotal >= 1000 &&
+        patch.maxTokensTotal <= 100_000_000
+      ) {
+        maxTokensTotal = patch.maxTokensTotal;
+      } else {
+        throw new Error("maxTokensTotal must be an integer between 1000 and 100000000, or null");
+      }
+    }
+    if (budgetUsd === null && maxTokensTotal === null) {
+      throw new Error("At least one of budgetUsd or maxTokensTotal must be set");
+    }
+    let durationMs = cur.durationMs;
+    if (patch.durationMs !== undefined) {
+      if (
+        typeof patch.durationMs !== "number" ||
+        !Number.isInteger(patch.durationMs) ||
+        patch.durationMs < 60_000
+      ) {
+        throw new Error("durationMs must be an integer >= 60000");
+      }
+      durationMs = patch.durationMs;
+    }
+    let maxIterations = cur.maxIterations;
+    if (patch.maxIterations !== undefined) {
+      if (
+        typeof patch.maxIterations !== "number" ||
+        !Number.isInteger(patch.maxIterations) ||
+        patch.maxIterations < 1 ||
+        patch.maxIterations > 200
+      ) {
+        throw new Error("maxIterations must be an integer between 1 and 200");
+      }
+      maxIterations = patch.maxIterations;
+    }
+    const next: CampaignDefaults = {
+      model,
+      gatewayId,
+      reasoningEffort,
+      temperature,
+      topP,
+      maxTokens,
+      budgetUsd,
+      maxTokensTotal,
+      durationMs,
+      maxIterations,
+      updatedAt: Date.now(),
+      ...(updatedBy ? { updatedBy } : {}),
+    };
+    await this.config.put(["campaign_defaults"], stripUndefined({ ...next }) as unknown as JsonValue);
     return next;
   }
 

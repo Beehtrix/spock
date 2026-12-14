@@ -2043,7 +2043,7 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
               },
             },
           ],
-          usage: { prompt_tokens: 40_000, completion_tokens: 4_000 },
+          usage: { prompt_tokens: 100_000, completion_tokens: 10_000 },
         };
       },
     };
@@ -2123,5 +2123,116 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
     const expired = await core2.step();
     assert.equal(expired.status, "time_expired");
     assert.equal(calls, 1, "expired campaign must NOT call AI");
+  });
+
+  it("enforces maxTokensTotal cap, never sends null content to Workers AI, forwards model params, and lists binding models", async () => {
+    const {
+      CampaignAgentCore,
+      listAvailableModels,
+      clearModelsCache,
+    } = await import("../src/campaign_agent.ts");
+    const { SpockStorage, MemoryKeystoneTable } = await import("../src/storage.ts");
+
+    // 1. CampaignDefaults persistence & validation
+    const storage = new SpockStorage({
+      artifacts: new MemoryKeystoneTable(),
+      jobs: new MemoryKeystoneTable(),
+      deviceTokens: new MemoryKeystoneTable(),
+      config: new MemoryKeystoneTable(),
+    });
+    const def = await storage.getCampaignDefaults();
+    assert.equal(def.model, "@cf/deepseek-ai/deepseek-v4-pro-0813");
+    assert.equal(def.reasoningEffort, "medium");
+    await assert.rejects(
+      () => storage.updateCampaignDefaults({ budgetUsd: null, maxTokensTotal: null }),
+      /At least one of budgetUsd or maxTokensTotal/,
+    );
+    const updated = await storage.updateCampaignDefaults(
+      { budgetUsd: null, maxTokensTotal: 250_000, reasoningEffort: "high", temperature: 0.2 },
+      "leo",
+    );
+    assert.equal(updated.budgetUsd, null);
+    assert.equal(updated.maxTokensTotal, 250_000);
+    assert.equal(updated.reasoningEffort, "high");
+    assert.equal(updated.temperature, 0.2);
+
+    // 2. Dynamic model discovery from env.AI.models()
+    clearModelsCache();
+    const models = await listAvailableModels({
+      run: async () => ({}),
+      models: async () => [
+        { name: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", properties: [{ property_id: "function_calling", value: "true" }] },
+        { name: "@cf/deepseek-ai/deepseek-v4-pro-0813", properties: [{ property_id: "function_calling", value: "true" }] },
+      ],
+    });
+    assert.equal(models[0].id, "@cf/deepseek-ai/deepseek-v4-pro-0813");
+    assert.ok(models.some((m) => m.id === "anthropic/claude-sonnet-5.5"));
+
+    // 3. Turn 1 returns content: null + tool_call; turn 2 must receive string content (never null)
+    //    plus reasoning_effort/temperature/max_tokens, and halt when maxTokensTotal is reached.
+    const store = makeAgentStorage();
+    const seenInputs = [];
+    let t = 0;
+    const ai = {
+      async run(_model, input) {
+        seenInputs.push(structuredClone(input));
+        t++;
+        return {
+          choices: [
+            {
+              message: {
+                content: null,
+                tool_calls: [
+                  { id: `call_${t}`, type: "function", function: { name: "list_files", arguments: "{}" } },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 700, completion_tokens: 100 },
+        };
+      },
+    };
+    const core = new CampaignAgentCore(
+      store,
+      ai,
+      {
+        explore: async () => ({ ok: true, files: ["a.py"] }),
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({
+          findingId: "f",
+          verified: false,
+          status: "rejected",
+          verifierLogTail: "",
+        }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => 1_700_000_000_000,
+    );
+    await core.start({
+      campaignId: "camp-tok",
+      repo: "demo/repo",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "python",
+      repoArtifactHash: "e".repeat(64),
+      model: "@cf/deepseek-ai/deepseek-v4-pro-0813",
+      reasoningEffort: "high",
+      temperature: 0.2,
+      maxTokens: 4096,
+      budgetUsd: null,
+      maxTokensTotal: 1500,
+      durationMs: 600_000,
+    });
+    const st1 = await core.step();
+    assert.equal(st1.status, "running");
+    const st2 = await core.step();
+    assert.equal(st2.status, "budget_exhausted");
+    assert.match(st2.summary, /Token cap reached/);
+    assert.equal(seenInputs[0].reasoning_effort, "high");
+    assert.equal(seenInputs[0].temperature, 0.2);
+    assert.equal(seenInputs[0].max_tokens, 4096);
+    for (const msg of seenInputs[1].messages) {
+      assert.equal(typeof msg.content, "string", `message role=${msg.role} must have string content, not null`);
+    }
   });
 });

@@ -31,12 +31,14 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CampaignsTab } from "./CampaignsTab.tsx";
+import { CampaignsTab, ModelSelect } from "./CampaignsTab.tsx";
 import { FindingsTab } from "./FindingsTab.tsx";
 import { JobDetail } from "./JobDetail.tsx";
 import { SpockEditor } from "./SpockEditor.tsx";
 import { SpockMark } from "./SpockMark.tsx";
 import type {
+  AiModelOption,
+  CampaignDefaults,
   CampaignLogEntry,
   CampaignRecord,
   CloudEvent,
@@ -44,6 +46,7 @@ import type {
   JobLogEntry,
   JobRecord,
   OverviewResponse,
+  ReasoningEffort,
   RunnerConfig,
   SnapshotRecord,
 } from "./types.ts";
@@ -323,6 +326,20 @@ export function App() {
   );
   const [campaigns, setCampaigns] = useState<CampaignRecord[]>([]);
   const [logsByCampaign, setLogsByCampaign] = useState<Record<string, CampaignLogEntry[]>>({});
+  const [aiModels, setAiModels] = useState<AiModelOption[]>([]);
+  const [campaignDefaults, setCampaignDefaults] = useState<CampaignDefaults | null>(null);
+  const [defModel, setDefModel] = useState("@cf/deepseek-ai/deepseek-v4-pro-0813");
+  const [defGateway, setDefGateway] = useState("default");
+  const [defThinking, setDefThinking] = useState<ReasoningEffort>("medium");
+  const [defTemp, setDefTemp] = useState("");
+  const [defTopP, setDefTopP] = useState("");
+  const [defMaxTokens, setDefMaxTokens] = useState("8192");
+  const [defBudgetUsd, setDefBudgetUsd] = useState("2");
+  const [defMaxTokensTotal, setDefMaxTokensTotal] = useState("500000");
+  const [defDurationMin, setDefDurationMin] = useState("30");
+  const [defMaxIter, setDefMaxIter] = useState("40");
+  const [defSaving, setDefSaving] = useState(false);
+  const [defNotice, setDefNotice] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -463,6 +480,20 @@ export function App() {
     setCfgTimeoutSec(String(Math.round(cfg.inactivityTimeoutMs / 1000)));
   }, []);
 
+  const syncCampaignDefaultsForm = useCallback((d: CampaignDefaults) => {
+    setCampaignDefaults(d);
+    setDefModel(d.model);
+    setDefGateway(d.gatewayId);
+    setDefThinking(d.reasoningEffort);
+    setDefTemp(d.temperature != null ? String(d.temperature) : "");
+    setDefTopP(d.topP != null ? String(d.topP) : "");
+    setDefMaxTokens(String(d.maxTokens));
+    setDefBudgetUsd(d.budgetUsd != null ? String(d.budgetUsd) : "");
+    setDefMaxTokensTotal(d.maxTokensTotal != null ? String(d.maxTokensTotal) : "");
+    setDefDurationMin(String(Math.max(1, Math.round(d.durationMs / 60_000))));
+    setDefMaxIter(String(d.maxIterations));
+  }, []);
+
   const loadOverview = useCallback(async () => {
     try {
       setError(null);
@@ -482,16 +513,23 @@ export function App() {
       setFindings(data.findings ?? []);
       setCampaigns(data.campaigns ?? []);
       syncConfigForm(data.config);
+      if (data.campaign_defaults) syncCampaignDefaultsForm(data.campaign_defaults);
       setSelectedJobId((prev) => prev ?? merged[0]?.id ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [syncConfigForm]);
+  }, [syncConfigForm, syncCampaignDefaultsForm]);
 
   useEffect(() => {
     void loadOverview();
+    fetch("/api/models")
+      .then((r) => (r.ok ? (r.json() as Promise<{ models?: AiModelOption[] }>) : null))
+      .then((data) => {
+        if (data?.models) setAiModels(data.models);
+      })
+      .catch(() => undefined);
   }, [loadOverview]);
 
   useEffect(() => {
@@ -530,6 +568,8 @@ export function App() {
         });
       } else if (event.type === "config:updated") {
         syncConfigForm(event.config);
+      } else if (event.type === "campaign_defaults:updated") {
+        syncCampaignDefaultsForm(event.defaults);
       } else if (event.type === "snapshot:created") {
         setSnapshots((prev) => [
           event.snapshot,
@@ -564,7 +604,7 @@ export function App() {
         });
       }
     },
-    [syncConfigForm],
+    [syncConfigForm, syncCampaignDefaultsForm],
   );
 
   const wsStatus = useCloudSocket(handleEvent);
@@ -782,6 +822,48 @@ export function App() {
       setCfgNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setCfgSaving(false);
+    }
+  }
+
+  async function saveCampaignDefaults(ev: React.FormEvent) {
+    ev.preventDefault();
+    setDefSaving(true);
+    setDefNotice(null);
+    try {
+      const budgetVal = defBudgetUsd.trim() === "" ? null : Number(defBudgetUsd);
+      const tokenVal = defMaxTokensTotal.trim() === "" ? null : Math.floor(Number(defMaxTokensTotal));
+      if (budgetVal === null && tokenVal === null) {
+        throw new Error("Set at least a Spend cap ($) or a Token cap.");
+      }
+      const tempVal = defTemp.trim() === "" ? null : Number(defTemp);
+      const topPVal = defTopP.trim() === "" ? null : Number(defTopP);
+      const payload = {
+        model: defModel.trim(),
+        gatewayId: defGateway.trim() || "default",
+        reasoningEffort: defThinking,
+        temperature: tempVal !== null && Number.isFinite(tempVal) ? tempVal : null,
+        topP: topPVal !== null && Number.isFinite(topPVal) ? topPVal : null,
+        maxTokens: Math.max(256, Math.floor(Number(defMaxTokens) || 8192)),
+        budgetUsd: budgetVal !== null && Number.isFinite(budgetVal) ? budgetVal : null,
+        maxTokensTotal: tokenVal !== null && Number.isFinite(tokenVal) ? tokenVal : null,
+        durationMs: Math.max(1, Math.floor(Number(defDurationMin) || 30)) * 60_000,
+        maxIterations: Math.max(1, Math.floor(Number(defMaxIter) || 40)),
+      };
+      const res = await fetch("/api/campaign-defaults", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const parsed = await readJsonSafe<{ defaults?: CampaignDefaults; error?: string }>(res);
+      if (!parsed.ok) {
+        throw new Error(parsed.data?.error ?? `HTTP ${parsed.status}`);
+      }
+      if (parsed.data?.defaults) syncCampaignDefaultsForm(parsed.data.defaults);
+      setDefNotice("Saved.");
+    } catch (err) {
+      setDefNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDefSaving(false);
     }
   }
 
@@ -1183,6 +1265,8 @@ export function App() {
           <CampaignsTab
             campaigns={campaigns}
             findings={findings}
+            models={aiModels}
+            campaignDefaults={campaignDefaults}
             logsByCampaign={logsByCampaign}
             selectedId={selectedCampaignId}
             onSelectId={(id) => navigate("campaigns", id)}
@@ -1474,10 +1558,124 @@ export function App() {
           </div>
         )}
 
-        {/* SETTINGS — Dense 2-column form + CLI */}
+        {/* SETTINGS — Dense 2-column form + Campaign Defaults + CLI */}
         {tab === "settings" && (
           <div className="flex-1 min-h-0 overflow-y-auto p-4">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 max-w-4xl">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 max-w-5xl">
+              <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-3">
+                <h2 className="font-display font-bold text-sm">Campaign Defaults</h2>
+                <form onSubmit={(e) => void saveCampaignDefaults(e)} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                      Default model
+                    </label>
+                    <ModelSelect
+                      value={defModel}
+                      onChange={setDefModel}
+                      models={aiModels}
+                      className="w-full h-9 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2.5 font-mono text-xs text-[var(--spock-ink)] focus:outline-none focus:ring-1 focus:ring-[var(--spock-teal)]"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                        Thinking / reasoning
+                      </label>
+                      <select
+                        value={defThinking}
+                        onChange={(e) => setDefThinking(e.target.value as ReasoningEffort)}
+                        className="w-full h-9 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2.5 font-mono text-xs text-[var(--spock-ink)] focus:outline-none focus:ring-1 focus:ring-[var(--spock-teal)]"
+                      >
+                        <option value="off">off</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                      </select>
+                    </div>
+                    <Input
+                      label="AI Gateway ID"
+                      type="text"
+                      value={defGateway}
+                      onChange={(e) => setDefGateway(e.target.value)}
+                    />
+                    <Input
+                      label="Temperature (blank = auto)"
+                      type="number"
+                      step="0.1"
+                      min={0}
+                      max={2}
+                      value={defTemp}
+                      onChange={(e) => setDefTemp(e.target.value)}
+                    />
+                    <Input
+                      label="Top-P (blank = auto)"
+                      type="number"
+                      step="0.05"
+                      min={0.05}
+                      max={1}
+                      value={defTopP}
+                      onChange={(e) => setDefTopP(e.target.value)}
+                    />
+                    <Input
+                      label="Max output tokens"
+                      type="number"
+                      min={256}
+                      max={65536}
+                      value={defMaxTokens}
+                      onChange={(e) => setDefMaxTokens(e.target.value)}
+                    />
+                    <Input
+                      label="Time limit (min)"
+                      type="number"
+                      min={1}
+                      value={defDurationMin}
+                      onChange={(e) => setDefDurationMin(e.target.value)}
+                    />
+                    <Input
+                      label="Spend limit ($ · optional)"
+                      type="number"
+                      step="0.25"
+                      min={0.05}
+                      value={defBudgetUsd}
+                      onChange={(e) => setDefBudgetUsd(e.target.value)}
+                    />
+                    <Input
+                      label="Token limit (optional)"
+                      type="number"
+                      step="50000"
+                      min={1000}
+                      value={defMaxTokensTotal}
+                      onChange={(e) => setDefMaxTokensTotal(e.target.value)}
+                    />
+                    <Input
+                      label="Max iterations"
+                      type="number"
+                      min={1}
+                      max={200}
+                      value={defMaxIter}
+                      onChange={(e) => setDefMaxIter(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-3 pt-1">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="primary"
+                      disabled={defSaving}
+                      icon={<FloppyDiskIcon size={14} />}
+                    >
+                      {defSaving ? "Saving…" : "Save Defaults"}
+                    </Button>
+                    {defNotice && (
+                      <span className="text-xs font-mono text-[var(--spock-teal)]">{defNotice}</span>
+                    )}
+                  </div>
+                </form>
+              </div>
+
+              <div className="space-y-4">
               <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-3">
                 <h2 className="font-display font-bold text-sm">Runners</h2>
                 <form onSubmit={(e) => void saveConfig(e)} className="space-y-3">
@@ -1570,6 +1768,7 @@ export function App() {
                     <ClipboardText size="sm" text={`${origin}/mcp`} />
                   </div>
                 </div>
+              </div>
               </div>
             </div>
           </div>

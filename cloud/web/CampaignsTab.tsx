@@ -14,10 +14,13 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { LangIcon } from "./LangIcon.tsx";
 import type {
+  AiModelOption,
   CampaignAgentState,
+  CampaignDefaults,
   CampaignLogEntry,
   CampaignRecord,
   FindingRecord,
+  ReasoningEffort,
 } from "./types.ts";
 
 function formatAgo(ts: number): string {
@@ -33,7 +36,9 @@ function CampaignStatusIcon({ status }: { status: string }) {
     case "running":
       return <Loader size="sm" />;
     case "completed":
-      return <CheckIcon size={13} weight="bold" className="text-emerald-600 dark:text-emerald-400 shrink-0" />;
+      return (
+        <CheckIcon size={13} weight="bold" className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+      );
     case "paused":
       return <PauseIcon size={13} weight="fill" className="text-amber-500 shrink-0" />;
     case "budget_exhausted":
@@ -45,9 +50,51 @@ function CampaignStatusIcon({ status }: { status: string }) {
   }
 }
 
+export function ModelSelect({
+  value,
+  onChange,
+  models,
+  className = "",
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  models: AiModelOption[];
+  className?: string;
+}) {
+  const workersModels = useMemo(() => models.filter((m) => m.source === "workers-ai"), [models]);
+  const gatewayModels = useMemo(() => models.filter((m) => m.source === "ai-gateway"), [models]);
+  const hasCurrent = useMemo(() => models.some((m) => m.id === value), [models, value]);
+
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)} className={className}>
+      {!hasCurrent && value && <option value={value}>{value}</option>}
+      {workersModels.length > 0 && (
+        <optgroup label="Workers AI (binding)">
+          {workersModels.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label} {m.supportsReasoning ? "· thinking" : ""}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {gatewayModels.length > 0 && (
+        <optgroup label="AI Gateway (Unified Billing / BYOK)">
+          {gatewayModels.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.provider} · {m.label} {m.supportsReasoning ? "· thinking" : ""}
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </select>
+  );
+}
+
 export function CampaignsTab({
   campaigns,
   findings,
+  models,
+  campaignDefaults,
   logsByCampaign,
   selectedId,
   onSelectId,
@@ -56,6 +103,8 @@ export function CampaignsTab({
 }: {
   campaigns: CampaignRecord[];
   findings: FindingRecord[];
+  models: AiModelOption[];
+  campaignDefaults: CampaignDefaults | null;
   logsByCampaign: Record<string, CampaignLogEntry[]>;
   selectedId: string | null;
   onSelectId: (id: string) => void;
@@ -66,9 +115,30 @@ export function CampaignsTab({
   const [repo, setRepo] = useState("");
   const [baseSha, setBaseSha] = useState("");
   const [ecosystem, setEcosystem] = useState("python");
-  const [model, setModel] = useState("anthropic/claude-sonnet-4-5");
-  const [budgetUsd, setBudgetUsd] = useState("2.00");
-  const [durationMin, setDurationMin] = useState("30");
+  const [model, setModel] = useState(
+    campaignDefaults?.model ?? "@cf/deepseek-ai/deepseek-v4-pro-0813",
+  );
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(
+    campaignDefaults?.reasoningEffort ?? "medium",
+  );
+  const [temperature, setTemperature] = useState<string>(
+    campaignDefaults?.temperature != null ? String(campaignDefaults.temperature) : "",
+  );
+  const [maxTokens, setMaxTokens] = useState<string>(String(campaignDefaults?.maxTokens ?? 8192));
+  const [limitMode, setLimitMode] = useState<"tokens" | "spend" | "both">(
+    campaignDefaults?.budgetUsd != null && campaignDefaults?.maxTokensTotal != null
+      ? "both"
+      : campaignDefaults?.maxTokensTotal != null
+        ? "tokens"
+        : "spend",
+  );
+  const [budgetUsd, setBudgetUsd] = useState(String(campaignDefaults?.budgetUsd ?? 2.0));
+  const [maxTokensTotal, setMaxTokensTotal] = useState(
+    String(campaignDefaults?.maxTokensTotal ?? 500_000),
+  );
+  const [durationMin, setDurationMin] = useState(
+    String(Math.round((campaignDefaults?.durationMs ?? 30 * 60_000) / 60_000)),
+  );
   const [notes, setNotes] = useState("");
   const [creating, setCreating] = useState(false);
 
@@ -76,6 +146,32 @@ export function CampaignsTab({
   const [fetchedLogs, setFetchedLogs] = useState<CampaignLogEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Sync form defaults when opening the New Campaign panel
+  useEffect(() => {
+    if (!showNew || !campaignDefaults) return;
+    setModel(campaignDefaults.model);
+    setReasoningEffort(campaignDefaults.reasoningEffort);
+    setTemperature(
+      campaignDefaults.temperature != null ? String(campaignDefaults.temperature) : "",
+    );
+    setMaxTokens(String(campaignDefaults.maxTokens));
+    setDurationMin(String(Math.max(1, Math.round(campaignDefaults.durationMs / 60_000))));
+    setBudgetUsd(String(campaignDefaults.budgetUsd ?? 2.0));
+    setMaxTokensTotal(String(campaignDefaults.maxTokensTotal ?? 500_000));
+    setLimitMode(
+      campaignDefaults.budgetUsd != null && campaignDefaults.maxTokensTotal != null
+        ? "both"
+        : campaignDefaults.maxTokensTotal != null
+          ? "tokens"
+          : "spend",
+    );
+  }, [showNew, campaignDefaults]);
+
+  const selectedModelMeta = useMemo(
+    () => models.find((m) => m.id === model) ?? null,
+    [models, model],
+  );
 
   const selected = useMemo(
     () => campaigns.find((c) => c.id === selectedId) ?? campaigns[0] ?? null,
@@ -135,6 +231,13 @@ export function CampaignsTab({
     setCreating(true);
     setError(null);
     try {
+      const parsedTemp = temperature.trim() === "" ? null : Number(temperature);
+      const effectiveBudgetUsd =
+        limitMode === "spend" || limitMode === "both" ? Math.max(0.05, Number(budgetUsd) || 2.0) : null;
+      const effectiveMaxTokensTotal =
+        limitMode === "tokens" || limitMode === "both"
+          ? Math.max(1000, Math.floor(Number(maxTokensTotal) || 500_000))
+          : null;
       const res = await fetch("/api/campaigns", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -143,9 +246,13 @@ export function CampaignsTab({
           base_sha: baseSha.trim(),
           visibility: "public",
           ecosystem: ecosystem.trim() || "python",
-          model: model.trim() || "anthropic/claude-sonnet-4-5",
-          budget_usd: Math.max(0.1, Number(budgetUsd) || 2.0),
-          duration_ms: Math.max(1, Number(durationMin) || 30) * 60_000,
+          model: model.trim(),
+          reasoning_effort: reasoningEffort,
+          temperature: Number.isFinite(parsedTemp) ? parsedTemp : null,
+          max_tokens: Math.max(256, Math.floor(Number(maxTokens) || 8192)),
+          budget_usd: effectiveBudgetUsd,
+          max_tokens_total: effectiveMaxTokensTotal,
+          duration_ms: Math.max(1, Math.floor(Number(durationMin) || 30)) * 60_000,
           notes: notes.trim() || undefined,
           start_now: true,
         }),
@@ -197,10 +304,12 @@ export function CampaignsTab({
     }
   }
 
+  const totalTokens = agentState ? agentState.inputTokens + agentState.outputTokens : 0;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-[var(--spock-surface)]">
       {/* Dense Campaigns List */}
-      <div className="w-full lg:w-[330px] xl:w-[360px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-col min-h-0 max-h-[40vh] lg:max-h-none">
+      <div className="w-full lg:w-[340px] xl:w-[370px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-col min-h-0 max-h-[45vh] lg:max-h-none">
         <div className="px-3 py-2 border-b border-[var(--spock-hair)] flex items-center justify-between gap-2 shrink-0">
           <span className="text-xs font-mono text-[var(--spock-ink-2)]">
             {campaigns.length} campaign{campaigns.length === 1 ? "" : "s"}
@@ -218,7 +327,7 @@ export function CampaignsTab({
         {showNew && (
           <form
             onSubmit={(e) => void launchCampaign(e)}
-            className="p-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-2 shrink-0"
+            className="p-3 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] space-y-2 shrink-0 overflow-y-auto max-h-[60vh]"
           >
             <input
               type="text"
@@ -228,18 +337,19 @@ export function CampaignsTab({
               required
               className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
             />
-            <input
-              type="text"
-              value={baseSha}
-              onChange={(e) => setBaseSha(e.target.value)}
-              placeholder="Pinned 40-char commit SHA"
-              required
-              className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-            />
             <div className="grid grid-cols-3 gap-1.5">
+              <input
+                type="text"
+                value={baseSha}
+                onChange={(e) => setBaseSha(e.target.value)}
+                placeholder="Pinned SHA"
+                required
+                className="col-span-2 h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+              />
               <select
                 value={ecosystem}
                 onChange={(e) => setEcosystem(e.target.value)}
+                aria-label="Language"
                 className="h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
               >
                 <option value="python">python</option>
@@ -249,33 +359,137 @@ export function CampaignsTab({
                 <option value="js">js</option>
                 <option value="c">c</option>
               </select>
-              <input
-                type="number"
-                step="0.25"
-                min="0.1"
-                value={budgetUsd}
-                onChange={(e) => setBudgetUsd(e.target.value)}
-                title="Budget USD"
-                placeholder="$2.00"
-                className="h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-              />
-              <input
-                type="number"
-                min="5"
-                value={durationMin}
-                onChange={(e) => setDurationMin(e.target.value)}
-                title="Duration minutes"
-                placeholder="30m"
-                className="h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                Model (from AI binding)
+              </label>
+              <ModelSelect
+                value={model}
+                onChange={setModel}
+                models={models}
+                className="w-full h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
               />
             </div>
-            <input
-              type="text"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder="anthropic/claude-sonnet-4-5"
-              className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
-            />
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <div>
+                <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                  Thinking
+                </label>
+                <select
+                  value={reasoningEffort}
+                  onChange={(e) => setReasoningEffort(e.target.value as ReasoningEffort)}
+                  title={
+                    selectedModelMeta && !selectedModelMeta.supportsReasoning
+                      ? "Selected model ignores reasoning_effort"
+                      : "Reasoning / thinking effort"
+                  }
+                  className="w-full h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                >
+                  <option value="off">off</option>
+                  <option value="low">low</option>
+                  <option value="medium">medium</option>
+                  <option value="high">high</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                  Temp
+                </label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="2"
+                  value={temperature}
+                  onChange={(e) => setTemperature(e.target.value)}
+                  placeholder="auto"
+                  className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                  Max out
+                </label>
+                <input
+                  type="number"
+                  step="512"
+                  min="256"
+                  max="65536"
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(e.target.value)}
+                  className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <div>
+                <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                  Time limit (min)
+                </label>
+                <input
+                  type="number"
+                  min="1"
+                  required
+                  value={durationMin}
+                  onChange={(e) => setDurationMin(e.target.value)}
+                  className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                  Usage cap
+                </label>
+                <select
+                  value={limitMode}
+                  onChange={(e) => setLimitMode(e.target.value as "tokens" | "spend" | "both")}
+                  className="w-full h-7 px-1.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                >
+                  <option value="both">Spend + Tokens</option>
+                  <option value="tokens">Token limit</option>
+                  <option value="spend">Spend limit ($)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {(limitMode === "spend" || limitMode === "both") && (
+                <div>
+                  <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                    Max spend ($)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.25"
+                    min="0.05"
+                    required
+                    value={budgetUsd}
+                    onChange={(e) => setBudgetUsd(e.target.value)}
+                    className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                  />
+                </div>
+              )}
+              {(limitMode === "tokens" || limitMode === "both") && (
+                <div>
+                  <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
+                    Max tokens
+                  </label>
+                  <input
+                    type="number"
+                    step="50000"
+                    min="1000"
+                    required
+                    value={maxTokensTotal}
+                    onChange={(e) => setMaxTokensTotal(e.target.value)}
+                    className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
+                  />
+                </div>
+              )}
+            </div>
+
             <input
               type="text"
               value={notes}
@@ -432,11 +646,24 @@ export function CampaignsTab({
                 <span className="text-[var(--spock-ink-3)]">Spend </span>
                 <span className="text-[var(--spock-ink)] font-medium">
                   ${(agentState?.spentUsd ?? selected.spentUsd).toFixed(4)}
-                  {selected.budgetUsd ? ` / $${selected.budgetUsd.toFixed(2)}` : ""}
+                  {agentState?.budgetUsd != null
+                    ? ` / $${agentState.budgetUsd.toFixed(2)}`
+                    : selected.budgetUsd != null
+                      ? ` / $${selected.budgetUsd.toFixed(2)}`
+                      : ""}
                 </span>
               </span>
               {agentState && (
                 <>
+                  <span>
+                    <span className="text-[var(--spock-ink-3)]">Tokens </span>
+                    <span className="text-[var(--spock-ink)] font-medium">
+                      {totalTokens.toLocaleString()}
+                      {agentState.maxTokensTotal != null
+                        ? ` / ${agentState.maxTokensTotal.toLocaleString()}`
+                        : ""}
+                    </span>
+                  </span>
                   <span>
                     <span className="text-[var(--spock-ink-3)]">Iter </span>
                     <span className="text-[var(--spock-ink)] font-medium">
@@ -444,15 +671,17 @@ export function CampaignsTab({
                     </span>
                   </span>
                   <span>
-                    <span className="text-[var(--spock-ink-3)]">Tokens </span>
-                    <span className="text-[var(--spock-ink)] font-medium">
-                      {(agentState.inputTokens + agentState.outputTokens).toLocaleString()}
-                    </span>
-                  </span>
-                  <span>
                     <span className="text-[var(--spock-ink-3)]">Model </span>
                     <span className="text-[var(--spock-ink)] font-medium">{agentState.model}</span>
                   </span>
+                  {agentState.reasoningEffort && (
+                    <span>
+                      <span className="text-[var(--spock-ink-3)]">Thinking </span>
+                      <span className="text-[var(--spock-ink)] font-medium">
+                        {agentState.reasoningEffort}
+                      </span>
+                    </span>
+                  )}
                 </>
               )}
             </div>
