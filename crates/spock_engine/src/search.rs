@@ -1026,7 +1026,7 @@ fn seed_here<R: Send>(
     let (program, initial) = (&*lowered.program, &lowered.initial[..]);
     let unchecked = &lowered.unchecked;
     let workers = threads::workers(options.workers);
-    let store = Store::new(FIRST_LOG2, workers + 1);
+    let store = Arc::new(Store::new(FIRST_LOG2, workers + 1));
     store.set_single_threaded(threads::inline(workers));
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
@@ -1172,7 +1172,7 @@ fn run(
         (&*lowered.program, &lowered.initial, &lowered.live, &lowered.branch, &lowered.past);
     let started = Instant::now();
     let workers = threads::workers(options.workers);
-    let store = Store::new(FIRST_LOG2, workers + 1);
+    let store = Arc::new(Store::new(FIRST_LOG2, workers + 1));
     store.set_single_threaded(threads::inline(workers));
     let mut heap = Heap::new(store.writer(0));
     let report = |distinct: usize, generated: u64, depth: u32, outcome: Outcome| Report {
@@ -1532,25 +1532,30 @@ impl Search<'_, '_> {
             if frontier.is_empty() {
                 return (Outcome::Ok, depth);
             }
-            // Tier 0 (VM) -> Tier 1 (Cranelift JIT) promotion once the search has real work.
-            // Runs between levels while all workers wait at the barrier.
-            let insts = shared.compiled.code.insts.len();
-            let (min_frontier, min_gen) = if insts <= 1_500 {
-                (64usize, 1_024u64)
-            } else if insts <= 3_500 {
-                (256, 6_000)
-            } else {
-                (1_024, 16_000)
-            };
-            if shared.compiled.code.wants_native
-                && shared.compiled.code.native.get().is_none()
-                && (frontier.len() >= min_frontier || self.generated >= min_gen)
-                && let Err(err) = shared.compiled.code.promote_native(shared.store)
-            {
-                return (
-                    Outcome::Error { message: err.message, span: err.span, trace: Vec::new() },
-                    depth,
-                );
+            // Tier 0 (VM) -> Tier 1 (Cranelift JIT) promotion before a big frontier OR once
+            // real wall time has been spent in Tier 0 VM, scaled by bytecode size so small
+            // models never pay Cranelift compile cost while big levels never run in Tier 0.
+            if shared.compiled.code.wants_native && shared.compiled.code.native.get().is_none() {
+                let insts = shared.compiled.code.insts.len();
+                let (min_frontier, min_ms) = if insts <= 1_500 {
+                    (256usize, 12u128)
+                } else if insts <= 3_500 {
+                    (1_024, 30)
+                } else {
+                    (2_500, 120)
+                };
+                if (frontier.len() >= min_frontier || self.started.elapsed().as_millis() >= min_ms)
+                    && let Err(err) = shared.compiled.code.promote_native(shared.store)
+                {
+                    return (
+                        Outcome::Error {
+                            message: err.message,
+                            span: err.span,
+                            trace: Vec::new(),
+                        },
+                        depth,
+                    );
+                }
             }
             let arenas = shared.workers + 1;
             let level = Arc::new(Level {
@@ -1704,12 +1709,23 @@ impl Search<'_, '_> {
             }
         };
         let initial: Vec<u32> = (0..self.frontiers[0].len() as u32).collect();
-        if ids.len() >= 256
-            && self.shared.compiled.code.wants_native
+        if self.shared.compiled.code.wants_native
             && self.shared.compiled.code.native.get().is_none()
-            && let Err(err) = self.shared.compiled.code.promote_native(self.shared.store)
         {
-            return (temporal_error(err), Vec::new());
+            let insts = self.shared.compiled.code.insts.len();
+            let (min_ids, min_ms) = if insts <= 1_500 {
+                (2_000usize, 15u128)
+            } else if insts <= 3_500 {
+                (10_000, 40)
+            } else {
+                (25_000, 150)
+            };
+            if ids.len() >= min_ids
+                && self.started.elapsed().as_millis() >= min_ms
+                && let Err(err) = self.shared.compiled.code.promote_native(self.shared.store)
+            {
+                return (temporal_error(err), Vec::new());
+            }
         }
         if !live.properties.is_empty() {
             let outcome = self.liveness(live, &ids, graph.clone(), &initial);
@@ -2532,9 +2548,24 @@ impl Batch {
         Batch { width, entries, found: Vec::with_capacity(BATCH) }
     }
 
+    #[inline]
     fn push(&mut self, at: u32, entry: &[Word], hash: u64) {
         debug_assert_eq!(entry.len(), self.width);
-        self.entries.extend_from_slice(entry);
+        let len = entry.len();
+        let cur = self.entries.len();
+        if len <= 32 && cur + len <= self.entries.capacity() {
+            // SAFETY: capacity is preallocated for `BATCH * width`.
+            unsafe {
+                let dst = self.entries.as_mut_ptr().add(cur);
+                let src = entry.as_ptr();
+                for i in 0..len {
+                    dst.add(i).write(*src.add(i));
+                }
+                self.entries.set_len(cur + len);
+            }
+        } else {
+            self.entries.extend_from_slice(entry);
+        }
         self.found.push((at, hash));
     }
 
@@ -2613,8 +2644,10 @@ impl<'s> Look<'_, '_, '_, 's> {
         let succ = &entry[..compiled.vars];
         let checks = &mut *self.checks;
         // Worked out only for the checks that need it: most successors are seen.
-        let changed = std::cell::OnceCell::new();
-        let changed = || *changed.get_or_init(|| changes(compiled, succ, Some(cur)));
+        let mut changed_cache: Option<Fields> = None;
+        let mut get_changed = || {
+            *changed_cache.get_or_insert_with(|| changes(compiled, succ, Some(cur)))
+        };
         // A state already seen held the constraints, without an error, when it was stored,
         // and they read only the state: most successors are seen, so this saves running them.
         // Under a symmetry or view, the state stored may differ from this one and may not
@@ -2623,13 +2656,16 @@ impl<'s> Look<'_, '_, '_, 's> {
             .then(|| seen.find(as_u32(entry), hash))
             .flatten();
         let in_model = (known.is_some()
-            || failing(checks, heap, &compiled.constraints, succ, None, changed())?.is_none())
-            && failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
-                .is_none();
+            || compiled.constraints.is_empty()
+            || failing(checks, heap, &compiled.constraints, succ, None, get_changed())?.is_none())
+            && (compiled.step_constraints.is_empty()
+                || failing(checks, heap, &compiled.step_constraints, cur, Some(succ), Fields::ALL)?
+                    .is_none());
         // RFD0001, as TLC: a successor the constraints exclude is checked, and so is the step
         // to it, below, but it isn't counted or explored.
         if !in_model
-            && let Some(violation) = violated(checks, heap, compiled, succ, Some(cur), changed())?
+            && let Some(violation) =
+                violated(checks, heap, compiled, succ, Some(cur), get_changed())?
         {
             let fields = shared.fields(heap.store, succ);
             return Ok(Flow::Problem(Problem::Invariant(violation, fields)));
@@ -2647,7 +2683,7 @@ impl<'s> Look<'_, '_, '_, 's> {
                     if shared.record {
                         found.steps.push((level.frontier[p], id));
                     }
-                    let checked = violated(checks, heap, compiled, succ, Some(cur), changed());
+                    let checked = violated(checks, heap, compiled, succ, Some(cur), get_changed());
                     if !matches!(checked, Ok(None)) {
                         found.violations.push((id, checked.map(|v| v.expect("a violation"))));
                         // Under a symmetry or view, a state found later in the level may replace
@@ -2741,7 +2777,7 @@ fn expand_level<'s>(
                             break;
                         }
                     };
-                    let hash = hash::words(&as_u32(entry)[shared.key_at..]);
+                    let hash = hash::state_words(&entry[shared.key_at / 2..]);
                     seen.prefetch(hash);
                     batch.push(at, entry, hash);
                     if batch.is_full() {
@@ -2795,7 +2831,7 @@ fn expand_level<'s>(
                             return Ok(false);
                         }
                     };
-                    let hash = hash::words(&as_u32(entry)[shared.key_at..]);
+                    let hash = hash::state_words(&entry[shared.key_at / 2..]);
                     seen.prefetch(hash);
                     batch.push(at, entry, hash);
                     if batch.is_full() {

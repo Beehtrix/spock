@@ -501,7 +501,7 @@ pub(crate) fn compile_with_options(
     }
     let vars = c.code.layout.slots;
     Ok(Compiled {
-        code: c.code,
+        code: std::sync::Arc::new(c.code),
         vars,
         init,
         next,
@@ -2689,6 +2689,121 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
         }
     }
 
+    /// Compiles recursive set max/min folds (e.g. PaxosCommit's `maximum_max`) into O(1)
+    /// `Op1::Max` / `Op1::Min` combined with the empty-set base value.
+    #[allow(clippy::too_many_arguments)]
+    fn try_set_extremum_fold(
+        &mut self,
+        f: FnId,
+        args: &[Expr],
+        s_idx: usize,
+        s_local: LocalId,
+        base_expr: &Expr,
+        otherwise: &Expr,
+        scope: &mut Scope,
+    ) -> R<Option<Reg>> {
+        let func = &self.p.fns[f.index()];
+        let is_choose_s = |e: &Expr| {
+            matches!(
+                &e.kind,
+                ExprKind::Choose { domain, body, .. }
+                    if matches!(body.kind, ExprKind::Bool(true))
+                        && matches!(domain.as_ref(), Domain::Set(d) if matches!(d.kind, ExprKind::Local(l) if l == s_local))
+            )
+        };
+        let (x_local_opt, branch_expr) = match &otherwise.kind {
+            ExprKind::Let { local, value, body } if is_choose_s(value) => (Some(*local), body.as_ref()),
+            _ => (None, otherwise),
+        };
+        let ExprKind::If { cond, then, otherwise: els } = &branch_expr.kind else {
+            return Ok(None);
+        };
+        let is_elem = |e: &Expr| -> bool {
+            match x_local_opt {
+                Some(xl) => matches!(e.kind, ExprKind::Local(l) if l == xl),
+                None => is_choose_s(e),
+            }
+        };
+        let is_rec = |e: &Expr| -> bool {
+            let ExprKind::Call(cf, cargs) = &e.kind else {
+                return false;
+            };
+            if *cf != f || cargs.len() != args.len() {
+                return false;
+            }
+            cargs.iter().enumerate().all(|(i, ca)| {
+                if i == s_idx {
+                    matches!(
+                        &ca.kind,
+                        ExprKind::Binary(BinOp::Diff, a, b)
+                            if matches!(a.kind, ExprKind::Local(l) if l == s_local)
+                                && matches!(&b.kind, ExprKind::Set(xs) if xs.len() == 1 && is_elem(&xs[0]))
+                    )
+                } else {
+                    matches!(ca.kind, ExprKind::Local(l) if l == LocalId(i as u32))
+                }
+            })
+        };
+        let ExprKind::Binary(cmp_op, lhs, rhs) = &cond.kind else {
+            return Ok(None);
+        };
+        // Determine whether this computes max or min over `(elem, rec)`.
+        let is_max = match cmp_op {
+            BinOp::Ge | BinOp::Gt if is_elem(lhs) && is_rec(rhs) && is_elem(then) && is_rec(els) => true,
+            BinOp::Le | BinOp::Lt if is_rec(lhs) && is_elem(rhs) && is_elem(then) && is_rec(els) => true,
+            BinOp::Le | BinOp::Lt if is_elem(lhs) && is_rec(rhs) && is_rec(then) && is_elem(els) => true,
+            BinOp::Ge | BinOp::Gt if is_rec(lhs) && is_elem(rhs) && is_rec(then) && is_elem(els) => true,
+            BinOp::Le | BinOp::Lt if is_elem(lhs) && is_rec(rhs) && is_elem(then) && is_rec(els) => false,
+            BinOp::Ge | BinOp::Gt if is_rec(lhs) && is_elem(rhs) && is_elem(then) && is_rec(els) => false,
+            BinOp::Ge | BinOp::Gt if is_elem(lhs) && is_rec(rhs) && is_rec(then) && is_elem(els) => false,
+            BinOp::Le | BinOp::Lt if is_rec(lhs) && is_elem(rhs) && is_rec(then) && is_elem(els) => false,
+            _ => return Ok(None),
+        };
+        let mut base_ok = true;
+        base_expr.visit(&mut |n| {
+            if matches!(n.kind, ExprKind::Call(cf, _) if cf == f)
+                || matches!(n.kind, ExprKind::Local(l) if l == s_local)
+            {
+                base_ok = false;
+            }
+        });
+        if !base_ok {
+            return Ok(None);
+        }
+        let mut sub = Scope::new(func.locals.len());
+        let mut s_reg = 0;
+        for (i, a) in args.iter().enumerate() {
+            let r = self.expr(a, scope)?;
+            if i == s_idx {
+                s_reg = r;
+            }
+            sub.set(LocalId(i as u32), Bind::Reg(r));
+        }
+        let base_reg = self.expr(base_expr, &mut sub)?;
+        let dst = self.reg();
+        self.emit(Inst::Move { dst, src: base_reg });
+        let len_r = self.reg();
+        self.emit(Inst::Op1 { op: Op1::Len, dst: len_r, a: s_reg });
+        let zero = self.konst(Word::int(0));
+        let empty = self.reg();
+        self.emit(Inst::Op2 { op: Op2::Eq, dst: empty, a: len_r, b: zero });
+        let done = self.label();
+        self.emit(Inst::Test { cond: empty, when: true, to: done });
+        let ext = self.reg();
+        self.emit(Inst::Op1 { op: if is_max { Op1::Max } else { Op1::Min }, dst: ext, a: s_reg });
+        let take_ext = self.reg();
+        self.emit(Inst::Op2 {
+            op: if is_max { Op2::Ge } else { Op2::Le },
+            dst: take_ext,
+            a: ext,
+            b: base_reg,
+        });
+        self.emit(Inst::Test { cond: take_ext, when: false, to: done });
+        self.emit(Inst::Move { dst, src: ext });
+        self.place(done);
+        Ok(Some(dst))
+    }
+
     /// Compiles a recursive set-fold function
     /// `fn F(a0.., s) { if s.is_empty() { base } else { let x = choose x in s { true }; term(x) <op> F(a0.., s - {x}) } }`
     /// into a zero-allocation inline `IterStart(s)` accumulator loop.
@@ -2735,6 +2850,13 @@ impl<'p, 'h, 's> Compiler<'p, 'h, 's> {
             return Ok(None);
         };
         let s_local = LocalId(s_idx as u32);
+        // Fast path: recursive set max/min of the shape
+        // `if s.is_empty() { base } else if choose(s) >= f(s - {choose(s)}) { choose(s) } else { f(s - {choose(s)}) }`
+        // (with or without `let x = choose(s)`), which is O(2^|s|) if left unoptimized!
+        // Reduces directly to O(1) `if s.is_empty() { base } else { max(s.max(), base) }`.
+        if let Some(res) = self.try_set_extremum_fold(f, args, s_idx, s_local, base_expr, otherwise, scope)? {
+            return Ok(Some(res));
+        }
         let ExprKind::Let { local: x_local, value: x_val, body: step_body } = &otherwise.kind
         else {
             return Ok(None);

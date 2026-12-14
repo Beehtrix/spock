@@ -513,6 +513,26 @@ impl Drop for StoreWriter<'_> {
     }
 }
 
+/// Inline word-slice equality avoiding libc `memcmp` PLT overhead on short compound values.
+#[inline(always)]
+fn words_eq(a: &[Word], b: &[Word]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    // SAFETY: both slices have length `n`.
+    unsafe {
+        for i in 0..n {
+            if *pa.add(i) != *pb.add(i) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// The hash of an entry.
 #[inline(always)]
 pub fn entry_hash(kind: Kind, words: &[Word]) -> u64 {
@@ -589,7 +609,7 @@ impl<'s> StoreWriter<'s> {
                 if slot >> ID_BITS == tag {
                     let id = slot & ID_MASK;
                     let (k, w) = store.entry(id);
-                    if k == kind && w == words {
+                    if k == kind && words_eq(w, words) {
                         break Some(Word::compound(kind.tag(), id));
                     }
                 }
@@ -633,7 +653,7 @@ impl<'s> StoreWriter<'s> {
                 if slot >> ID_BITS == tag {
                     let id = slot & ID_MASK;
                     let (k, w) = store.entry(id);
-                    if k == kind && w == words {
+                    if k == kind && words_eq(w, words) {
                         return Word::compound(kind.tag(), id);
                     }
                 }

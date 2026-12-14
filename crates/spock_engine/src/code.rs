@@ -623,7 +623,7 @@ pub(crate) struct PorCandidate {
 
 /// A compiled model: its code, and the entries the search runs.
 pub(crate) struct Compiled {
-    pub code: Code,
+    pub code: std::sync::Arc<Code>,
     /// The slots in a state: `code.layout`'s.
     pub vars: usize,
     pub init: Entry,

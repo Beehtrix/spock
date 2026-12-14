@@ -46,7 +46,7 @@ use crate::{
 };
 
 /// The most pairs a map has for machine code to scan it for a key's word.
-const SCAN: usize = 32;
+const SCAN: usize = 64;
 /// The most elements a set has for machine code to scan it for a word: as many as the
 /// helper scans before it searches.
 const SCAN_SET: usize = 128;
@@ -194,7 +194,7 @@ impl Native {
         let mut flags = settings::builder();
         // Cranelift's ion register allocator is superlinear on huge monolithic CFGs;
         // use fastalloc ("none") above 2,500 bytecode instructions so compile stays <30ms.
-        let opt = if code.insts.len() > 3_500 { "none" } else { "speed" };
+        let opt = if code.insts.len() > 6_000 { "none" } else { "speed" };
         flags.set("opt_level", opt).map_err(|e| e.to_string())?;
         let isa = cranelift_native::builder()
             .map_err(|e| e.to_string())?
@@ -1027,6 +1027,43 @@ impl Gen<'_, '_> {
                 let ctor = self.b.block_params(done)[0];
                 self.set(dst, ctor);
             }
+            Inst::Op1 { op: op @ (Op1::Head | Op1::Min | Op1::Max), dst, a } => {
+                let w = self.reg(a);
+                let (entry, len) = self.entry(w);
+                let (fast, slow, done) =
+                    (self.b.create_block(), self.b.create_block(), self.join());
+                let ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, len, 0);
+                self.b.ins().brif(ok, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                let v = if op == Op1::Max {
+                    let at = self.b.ins().ishl_imm_u(len, 3);
+                    let at = self.b.ins().iadd(entry, at);
+                    self.b.ins().load(I64, self.mem.store, at, 0)
+                } else {
+                    self.b.ins().load(I64, self.mem.store, entry, 8)
+                };
+                self.give(done, v);
+                self.b.switch_to_block(slow);
+                self.fallible(H::Op1, &[op as i64, r(dst), r(a), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
+            Inst::Op1 { op: Op1::ToNat, dst, a } => {
+                let w = self.reg(a);
+                let (fast, slow, done) =
+                    (self.b.create_block(), self.b.create_block(), self.join());
+                let is_sm = self.is_small(w);
+                let n = self.small(w);
+                let non_neg = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThanOrEqual, n, 0);
+                let ok = self.b.ins().band(is_sm, non_neg);
+                self.b.ins().brif(ok, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                self.give(done, w);
+                self.b.switch_to_block(slow);
+                self.fallible(H::Op1, &[Op1::ToNat as i64, r(dst), r(a), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
             Inst::Op1 { op, dst, a } => {
                 self.fallible(H::Op1, &[op as i64, r(dst), r(a), at]);
             }
@@ -1038,11 +1075,32 @@ impl Gen<'_, '_> {
                 self.set(dst, w);
             }
             Inst::Op2 {
-                op: op @ (Op2::Lt | Op2::Le | Op2::Gt | Op2::Ge | Op2::Add | Op2::Sub),
+                op: op @ (Op2::Lt | Op2::Le | Op2::Gt | Op2::Ge | Op2::Add | Op2::Sub | Op2::Mul),
                 dst,
                 a,
                 b,
             } => self.small_op(op, dst, a, b, at),
+            Inst::Op2 { op: Op2::Index, dst, a, b } => {
+                let (seq, idx) = (self.reg(a), self.reg(b));
+                let (fast, slow, done) =
+                    (self.b.create_block(), self.b.create_block(), self.join());
+                let is_sm = self.is_small(idx);
+                let i = self.small(idx);
+                let (entry, len) = self.entry(seq);
+                // Unsigned `<` checks `0 <= i < len` in a single compare.
+                let in_bounds = self.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                let ok = self.b.ins().band(is_sm, in_bounds);
+                self.b.ins().brif(ok, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                let off = self.b.ins().ishl_imm_u(i, 3);
+                let ptr = self.b.ins().iadd(entry, off);
+                let v = self.b.ins().load(I64, self.mem.store, ptr, 8);
+                self.give(done, v);
+                self.b.switch_to_block(slow);
+                self.fallible(H::Op2, &[Op2::Index as i64, r(dst), r(a), r(b), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
             Inst::Op2 { op: Op2::In, dst, a, b } => self.member(dst, a, b, at),
             Inst::Op2 { op: op @ (Op2::Get | Op2::HasKey), dst, a, b } => {
                 self.lookup(op, dst, a, b, at)
@@ -1433,6 +1491,19 @@ impl Gen<'_, '_> {
             Some(cc) => {
                 let c = self.b.ins().icmp(cc, nx, ny);
                 let w = self.bool_word(c);
+                self.give(done, w);
+            }
+            None if op == Op2::Mul => {
+                let (n, overflow) = self.b.ins().smul_overflow(nx, ny);
+                let back = self.small(n);
+                let fits = self.b.ins().icmp(IntCC::Equal, back, n);
+                let no_ov = self.b.ins().bxor_imm_u(overflow, 1);
+                let ok = self.b.ins().band(fits, no_ov);
+                let store = self.b.create_block();
+                self.b.ins().brif(ok, store, &[], slow, &[]);
+                self.b.switch_to_block(store);
+                let payload = self.b.ins().band_imm_u(n, ((1u64 << 56) - 1) as i64);
+                let w = self.b.ins().bor_imm_u(payload, (crate::word::Tag::Int as i64) << 56);
                 self.give(done, w);
             }
             None => {

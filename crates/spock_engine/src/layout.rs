@@ -102,6 +102,7 @@ impl Layout {
     }
 
     /// The fields whose slots differ between the states `a` and `b`.
+    #[inline]
     pub(crate) fn changed(&self, a: &[Word], b: &[Word]) -> Fields {
         let slots = a.iter().zip(b).zip(&self.owners);
         Fields(slots.fold(0, |bits, ((x, y), owner)| bits | (u64::from(x != y) << owner)))

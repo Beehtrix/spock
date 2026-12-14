@@ -53,8 +53,8 @@ pub(crate) struct Symmetry {
     invariant_slots: Vec<u32>,
     /// Remaining slots ordered cheapest-first (scalar map slots -> atoms -> non-renamed -> compound).
     varying_slots: Vec<u32>,
-    /// Number of leading `varying_slots` that are pure immediate scalars or atoms (cost <= 1),
-    /// evaluated in Pass 1 without touching `Store` or `Renamer::value`.
+    /// Number of leading `varying_slots` that need no renamed Set/Map sorting (cost <= 3),
+    /// compared in Pass 1 via zero-intern `cmp_renamed` without touching `Store::intern`.
     prefix_len: usize,
     /// `varying_renamed[i] == renamed[varying_slots[i]]`.
     varying_renamed: Vec<bool>,
@@ -149,7 +149,14 @@ impl Symmetry {
                     1
                 }
                 (false, _) => 2,
-                (true, _) => 3,
+                (true, _) => {
+                    let mut seen_defs = vec![false; program.types.len()];
+                    if has_renamed_set_or_map(program, &mentions, val_ty, &mut seen_defs) {
+                        4
+                    } else {
+                        3
+                    }
+                }
             };
             slot_cost[slots.clone()].fill(cost);
             let Some(domain) = f.keys.filter(|_| keys) else { continue };
@@ -173,7 +180,7 @@ impl Symmetry {
             }
         }
         varying_slots.sort_by_key(|&s| (slot_cost[s as usize], s));
-        let prefix_len = varying_slots.iter().take_while(|&&s| slot_cost[s as usize] <= 1).count();
+        let prefix_len = varying_slots.iter().take_while(|&&s| slot_cost[s as usize] <= 3).count();
         let varying_renamed: Vec<bool> =
             varying_slots.iter().map(|&s| renamed[s as usize]).collect();
         let varying_sources: Vec<Vec<u32>> = sources
@@ -240,6 +247,130 @@ impl Mentions {
             Type::Map(k, v) => self.ty(program, *k) || self.ty(program, *v),
             Type::Tuple(items) => items.iter().any(|t| self.ty(program, *t)),
         }
+    }
+}
+
+/// Whether values of `ty` can contain a `Set` or `Map` whose elements/keys/values hold a
+/// permuted atom (which would require re-sorting under renaming).
+fn has_renamed_set_or_map(
+    program: &Program,
+    mentions: &Mentions,
+    ty: Ty,
+    seen_defs: &mut [bool],
+) -> bool {
+    let _ = mentions;
+    match program.ty(ty) {
+        Type::Bool
+        | Type::Int
+        | Type::Nat
+        | Type::Range { .. }
+        | Type::BitVec(_)
+        | Type::Float(_)
+        | Type::Rational
+        | Type::Char
+        | Type::String => false,
+        Type::Set(_) | Type::Map(_, _) => true,
+        Type::Seq(t) => has_renamed_set_or_map(program, mentions, *t, seen_defs),
+        Type::Tuple(items) => {
+            items.iter().any(|t| has_renamed_set_or_map(program, mentions, *t, seen_defs))
+        }
+        Type::Def(id) => {
+            let idx = id.index();
+            if seen_defs[idx] {
+                return false;
+            }
+            seen_defs[idx] = true;
+            let res = match &program.def(*id).kind {
+                TypeDefKind::Atoms(_) | TypeDefKind::Abstract => false,
+                TypeDefKind::Struct(fields) => {
+                    fields.iter().any(|f| has_renamed_set_or_map(program, mentions, f.ty, seen_defs))
+                }
+                TypeDefKind::Variant(ctors) => ctors.iter().any(|c| {
+                    c.fields
+                        .iter()
+                        .any(|f| has_renamed_set_or_map(program, mentions, f.ty, seen_defs))
+                }),
+            };
+            seen_defs[idx] = false;
+            res
+        }
+    }
+}
+
+/// Zero-intern comparison of `rename(pa, a)` vs `rename(pb, b)` in Spock's canonical order.
+/// Returns `None` only when two same-length `Set` or `Map` values require re-sorting under
+/// renaming; handles all scalars, atoms, structs/variants (`Data`), `Tuple`, and `Seq`
+/// without allocating or interning into `Store`.
+fn cmp_renamed(
+    store: &crate::store::Store,
+    pa: Option<&Perm>,
+    a: Word,
+    pb: Option<&Perm>,
+    b: Word,
+) -> Option<Ordering> {
+    let a = if a.tag() == Tag::Atom { pa.map_or(a, |p| p.atom(a)) } else { a };
+    let b = if b.tag() == Tag::Atom { pb.map_or(b, |p| p.atom(b)) } else { b };
+    if a == b && (!a.is_compound() || (pa.is_none() && pb.is_none())) {
+        return Some(Ordering::Equal);
+    }
+    if !a.is_compound() && !b.is_compound() {
+        return Some(fast_cmp(store, a, b));
+    }
+    match (a.tag(), b.tag()) {
+        (Tag::Ctor | Tag::Data, Tag::Ctor | Tag::Data) => {
+            let ((ca, fa), (cb, fb)) = (order::data_of(store, a), order::data_of(store, b));
+            let o = ca.raw().cmp(&cb.raw());
+            if o.is_ne() {
+                return Some(o);
+            }
+            for (&xa, &xb) in fa.iter().zip(fb) {
+                let o = cmp_renamed(store, pa, xa, pb, xb)?;
+                if o.is_ne() {
+                    return Some(o);
+                }
+            }
+            Some(fa.len().cmp(&fb.len()))
+        }
+        (Tag::Tuple, Tag::Tuple) => {
+            let (xa, xb) = (store.words(a), store.words(b));
+            for (&va, &vb) in xa.iter().zip(xb) {
+                let o = cmp_renamed(store, pa, va, pb, vb)?;
+                if o.is_ne() {
+                    return Some(o);
+                }
+            }
+            Some(xa.len().cmp(&xb.len()))
+        }
+        (Tag::Seq, Tag::Seq) => {
+            let (xa, xb) = (store.words(a), store.words(b));
+            let o = xa.len().cmp(&xb.len());
+            if o.is_ne() {
+                return Some(o);
+            }
+            for (&va, &vb) in xa.iter().zip(xb) {
+                let o = cmp_renamed(store, pa, va, pb, vb)?;
+                if o.is_ne() {
+                    return Some(o);
+                }
+            }
+            Some(Ordering::Equal)
+        }
+        (Tag::Set, Tag::Set) | (Tag::Map, Tag::Map) => {
+            let (xa, xb) = (store.words(a), store.words(b));
+            let o = xa.len().cmp(&xb.len());
+            if o.is_ne() {
+                return Some(o);
+            }
+            if xa.is_empty() {
+                return Some(Ordering::Equal);
+            }
+            if pa.is_none() && pb.is_none() {
+                return Some(order::cmp(store, a, b));
+            }
+            None
+        }
+        // Big, BitVec, Float, Rational, String, or mismatched tags: renaming never changes them.
+        _ => Some(order::cmp(store, a, b)),
     }
 }
 
@@ -393,47 +524,77 @@ impl Renamer {
             }
             return &self.best;
         }
-        // Pass 1: filter permutations using ONLY the scalar/atom prefix (zero `Renamer::value`
-        // or `StoreWriter::intern` calls!). Only permutations tied for the minimum proceed to Pass 2.
-        for &s in &sym.varying_slots[..prefix] {
-            self.best.push(state[s as usize]);
+        // Pass 1: filter permutations across all scalar + structural slots via zero-intern
+        // `cmp_renamed` (zero `Store::intern`, zero `Renamer::value`, zero `candidate` pushes).
+        let mut best_perm = usize::MAX; // identity
+        let has_suffix = prefix < varying_len;
+        if has_suffix {
+            self.min_perms.clear();
+            self.min_perms.push(usize::MAX);
         }
-        self.min_perms.clear();
-        self.min_perms.push(usize::MAX); // identity
-        for (k, perm) in sym.perms.iter().enumerate() {
-            let sources = &sym.varying_sources[k];
+        for (k, perm_k) in sym.perms.iter().enumerate() {
+            let src_k = &sym.varying_sources[k];
+            let (perm_b, src_b): (Option<&Perm>, &[u32]) = if best_perm == usize::MAX {
+                (None, &sym.varying_slots)
+            } else {
+                (Some(&sym.perms[best_perm]), &sym.varying_sources[best_perm])
+            };
             let mut order = Ordering::Equal;
-            self.candidate.clear();
             for j in 0..prefix {
-                let w = state[sources[j] as usize];
-                let w = if sym.varying_renamed[j] && w.tag() == Tag::Atom {
-                    perm.atom(w)
+                let wk = state[src_k[j] as usize];
+                let wb = state[src_b[j] as usize];
+                if !sym.varying_renamed[j] {
+                    if wk != wb {
+                        order = fast_cmp(heap.store, wk, wb);
+                        break;
+                    }
                 } else {
-                    w
-                };
-                let b = self.best[inv_len + j];
-                if order == Ordering::Equal && w != b {
-                    order = fast_cmp(heap.store, w, b);
-                    if order == Ordering::Greater {
+                    let o = cmp_renamed(heap.store, Some(perm_k), wk, perm_b, wb)
+                        .expect("prefix slot has no renamed set/map");
+                    if o.is_ne() {
+                        order = o;
                         break;
                     }
                 }
-                self.candidate.push(w);
             }
             match order {
                 Ordering::Greater => {}
-                Ordering::Equal => self.min_perms.push(k),
+                Ordering::Equal => {
+                    if has_suffix {
+                        self.min_perms.push(k);
+                    }
+                }
                 Ordering::Less => {
-                    self.best[inv_len..inv_len + prefix].copy_from_slice(&self.candidate);
-                    self.min_perms.clear();
-                    self.min_perms.push(k);
+                    best_perm = k;
+                    if has_suffix {
+                        self.min_perms.clear();
+                        self.min_perms.push(k);
+                    }
                 }
             }
         }
-        if prefix == varying_len {
+        // Materialize the winning prefix ONCE (0 `Renamer::value` calls if identity won!).
+        if best_perm == usize::MAX {
+            for &s in &sym.varying_slots[..prefix] {
+                self.best.push(state[s as usize]);
+            }
+        } else {
+            let perm = &sym.perms[best_perm];
+            let sources = &sym.varying_sources[best_perm];
+            for j in 0..prefix {
+                let w = state[sources[j] as usize];
+                let w = if sym.varying_renamed[j] {
+                    self.value(heap, perm, Some(best_perm), w)
+                } else {
+                    w
+                };
+                self.best.push(w);
+            }
+        }
+        if !has_suffix {
             return &self.best;
         }
-        // Pass 2: evaluate compound suffix ONLY for the surviving `min_perms` (usually 1!).
+        // Pass 2: evaluate renamed Set/Map suffix ONLY for the surviving `min_perms` (usually 1!).
         let first = self.min_perms[0];
         if first == usize::MAX {
             for &s in &sym.varying_slots[prefix..] {

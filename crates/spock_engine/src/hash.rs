@@ -37,6 +37,26 @@ pub(crate) fn words64(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
     fold(mix(seed, n, at), K0 ^ K1)
 }
 
+/// Fast aligned hash of `&[Word]` identical to `words(as_u32(w))` (which has `2 * w.len()` u32s,
+/// or 2 zero u32s when empty).
+#[inline]
+pub(crate) fn state_words(w: &[crate::word::Word]) -> u64 {
+    if w.is_empty() {
+        return fold(mix(K0 ^ 2, 1, |_| 0), K0 ^ K1);
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let seed = K0 ^ ((w.len() * 2) as u64);
+        fold(mix(seed, w.len(), |i| w[i].raw()), K0 ^ K1)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        // SAFETY: Word is repr(transparent) u64.
+        let u32s = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u32>(), w.len() * 2) };
+        words(u32s)
+    }
+}
+
 /// Mixes `n` words into `seed`: wyhash's multiply of two words, each folding in what came
 /// before, in two lanes four words at a time, then in one, two at a time, and the last word
 /// alone. Specialized for `n <= 3` to skip the 2-lane setup multiply.

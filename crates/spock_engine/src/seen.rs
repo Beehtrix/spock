@@ -44,6 +44,34 @@ const INDEX_BITS: u32 = 40;
 const WORKER_BITS: u32 = 8;
 const TAG_SHIFT: u32 = INDEX_BITS + WORKER_BITS;
 
+/// Fast inline equality on `&[u32]`, comparing 64-bit words when even-length and 8-aligned
+/// to avoid libc `memcmp` PLT overhead on hot 8–64 word state comparisons.
+#[inline(always)]
+fn eq_u32(a: &[u32], b: &[u32]) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    if len & 1 == 0
+        && (a.as_ptr() as usize & 7) == 0
+        && (b.as_ptr() as usize & 7) == 0
+    {
+        let n = len >> 1;
+        let pa = a.as_ptr().cast::<u64>();
+        let pb = b.as_ptr().cast::<u64>();
+        // SAFETY: both slices have `2 * n` u32s and are 8-byte aligned.
+        unsafe {
+            for i in 0..n {
+                if *pa.add(i) != *pb.add(i) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    a == b
+}
+
 /// A stored state: the worker that found it and its position in that worker's arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StateId(u64);
@@ -117,7 +145,7 @@ impl Writer<'_> {
                 }
                 if slot >> TAG_SHIFT == tag {
                     let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                    if set.published(id)[set.key_at..] == state[set.key_at..] {
+                    if eq_u32(&set.published(id)[set.key_at..], &state[set.key_at..]) {
                         return Inserted::Seen(id);
                     }
                 }
@@ -150,7 +178,7 @@ impl Writer<'_> {
             }
             if slot >> TAG_SHIFT == tag {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                if set.published(id)[set.key_at..] == state[set.key_at..] {
+                if eq_u32(&set.published(id)[set.key_at..], &state[set.key_at..]) {
                     return Inserted::Seen(id);
                 }
             }
@@ -178,7 +206,16 @@ impl Writer<'_> {
         // yet, so no one reads it.
         unsafe {
             let entry = base.add(offset * set.stride);
-            std::ptr::copy_nonoverlapping(state.as_ptr(), entry, set.width);
+            let w = set.width;
+            if w <= 64 && w & 1 == 0 && (state.as_ptr() as usize & 7) == 0 {
+                let dst = entry.cast::<u64>();
+                let src = state.as_ptr().cast::<u64>();
+                for i in 0..(w >> 1) {
+                    dst.add(i).write(*src.add(i));
+                }
+            } else {
+                std::ptr::copy_nonoverlapping(state.as_ptr(), entry, w);
+            }
             entry.add(set.mark_at).cast::<u64>().write(mark);
         }
     }
@@ -308,7 +345,7 @@ impl SeenSet {
             }
             if slot >> TAG_SHIFT == tag {
                 let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                if self.published(id)[self.key_at..] == entry[self.key_at..] {
+                if eq_u32(&self.published(id)[self.key_at..], &entry[self.key_at..]) {
                     return Some(id);
                 }
             }
