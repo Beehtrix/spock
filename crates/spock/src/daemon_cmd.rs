@@ -6,6 +6,7 @@ use serde_json::json;
 use spock_cli::daemon::{
     client::Client,
     default_socket_path,
+    mesh::{self, DEFAULT_MESH_PORT, MeshOptions},
     protocol::{PingInfo, StatusInfo, WatchParams, WatchResult},
     server::{self, ServeOptions},
 };
@@ -41,11 +42,14 @@ enum DaemonCmd {
         /// Path to a `.spock` file or directory.
         path: PathBuf,
     },
-    /// Run `spockd` in the foreground (on Unix domain socket or `--stdio`).
+    /// Run `spockd` in the foreground (on Unix domain socket + P2P mesh, or `--stdio`).
     Serve {
         /// Serve JSON-RPC 2.0 over stdin/stdout instead of a Unix domain socket.
         #[arg(long)]
         stdio: bool,
+        /// Disable the built-in P2P gossip mesh HTTP listener.
+        #[arg(long)]
+        no_mesh: bool,
         /// Auto-exit after N seconds of inactivity (0 = run until stopped).
         #[arg(long, default_value_t = 0)]
         idle_secs: u64,
@@ -216,7 +220,34 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        DaemonCmd::Serve { stdio, idle_secs, watch } => {
+        DaemonCmd::Serve { stdio, no_mesh, idle_secs, watch } => {
+            let env_disabled = matches!(
+                std::env::var("SPOCK_NO_MESH").ok().as_deref(),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            );
+            let _mesh_guard = if !stdio && !no_mesh && !env_disabled {
+                let cfg = mesh::load_or_init_mesh_config();
+                let listen_addr =
+                    cfg.listen.clone().unwrap_or_else(|| format!("0.0.0.0:{DEFAULT_MESH_PORT}"));
+                let mut mopts = MeshOptions::with_defaults(listen_addr, cfg.token);
+                mopts.advertise_url = cfg.advertise;
+                if let Some(id) = cfg.node_id {
+                    mopts.node_id = mesh::sanitize_node_id(&id);
+                }
+                if let Some(s) = cfg.slots {
+                    mopts.slots = s.max(1);
+                }
+                mopts.tags = cfg.tags;
+                match mesh::spawn_mesh_server(mopts) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        eprintln!("spockd mesh note: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let opts = ServeOptions { socket, idle_timeout_secs: idle_secs, initial_watch: watch };
             let res = if stdio { server::serve_stdio(opts) } else { server::serve_unix(opts) };
             match res {

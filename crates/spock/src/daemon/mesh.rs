@@ -37,6 +37,125 @@ use sha2::{Digest, Sha256};
 
 /// Default TCP port for the P2P `spockd` mesh server.
 pub const DEFAULT_MESH_PORT: u16 = 7420;
+
+/// Persisted P2P mesh node settings stored in `~/.config/spock/mesh.json` (mode 0600).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshConfig {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+pub fn mesh_config_path() -> PathBuf {
+    default_mesh_state_dir().join("mesh.json")
+}
+
+pub fn load_mesh_config() -> Option<MeshConfig> {
+    let raw = fs::read_to_string(mesh_config_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_mesh_config(cfg: &MeshConfig) -> Result<(), String> {
+    let dir = default_mesh_state_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let path = dir.join("mesh.json");
+    let tmp = dir.join(format!("mesh.json.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize mesh.json: {e}"))?;
+    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn load_or_init_mesh_config() -> MeshConfig {
+    if let Some(cfg) = load_mesh_config()
+        && !cfg.token.trim().is_empty()
+    {
+        return cfg;
+    }
+    let cfg = MeshConfig {
+        token: generate_cluster_token(),
+        listen: None,
+        advertise: None,
+        node_id: None,
+        slots: None,
+        tags: Vec::new(),
+    };
+    let _ = save_mesh_config(&cfg);
+    cfg
+}
+
+/// Persist a seed peer URL in `~/.config/spock/peers.json` so `spockd` joins it automatically on boot.
+pub fn save_seed_peer_url(peer_url: &str) -> Result<(), String> {
+    let dir = default_mesh_state_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let normalized = peer_url.trim().trim_end_matches('/').to_owned();
+    if normalized.is_empty() {
+        return Err("peer URL cannot be empty".into());
+    }
+    let path = dir.join("peers.json");
+    let prev = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<PersistedPeers>(&s).ok());
+    let incarnation = prev.as_ref().map(|p| p.incarnation).unwrap_or(1);
+    let mut existing: Vec<PeerRecord> = prev.map(|p| p.peers).unwrap_or_default();
+    if !existing.iter().any(|p| p.url.trim_end_matches('/') == normalized) {
+        existing.push(PeerRecord {
+            node_id: sanitize_node_id(&normalized),
+            url: normalized,
+            incarnation: 0,
+            status: PeerStatus::Alive,
+            drained: false,
+            capabilities: NodeCapabilities::default(),
+            telemetry: NodeTelemetry::default(),
+            last_seen_ms: now_ms(),
+        });
+    }
+    let persisted =
+        PersistedPeers { version: MESH_PROTOCOL_VERSION, incarnation, peers: existing };
+    let tmp = dir.join(format!("peers.json.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(&persisted)
+        .map_err(|e| format!("serialize peers.json: {e}"))?;
+    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Detect the primary non-loopback IPv4 address used for LAN/WAN routing (zero packets sent).
+fn detect_routable_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        None
+    } else {
+        Some(ip)
+    }
+}
 /// Protocol version for P2P mesh gossip & execution wire compatibility.
 pub const MESH_PROTOCOL_VERSION: u32 = 1;
 
@@ -70,7 +189,7 @@ impl PeerStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeCapabilities {
     pub os: String,
     pub arch: String,
@@ -90,7 +209,7 @@ pub struct NodeCapabilities {
     pub tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeTelemetry {
     pub slots: u32,
     pub active_jobs: u32,
@@ -951,6 +1070,8 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
         _ => {
             if local_addr.ip().is_loopback() {
                 format!("http://127.0.0.1:{}", local_addr.port())
+            } else if let Some(ip) = detect_routable_ip() {
+                format!("http://{ip}:{}", local_addr.port())
             } else {
                 let host = detect_hostname();
                 let fqdn = if host.contains('.') { host } else { format!("{host}.local") };

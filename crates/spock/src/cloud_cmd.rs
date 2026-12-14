@@ -1273,105 +1273,137 @@ fn run_mesh_join(
     local_url: String,
     default: bool,
 ) -> ExitCode {
-    use spock_cli::daemon::mesh::{self, MeshOptions};
+    use spock_cli::daemon::{
+        client::Client,
+        default_socket_path,
+        mesh::{self, MeshConfig},
+    };
 
+    let existing_mesh = mesh::load_mesh_config();
     let resolved_token = token
         .or_else(|| std::env::var("SPOCK_MESH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| load_config().ok().flatten().and_then(|c| c.token));
+        .or_else(|| load_config().ok().flatten().and_then(|c| c.token))
+        .or_else(|| existing_mesh.as_ref().map(|m| m.token.clone()));
     let Some(cluster_token) = resolved_token else {
         eprintln!("error: cluster token required (pass --token <TOKEN> or set $SPOCK_MESH_TOKEN)");
         return ExitCode::from(2);
     };
 
-    // If a local spockd mesh server is already running, inject the peer into it and exit cleanly!
+    // Persist cluster settings + seed peer so `spockd` automatically uses them across restarts.
+    let updated_mesh = MeshConfig {
+        token: cluster_token.clone(),
+        listen: Some(listen),
+        advertise: advertise.or_else(|| existing_mesh.as_ref().and_then(|m| m.advertise.clone())),
+        node_id: node_id
+            .map(|id| mesh::sanitize_node_id(&id))
+            .or_else(|| existing_mesh.as_ref().and_then(|m| m.node_id.clone())),
+        slots: slots.or_else(|| existing_mesh.as_ref().and_then(|m| m.slots)),
+        tags: if !tags.is_empty() {
+            tags
+        } else {
+            existing_mesh.as_ref().map(|m| m.tags.clone()).unwrap_or_default()
+        },
+    };
+    if let Err(e) = mesh::save_mesh_config(&updated_mesh) {
+        eprintln!("error: failed to save mesh.json: {e}");
+        return ExitCode::from(1);
+    }
+    if let Err(e) = mesh::save_seed_peer_url(&peer_url) {
+        eprintln!("error: failed to save seed peer: {e}");
+        return ExitCode::from(1);
+    }
+
     let local_base = local_url.trim_end_matches('/').to_owned();
     let probe_cfg = CloudConfig {
         endpoint: local_base.clone(),
         auth_mode: AuthMode::Bearer,
         token: Some(cluster_token.clone()),
-        user: None,
+        user: updated_mesh.node_id.clone(),
         default,
     };
     let mut local_client = CloudClient::new(&probe_cfg);
-    if local_client.get_json("/health").is_ok() {
-        match local_client.post_json("/v1/mesh/join", &serde_json::json!({ "url": peer_url })) {
-            Ok(val) => {
-                let _ = save_config(&probe_cfg);
-                println!("Joined cluster via running local spockd at {local_base}");
-                if let Some(arr) = val["peers"].as_array() {
-                    let peers: Vec<mesh::PeerRecord> = arr
-                        .iter()
-                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                        .collect();
-                    print_peer_table(&peers);
+
+    // 1. If local `spockd` is already running with this cluster token, inject the peer live!
+    if local_client.get_json("/health").is_ok()
+        && let Ok(val) = local_client.post_json("/v1/mesh/join", &serde_json::json!({ "url": peer_url }))
+    {
+        let _ = save_config(&probe_cfg);
+        println!("Joined cluster via running spockd at {local_base}");
+        if let Some(arr) = val["peers"].as_array() {
+            let peers: Vec<mesh::PeerRecord> = arr
+                .iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect();
+            print_peer_table(&peers);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // 2. Ensure local `spockd` is running with the updated mesh.json (restarting if it had a stale token).
+    let sock = default_socket_path();
+    if let Ok(mut dclient) = Client::connect(Some(&sock)) {
+        let _: Result<serde_json::Value, _> = dclient.call("shutdown", &serde_json::json!({}));
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    if let Err(e) = Client::connect_or_start(Some(&sock)) {
+        eprintln!("error: failed to start spockd: {e}");
+        return ExitCode::from(1);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last_err = String::new();
+    while std::time::Instant::now() < deadline {
+        if local_client.get_json("/health").is_ok() {
+            match local_client.post_json("/v1/mesh/join", &serde_json::json!({ "url": peer_url })) {
+                Ok(val) => {
+                    let _ = save_config(&probe_cfg);
+                    println!("Joined P2P cluster via spockd at {local_base}");
+                    if let Some(arr) = val["peers"].as_array() {
+                        let peers: Vec<mesh::PeerRecord> = arr
+                            .iter()
+                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                            .collect();
+                        print_peer_table(&peers);
+                    }
+                    return ExitCode::SUCCESS;
                 }
-                return ExitCode::SUCCESS;
-            }
-            Err(e) => {
-                eprintln!("warning: local node at {local_base} rejected join ({e}); starting new node...");
+                Err(e) => last_err = e,
             }
         }
+        std::thread::sleep(Duration::from_millis(120));
     }
 
-    // No local mesh node running yet: start one on this machine and join the remote peer!
-    let mut opts = MeshOptions::with_defaults(listen, cluster_token.clone());
-    opts.advertise_url = advertise;
-    if let Some(id) = node_id {
-        opts.node_id = mesh::sanitize_node_id(&id);
+    eprintln!("error: spockd started, but joining {peer_url} failed: {last_err}");
+    ExitCode::from(1)
+}
+
+fn load_cluster_or_mesh_config() -> Result<Option<CloudConfig>, String> {
+    if let Some(c) = load_config()? {
+        return Ok(Some(c));
     }
-    if let Some(s) = slots {
-        opts.slots = s.max(1);
+    if let Some(mcfg) = spock_cli::daemon::mesh::load_mesh_config() {
+        let port = mcfg
+            .listen
+            .as_deref()
+            .and_then(|a| a.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(spock_cli::daemon::mesh::DEFAULT_MESH_PORT);
+        return Ok(Some(CloudConfig {
+            endpoint: format!("http://127.0.0.1:{port}"),
+            auth_mode: AuthMode::Bearer,
+            token: Some(mcfg.token),
+            user: mcfg.node_id,
+            default: false,
+        }));
     }
-    opts.tags = tags;
-
-    let handle = match mesh::spawn_mesh_server(opts) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let peers = match handle.join_peer(&peer_url) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: failed to join {peer_url}: {e}");
-            handle.shutdown();
-            return ExitCode::from(1);
-        }
-    };
-
-    let local_endpoint = format!("http://127.0.0.1:{}", handle.local_addr().port());
-    let cfg = CloudConfig {
-        endpoint: local_endpoint.clone(),
-        auth_mode: AuthMode::Bearer,
-        token: Some(cluster_token),
-        user: Some(handle.node_id().to_owned()),
-        default,
-    };
-    let _ = save_config(&cfg);
-
-    println!(
-        "Joined P2P cluster as '{}' ({}, spock v{})",
-        handle.node_id(),
-        handle.advertise_url(),
-        env!("CARGO_PKG_VERSION"),
-    );
-    println!("  local CLI configured at {local_endpoint}");
-    print_peer_table(&peers);
-    println!("
-Any machine in this cluster can now run `spock test --cloud` across all peers. Press Ctrl-C to leave.");
-
-    loop {
-        std::thread::sleep(Duration::from_secs(3600));
-    }
+    Ok(None)
 }
 
 fn run_mesh_nodes(json: bool) -> ExitCode {
-    let cfg = match load_config() {
+    let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
-            emit_error(json, "not connected to spock cloud or a P2P mesh (run `spock cloud serve` or `spock cloud join`)");
+            emit_error(json, "no spockd mesh or cloud config found (start `spock daemon start` or run `spock cloud join`)");
             return ExitCode::from(1);
         }
         Err(e) => {
@@ -1405,7 +1437,7 @@ fn run_mesh_nodes(json: bool) -> ExitCode {
 }
 
 fn run_mesh_drain(node_id: &str, drain: bool, json: bool) -> ExitCode {
-    let cfg = match load_config() {
+    let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
             emit_error(json, "not connected to a cluster");
