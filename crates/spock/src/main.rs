@@ -21,6 +21,7 @@ mod suite;
 mod test_cmd;
 mod trace;
 mod types_cmd;
+mod ui;
 
 use std::process::ExitCode;
 

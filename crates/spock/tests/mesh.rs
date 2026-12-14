@@ -458,10 +458,10 @@ fn p2p_mesh_end_to_end_cli_nodes_and_sharded_test() {
         .unwrap();
     assert!(conn.status.success(), "stderr={}", String::from_utf8_lossy(&conn.stderr));
 
-    // 2. `spock cloud nodes --json` returns both peers with spock_version.
+    // 2. `spock cloud status --json` returns both peers with spock_version.
     let nodes = std::process::Command::new(spock_bin())
         .env("SPOCK_CLOUD_CONFIG", &cfg_path)
-        .args(["cloud", "nodes", "--json"])
+        .args(["cloud", "status", "--json"])
         .output()
         .unwrap();
     assert!(nodes.status.success(), "stderr={}", String::from_utf8_lossy(&nodes.stderr));

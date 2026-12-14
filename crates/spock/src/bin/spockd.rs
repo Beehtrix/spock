@@ -134,7 +134,7 @@ fn main() -> ExitCode {
                     env!("CARGO_PKG_VERSION"),
                 );
                 eprintln!(
-                    "  join from another machine: spock cloud join {} --token {}",
+                    "  connect from another machine: spock cloud connect {} --token {}",
                     handle.advertise_url(),
                     handle.token()
                 );

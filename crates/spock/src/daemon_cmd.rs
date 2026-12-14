@@ -98,14 +98,16 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                     })
                 );
             } else {
-                println!(
-                    "spockd {} running (pid {}, socket {})",
-                    ping.version,
-                    ping.pid,
-                    socket.display()
-                );
+                let term = crate::ui::Term::stdout();
+                term.check_line(&format!(
+                    "{} {} {}",
+                    term.bold("spockd"),
+                    term.cyan(&format!("v{}", ping.version)),
+                    term.dim(&format!("(pid {})", ping.pid)),
+                ));
+                term.kv("socket", &socket.display().to_string());
                 for w in watched {
-                    println!("  watching {} ({} model(s) pre-warmed)", w.path, w.prewarmed);
+                    term.kv("watching", &format!("{} ({} pre-warmed)", w.path, w.prewarmed));
                 }
             }
             ExitCode::SUCCESS
@@ -132,7 +134,8 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                     json!({ "status": "stopped", "socket": socket.display().to_string() })
                 );
             } else {
-                println!("spockd stopped ({})", socket.display());
+                let term = crate::ui::Term::stdout();
+                term.check_line(&format!("spockd stopped {}", term.dim(&format!("({})", socket.display()))));
             }
             ExitCode::SUCCESS
         }
@@ -161,20 +164,24 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&info).expect("status JSON"));
             } else {
+                let term = crate::ui::Term::stdout();
                 println!(
-                    "spockd {}  pid={}  uptime={}ms  requests={}  prewarmed={}",
-                    info.version,
-                    info.pid,
-                    info.uptime_ms,
-                    info.requests_served,
-                    info.prewarmed_count
+                    "{} {}  {}",
+                    term.ok_badge(&term.bold("spockd")),
+                    term.cyan(&format!("v{}", info.version)),
+                    term.dim(&format!("pid {} · up {}ms", info.pid, info.uptime_ms)),
                 );
-                println!("  socket: {}", info.socket);
-                println!(
-                    "  cache: {} warm model(s), {} watched dir(s), {} active session(s)",
-                    info.cached_models.len(),
-                    info.watched_dirs.len(),
-                    info.active_sessions
+                term.kv("socket", &info.socket);
+                term.kv(
+                    "stats",
+                    &format!(
+                        "{} requests · {} pre-warmed · {} cached · {} watched · {} sessions",
+                        info.requests_served,
+                        info.prewarmed_count,
+                        info.cached_models.len(),
+                        info.watched_dirs.len(),
+                        info.active_sessions,
+                    ),
                 );
                 for m in &info.cached_models {
                     println!(
