@@ -26,7 +26,6 @@
   --spock-teal-deep: #0f5a67;
   --spock-teal-soft: #e2f2f5;
   --spock-accent: #c85818;
-  --spock-accent-soft: #faeae0;
   --spock-term-bg: #0c242c;
   --spock-term-head: #091c23;
   --spock-term-border: #1b3a44;
@@ -40,7 +39,6 @@
   --spock-code-ink: #e4f1f3;
   --font-display: "Bricolage", ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
 
-  /* Align Kumo semantic tokens to Spock's brand identity */
   --color-kumo-brand: #167282;
   --color-kumo-canvas: #f6f9fa;
   --color-kumo-base: #ffffff;
@@ -66,7 +64,6 @@
   --spock-teal-deep: #6fd0de;
   --spock-teal-soft: #12333b;
   --spock-accent: #f39962;
-  --spock-accent-soft: #2e1e16;
   --spock-term-bg: #08181e;
   --spock-term-head: #061318;
   --spock-term-border: #162e36;
@@ -106,6 +103,30 @@
   .font-display {
     font-family: var(--font-display);
   }
+}
+
+/* Exact wordmark + logo mark from spock.leostera.dev */
+.spock-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--spock-ink);
+  line-height: 1;
+}
+
+.spock-mark {
+  display: block;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+}
+
+[data-mode="dark"] .spock-mark {
+  filter: brightness(1.6) saturate(1.05);
 }
 
 .spock-term {
