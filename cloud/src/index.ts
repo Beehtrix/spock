@@ -610,7 +610,8 @@ export class CampaignAgent extends DurableObject<Env> {
     }
     if (request.method === "GET" && url.pathname === "/logs") {
       const limit = Math.min(400, Math.max(1, Number(url.searchParams.get("limit") ?? "150") || 150));
-      const logs = await this.core.getLogs(limit);
+      const afterSeq = Math.max(0, Number(url.searchParams.get("after_seq") ?? "0") || 0);
+      const logs = await this.core.getLogs(limit, afterSeq);
       return Response.json({ logs });
     }
     return Response.json({ error: "not found" }, { status: 404 });
@@ -2172,10 +2173,15 @@ async function getCampaignLogsService(
   env: Env,
   campaignId: string,
   limit = 150,
+  afterSeq = 0,
 ): Promise<{ logs: CampaignLogEntry[] }> {
   if (!env.CAMPAIGN_AGENT) return { logs: [] };
+  const qs = new URLSearchParams({
+    limit: String(Math.min(400, Math.max(1, limit))),
+  });
+  if (afterSeq > 0) qs.set("after_seq", String(Math.floor(afterSeq)));
   const res = await env.CAMPAIGN_AGENT.getByName(campaignId).fetch(
-    `http://campaign/logs?limit=${Math.min(400, Math.max(1, limit))}`,
+    `http://campaign/logs?${qs.toString()}`,
   );
   if (!res.ok) return { logs: [] };
   return (await res.json()) as { logs: CampaignLogEntry[] };
@@ -2265,7 +2271,8 @@ async function handleGetCampaignStatus(c: AppContext) {
 async function handleGetCampaignLogs(c: AppContext) {
   const id = c.req.param("id") ?? "";
   const limit = Math.min(400, Math.max(1, Number(c.req.query("limit") ?? "150") || 150));
-  const out = await getCampaignLogsService(c.env, id, limit);
+  const afterSeq = Math.max(0, Number(c.req.query("after_seq") ?? "0") || 0);
+  const out = await getCampaignLogsService(c.env, id, limit, afterSeq);
   return c.json(out);
 }
 
@@ -2503,7 +2510,7 @@ app.all("/mcp", async (c) => {
     controlCampaign: (id, action, reason) =>
       controlCampaignService(c.env, storage, publish, id, action, reason),
     getCampaignStatus: (id) => getCampaignStatusService(c.env, storage, id),
-    getCampaignLogs: (id, limit) => getCampaignLogsService(c.env, id, limit),
+    getCampaignLogs: (id, limit, afterSeq) => getCampaignLogsService(c.env, id, limit, afterSeq),
     runInlineCommand: async (kind, input) => {
       const reqBody =
         kind === "check"

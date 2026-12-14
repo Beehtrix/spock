@@ -88,6 +88,7 @@ export interface McpHandlerDeps {
   readonly getCampaignLogs?: (
     campaignId: string,
     limit?: number,
+    afterSeq?: number,
   ) => Promise<Record<string, unknown>>;
 }
 
@@ -292,6 +293,7 @@ export const MCP_TOOLS = [
       properties: {
         campaign_id: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 400, default: 100 },
+        after_seq: { type: "integer", minimum: 0, default: 0 },
       },
       required: ["campaign_id"],
       additionalProperties: false,
@@ -692,7 +694,8 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
         if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
         const limit = Math.min(400, Math.max(1, Number(args.limit ?? 100) || 100));
-        const out = await deps.getCampaignLogs(campaignId, limit);
+        const afterSeq = Math.max(0, Number(args.after_seq ?? 0) || 0);
+        const out = await deps.getCampaignLogs(campaignId, limit, afterSeq);
         return rpcOk(id, toolText(out));
       }
 

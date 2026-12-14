@@ -2234,5 +2234,71 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
     for (const msg of seenInputs[1].messages) {
       assert.equal(typeof msg.content, "string", `message role=${msg.role} must have string content, not null`);
     }
+
+    // 4. Verify after_seq pagination on getLogs()
+    const allLogs = await core.getLogs(100, 0);
+    assert.ok(allLogs.length >= 3);
+    const tail = await core.getLogs(100, allLogs[1].seq);
+    assert.ok(tail.every((l) => l.seq > allLogs[1].seq));
+    assert.equal(tail.length, allLogs.length - 2);
+  });
+
+  it("injects Phase-2 DST nudge on iter 5 when only read_file has been called", async () => {
+    const { CampaignAgentCore } = await import("../src/campaign_agent.ts");
+    const store = makeAgentStorage();
+    const seenInputs = [];
+    let iter = 0;
+    const ai = {
+      async run(_model, input) {
+        seenInputs.push(structuredClone(input));
+        iter++;
+        if (iter <= 4) {
+          return {
+            choices: [{
+              message: {
+                content: "",
+                tool_calls: [{ id: `c_${iter}`, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: `src/mod${iter}.py` }) } }],
+              },
+            }],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          };
+        }
+        return {
+          choices: [{
+            message: {
+              content: "",
+              tool_calls: [{ id: `c_${iter}`, type: "function", function: { name: "finish_campaign", arguments: JSON.stringify({ summary: "done" }) } }],
+            },
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        };
+      },
+    };
+    const core = new CampaignAgentCore(
+      store,
+      ai,
+      {
+        explore: async () => ({ ok: true, content: "x = 1" }),
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({ findingId: "f", verified: false, status: "rejected", verifierLogTail: "" }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => 1_700_000_000_000,
+    );
+    await core.start({
+      campaignId: "camp-nudge",
+      repo: "demo/repo",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "python",
+      repoArtifactHash: "f".repeat(64),
+      budgetUsd: 1.0,
+      durationMs: 600_000,
+    });
+    for (let i = 0; i < 5; i++) await core.step();
+    const iter5LastMsg = seenInputs[4].messages[seenInputs[4].messages.length - 1];
+    assert.equal(iter5LastMsg.role, "user");
+    assert.match(iter5LastMsg.content, /PHASE 2 REQUIRED/);
+    assert.match(iter5LastMsg.content, /src\/mod1\.py/);
   });
 });

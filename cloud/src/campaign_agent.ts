@@ -520,6 +520,12 @@ export const CAMPAIGN_TOOLS = [
   },
 ] as const;
 
+export interface CampaignWorkingMemory {
+  readonly filesRead: string[];
+  readonly probesRun: number;
+  readonly commandsRun: string[];
+}
+
 export function buildCampaignSystemPrompt(state: CampaignAgentState): string {
   return [
     `You are Spock's autonomous deterministic bug-hunting agent auditing \`${state.repo}\` at pinned commit \`${state.baseSha}\` (${state.ecosystem}).`,
@@ -530,18 +536,23 @@ export function buildCampaignSystemPrompt(state: CampaignAgentState): string {
     ``,
     `AIRGAPPED SANDBOX ENVIRONMENT (NO INTERNET):`,
     `- The sandbox has ZERO internet access. NEVER run \`pip install\`, \`ensurepip\`, \`cargo fetch\`, \`go get\`, or \`npm install\`.`,
-    `- For Python repos (including \`src/\` layout), run tests directly via \`PYTHONPATH=src:. python3 -m pytest\` or \`PYTHONPATH=src:. python3 -m unittest\`.`,
+    `- For Python repos (including \`src/\` layout), run tests and probes directly via \`PYTHONPATH=src:. python3 -m pytest\` or \`PYTHONPATH=src:. python3 -c '...'\`.`,
     `- For Rust/Go/Ruby, run \`cargo test --offline\`, \`go test ./...\`, or \`ruby -Ilib ...\`.`,
     ``,
-    `METHODOLOGY (proven 2-commit mechanical verification):`,
-    `1. Explore stateful core modules first (parsers, protocol state machines, codecs, caches, queues, concurrency/recovery logic) via \`list_files\`, \`grep_repo\`, and \`read_file\`. ALWAYS read the core implementation files before running broad commands or concluding.`,
-    `2. Run existing tests with \`run_sandbox_cmd\` (using \`PYTHONPATH=src:.\` for Python) to verify the exact test invocation.`,
-    `3. Model subtle state transitions with \`run_spock_check\` or write targeted deterministic property/boundary/fuzz probes via \`run_sandbox_cmd\` (start small, then scale edge cases & fault axes: boundary inputs, state reordering, invalid sequences, error recovery, TTL/clock jumps, eviction invariants).`,
-    `4. When you find a GENUINE bug (crash, spec/RFC violation, state corruption, security/smuggling vector, silent wrong answer — NOT a test artifact or invalid internal private API misuse):`,
-    `   - Craft Commit 1 (\`repro_patch\`): ONLY test files, ZERO Spock imports/mentions, standalone native test that FAILS on base.`,
-    `   - Craft Commit 2 (\`fix_patch\`): minimal surgical fix touching ONLY non-test files, disjoint from Commit 1.`,
-    `   - Call \`submit_finding\` with both patches, \`repro_cmd\` (include \`PYTHONPATH=src:.\` if needed), and upstream \`suite_cmd\`. VerifierSandbox will mechanically verify Gate 1 (FAIL) -> Gate 2 (PASS) -> Gate 3 (suite PASS) and publish the 3-commit repo to Cloudflare Artifacts.`,
-    `5. Never fabricate bugs, and NEVER call \`finish_campaign\` before reading core implementation files and testing concrete edge cases.`,
+    `PHASE BUDGET & METHODOLOGY (strict — do NOT loop reading files):`,
+    `- **Phase 1 — Orient (iters 1–4 max):**`,
+    `  1. Call \`list_files\` once, read ONLY the core stateful source modules (parsers, state machines, caches, codecs, queues, concurrency/recovery). NEVER read \`CHANGELOG*\`, \`LICENSE*\`, \`README*\`, or \`docs/*\`.`,
+    `  2. Run the existing test suite once via \`run_sandbox_cmd\` to confirm the exact test command.`,
+    `- **Phase 2 — Active DST & Differential Fuzzing (MUST start by iter 5):**`,
+    `  3. Write and run randomized multi-seed deterministic simulation / differential oracle / boundary-input probes via \`run_sandbox_cmd\` (e.g. \`PYTHONPATH=src:. python3 -c "..."\` comparing stateful behavior against a reference model across 200+ random seeds: virtual clock jumps, boundary capacities/sizes, eviction/TTL invariants, invalid sequences, error recovery, re-entrant callbacks/mutations, serialization roundtrips) AND/OR model state transitions with \`run_spock_check\`.`,
+    `  4. Do NOT re-read files you already read. Spend >=60% of iterations actively executing probes and testing hypotheses!`,
+    `- **Phase 3 — Minimize & Submit (immediately on any real divergence):**`,
+    `  5. When a probe reveals a GENUINE bug (crash, spec/RFC violation, state corruption, security/smuggling vector, silent wrong answer — NOT a test artifact or private API misuse):`,
+    `     - Minimize to a crisp standalone failing test.`,
+    `     - Craft Commit 1 (\`repro_patch\`): ONLY test files, ZERO Spock imports/mentions, FAILS on base.`,
+    `     - Craft Commit 2 (\`fix_patch\`): minimal surgical fix touching ONLY non-test files, disjoint from Commit 1.`,
+    `     - Call \`submit_finding\` with both patches, \`repro_cmd\` (include \`PYTHONPATH=src:.\` if needed), and upstream \`suite_cmd\`. VerifierSandbox mechanically verifies Gate 1 (FAIL) -> Gate 2 (PASS) -> Gate 3 (suite PASS) and publishes the 3-commit repo to Cloudflare Artifacts.`,
+    `  6. Never fabricate bugs, and NEVER call \`finish_campaign\` before running concrete multi-seed DST/property probes.`,
     ...(state.notes ? [``, `CAMPAIGN FOCUS NOTES: ${state.notes}`] : []),
   ].join("\n");
 }
@@ -628,24 +639,64 @@ export function normalizeAiResponse(raw: unknown): NormalizedLlmTurn {
   return { content, toolCalls, inputTokens, outputTokens };
 }
 
-function compactMessages(messages: CampaignAgentMessage[]): CampaignAgentMessage[] {
-  if (messages.length <= MAX_HISTORY_MESSAGES) return messages;
+function compactMessages(
+  messages: CampaignAgentMessage[],
+  memory?: CampaignWorkingMemory | null,
+): CampaignAgentMessage[] {
+  // First shrink old tool outputs (outside the 10 most recent messages) so context stays compact
+  // without dropping the tool-call structure prematurely.
+  const recentWindowStart = Math.max(2, messages.length - 10);
+  const shrunken = messages.map((m, idx) => {
+    if (idx < recentWindowStart && m.role === "tool" && typeof m.content === "string" && m.content.length > 320) {
+      return {
+        ...m,
+        content: `${m.content.slice(0, 280)}… [truncated older tool output]`,
+      };
+    }
+    return m;
+  });
+
+  if (shrunken.length <= MAX_HISTORY_MESSAGES) return shrunken;
   // Always keep system prompt (0), initial user task (1), and the most recent tail.
-  const head = messages.slice(0, 2);
-  let tailStart = messages.length - (MAX_HISTORY_MESSAGES - 3);
+  const head = shrunken.slice(0, 2);
+  let tailStart = shrunken.length - (MAX_HISTORY_MESSAGES - 3);
   // Don't orphan a `tool` message without its preceding `assistant` tool_call message.
-  while (tailStart < messages.length && messages[tailStart]?.role === "tool") {
+  while (tailStart < shrunken.length && shrunken[tailStart]?.role === "tool") {
     tailStart++;
   }
   const dropped = tailStart - 2;
+  const memParts: string[] = [];
+  if (memory && memory.filesRead.length > 0) {
+    memParts.push(`Already read (${memory.filesRead.length}, DO NOT re-read): ${memory.filesRead.slice(-24).join(", ")}`);
+  }
+  if (memory) {
+    memParts.push(`DST/property probes executed so far: ${memory.probesRun}`);
+  }
+  if (memory && memory.commandsRun.length > 0) {
+    memParts.push(`Recent commands: ${memory.commandsRun.slice(-6).join(" ; ")}`);
+  }
   return [
     ...head,
     {
       role: "user",
-      content: `[Context compacted: ${dropped} earlier exploration turns omitted. Continue hunting based on what you know and avoid repeating already-verified findings.]`,
+      content: [
+        `[WORKING MEMORY — ${dropped} earlier turns compacted]`,
+        ...memParts,
+        `Continue actively running DST/differential probes and avoid re-reading files listed above.`,
+      ].join("\n"),
     },
-    ...messages.slice(tailStart),
+    ...shrunken.slice(tailStart),
   ];
+}
+
+function isDstProbeCommand(cmd: string): boolean {
+  const c = cmd.trim();
+  // Counting python -c / ruby -e / node -e / standalone probe scripts or fuzzers as active probes
+  // (excluding plain `pytest`/`unittest`/`ls`/`sed`/`cat`/`grep` exploration).
+  if (/\b(python3?|py)\b[^\n]*\s-c\s/.test(c)) return true;
+  if (/\b(ruby|node|perl)\b[^\n]*\s-e\s/.test(c)) return true;
+  if (/\b(fuzz|dst|probe|oracle|seed|hypothesis|spock)\b/i.test(c)) return true;
+  return false;
 }
 
 export class CampaignAgentCore {
@@ -670,9 +721,11 @@ export class CampaignAgentCore {
     return (await this.storage.get<CampaignAgentState>("state")) ?? null;
   }
 
-  async getLogs(limit = 200): Promise<CampaignLogEntry[]> {
+  async getLogs(limit = 200, afterSeq = 0): Promise<CampaignLogEntry[]> {
     const logs = (await this.storage.get<CampaignLogEntry[]>("logs")) ?? [];
-    return logs.slice(-Math.min(MAX_STORED_LOGS, Math.max(1, limit)));
+    const filtered = afterSeq > 0 ? logs.filter((entry) => entry.seq > afterSeq) : logs;
+    const clamped = Math.min(MAX_STORED_LOGS, Math.max(1, limit));
+    return afterSeq > 0 ? filtered.slice(0, clamped) : filtered.slice(-clamped);
   }
 
   private async appendLog(
@@ -753,6 +806,11 @@ export class CampaignAgentCore {
     ];
     await this.storage.put("messages", initialMessages);
     await this.storage.put("logs", []);
+    await this.storage.put("memory", {
+      filesRead: [],
+      probesRun: 0,
+      commandsRun: [],
+    } satisfies CampaignWorkingMemory);
     const limitDesc = [
       state.budgetUsd !== null ? `budget=$${state.budgetUsd.toFixed(2)}` : null,
       state.maxTokensTotal !== null ? `max_tokens_total=${state.maxTokensTotal.toLocaleString()}` : null,
@@ -864,14 +922,34 @@ export class CampaignAgentCore {
       return this.saveState(state);
     }
 
+    const memory: CampaignWorkingMemory = (await this.storage.get<CampaignWorkingMemory>(
+      "memory",
+    )) ?? { filesRead: [], probesRun: 0, commandsRun: [] };
     const messages = compactMessages(
       (await this.storage.get<CampaignAgentMessage[]>("messages")) ?? [],
+      memory,
     );
+    // If the model spent >=4 iterations only reading files with zero DST probes yet, inject a phase-2 nudge.
+    const callMessages: CampaignAgentMessage[] =
+      state.iteration >= 4 &&
+      memory.probesRun === 0 &&
+      messages[messages.length - 1]?.role !== "user"
+        ? [
+            ...messages,
+            {
+              role: "user",
+              content:
+                `[PHASE 2 REQUIRED · iter ${state.iteration + 1}/${state.maxIterations}] ` +
+                `You have read ${memory.filesRead.length} file(s) (${memory.filesRead.slice(-8).join(", ") || "none"}) and executed 0 DST/property probes. ` +
+                `STOP reading files now. Immediately run a multi-seed randomized differential/invariant test script via \`run_sandbox_cmd\` (e.g. \`PYTHONPATH=src:. python3 -c "..."\`) or \`run_spock_check\` targeting subtle edge cases and state transitions.`,
+            },
+          ]
+        : messages;
 
     // 2. Invoke model via Cloudflare AI binding + AI Gateway (zero env vars).
     let turn: NormalizedLlmTurn;
     try {
-      const sanitizedMessages = messages.map((m) => ({
+      const sanitizedMessages = callMessages.map((m) => ({
         ...m,
         content: typeof m.content === "string" ? m.content : "",
       }));
@@ -959,7 +1037,7 @@ export class CampaignAgentCore {
         content:
           "Use your tools to continue inspecting code, running tests, submitting verified findings, or call finish_campaign if you are done.",
       });
-      await this.storage.put("messages", compactMessages(nextMessages));
+      await this.storage.put("messages", compactMessages(nextMessages, memory));
       await this.saveState(state);
       await this.storage.setAlarm(this.now() + STEP_ALARM_DELAY_MS);
       return state;
@@ -967,6 +1045,9 @@ export class CampaignAgentCore {
 
     // 3. Execute each requested tool call (all strictly sandboxed, zero push/PR authority).
     let finishedSummary: string | null = null;
+    const filesRead = [...memory.filesRead];
+    const commandsRun = [...memory.commandsRun];
+    let probesRun = memory.probesRun;
     for (const tc of turn.toolCalls) {
       let args: Record<string, unknown> = {};
       try {
@@ -998,16 +1079,20 @@ export class CampaignAgentCore {
             max_entries: typeof args.max_entries === "number" ? args.max_entries : undefined,
           });
         } else if (tc.name === "read_file") {
+          const readPath = String(args.path ?? "").trim();
+          if (readPath && !filesRead.includes(readPath)) {
+            filesRead.push(readPath);
+          }
           await this.appendLog(
             state.campaignId,
             "tool",
-            `read_file(${String(args.path ?? "")}:${args.start_line ?? 1}-${args.end_line ?? ""})`,
+            `read_file(${readPath}:${args.start_line ?? 1}-${args.end_line ?? ""})`,
           );
           toolResult = await this.tools.explore({
             repoArtifactHash: state.repoArtifactHash,
             vendorArtifactHash: state.vendorArtifactHash,
             action: "read_file",
-            path: String(args.path ?? ""),
+            path: readPath,
             start_line: typeof args.start_line === "number" ? args.start_line : undefined,
             end_line: typeof args.end_line === "number" ? args.end_line : undefined,
           });
@@ -1026,19 +1111,25 @@ export class CampaignAgentCore {
             max_matches: typeof args.max_matches === "number" ? args.max_matches : undefined,
           });
         } else if (tc.name === "run_sandbox_cmd") {
+          const cmdStr = String(args.cmd ?? "");
+          if (cmdStr.trim()) {
+            commandsRun.push(cmdStr.trim().slice(0, 90));
+            if (isDstProbeCommand(cmdStr)) probesRun += 1;
+          }
           await this.appendLog(
             state.campaignId,
             "tool",
-            `run_sandbox_cmd: ${String(args.cmd ?? "").slice(0, 140)}`,
+            `run_sandbox_cmd: ${cmdStr.slice(0, 140)}`,
           );
           toolResult = await this.tools.explore({
             repoArtifactHash: state.repoArtifactHash,
             vendorArtifactHash: state.vendorArtifactHash,
             action: "run_cmd",
-            cmd: String(args.cmd ?? ""),
+            cmd: cmdStr,
             timeout_sec: typeof args.timeout_sec === "number" ? args.timeout_sec : undefined,
           });
         } else if (tc.name === "run_spock_check") {
+          probesRun += 1;
           await this.appendLog(
             state.campaignId,
             "tool",
@@ -1118,7 +1209,13 @@ export class CampaignAgentCore {
       });
     }
 
-    await this.storage.put("messages", compactMessages(nextMessages));
+    const nextMemory: CampaignWorkingMemory = {
+      filesRead: filesRead.slice(-64),
+      probesRun,
+      commandsRun: commandsRun.slice(-24),
+    };
+    await this.storage.put("memory", nextMemory);
+    await this.storage.put("messages", compactMessages(nextMessages, nextMemory));
 
     if (finishedSummary !== null) {
       await this.storage.deleteAlarm();
