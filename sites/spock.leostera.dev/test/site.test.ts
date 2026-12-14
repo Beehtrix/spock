@@ -290,6 +290,26 @@ describe('spock.leostera.dev worker', () => {
     expect(handle(new Request('https://spock.leostera.dev/benchmarks', { method: 'POST' }))?.status).toBe(405);
   });
 
+  test('serves /bughunt and /bughunt/:id with strict CSP and strictly public OSS bugs only', async () => {
+    const res = handle(new Request('https://spock.leostera.dev/bughunt'));
+    expect(res?.status).toBe(200);
+    expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
+    const html = await res!.text();
+    expect(html).toContain('<h1 id="bughunt-title">');
+    expect(html).toContain('bugs found &amp; fixed');
+    expect(html).toContain('etcd-io/raft');
+    expect(html).toContain('https://github.com/spock-lang/');
+    expect(html).not.toContain('cfdata.org');
+    expect(html).not.toContain('edgeworker');
+    const deep = handle(
+      new Request('https://spock.leostera.dev/bughunt/etcd-io-raft--readonly-lease-stale-during-transfer-and-removal'),
+    );
+    expect(deep?.status).toBe(200);
+    expect(await deep!.text()).toContain('aria-expanded="true"');
+    expect(handle(new Request('https://spock.leostera.dev/bughunt/'))?.status).toBe(301);
+    expect(handle(new Request('https://spock.leostera.dev/bughunt', { method: 'POST' }))?.status).toBe(405);
+  });
+
   test('serves /compare index and deep comparison pages (/compare/tla, /compare/quint, /compare/lemmascript)', async () => {
     for (const [route, needle] of [
       ['/compare', 'Compare Spock'],
