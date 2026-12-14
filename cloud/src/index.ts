@@ -313,6 +313,9 @@ export class VerifierSandbox extends DurableObject<Env> {
     const prevImage = await this.ctx.storage.get<string>("verifierImage").catch(() => undefined);
     if (container.running && prevImage !== image) {
       await container.destroy().catch(() => undefined);
+      for (let i = 0; i < 25 && container.running; i++) {
+        await scheduler.wait(200);
+      }
       this.syncedHashes.clear();
     }
     if (!container.running) {
