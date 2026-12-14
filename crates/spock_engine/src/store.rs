@@ -99,15 +99,15 @@ pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
 /// Per-writer direct-mapped L1 cache for small (len <= 6) compound values (records, messages,
 /// tuples, short sets/seqs/maps): 256 * 64B = 16 KiB (one cache line per entry), avoiding
 /// global `Store` table probes, atomics, and `Store::entry` pointer chasing on hits.
-const SMALL_L1_SIZE: usize = 256;
+const SMALL_L1_SIZE: usize = 1024;
 const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
 const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
-const SMALL_L1_MAX_LEN: usize = 6;
+const SMALL_L1_MAX_LEN: usize = 4;
 
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
+#[repr(C)]
 struct SmallL1 {
-    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (1..=7).
+    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (2..=5).
     /// Zero means empty (valid entries are always non-zero).
     meta: u64,
     word: Word,
@@ -300,6 +300,7 @@ impl Store {
             offset,
             next_chunk,
             single_thread,
+            empty_words: [Word::ABSENT; 10],
             small_l1: Box::new([SmallL1::EMPTY; SMALL_L1_SIZE]),
         }
     }
@@ -503,7 +504,9 @@ pub struct StoreWriter<'s> {
     next_chunk: usize,
     /// Cached copy of `store.single_thread` at writer creation.
     single_thread: bool,
-    /// Tiny 8 KiB per-writer cache for `words.len() <= 2` values (zero atomics on hits).
+    /// Per-writer cache of empty compound values (`words.is_empty()`), indexed by `Kind`.
+    empty_words: [Word; 10],
+    /// Per-writer 48 KiB direct-mapped L1 cache for `1 <= words.len() <= 4` values.
     small_l1: Box<[SmallL1; SMALL_L1_SIZE]>,
 }
 
@@ -552,21 +555,43 @@ impl<'s> StoreWriter<'s> {
     /// The word of the value `kind` and `words` make, stored once.
     #[inline]
     pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
-        let hash = entry_hash(kind, words);
         let len = words.len();
+        if len == 0 {
+            let cached = self.empty_words[kind as usize];
+            if cached != Word::ABSENT {
+                return cached;
+            }
+            let hash = entry_hash(kind, words);
+            let word = if self.single_thread {
+                self.intern_single(kind, words, hash)
+            } else {
+                self.intern_shared(kind, words, hash)
+            };
+            self.empty_words[kind as usize] = word;
+            return word;
+        }
+        let hash = entry_hash(kind, words);
         if len <= SMALL_L1_MAX_LEN {
             let idx = (hash as usize) & SMALL_L1_MASK;
             let meta = small_l1_meta(kind, len, hash);
             let cached = &self.small_l1[idx];
             if cached.meta == meta {
-                let mut matched = true;
-                for i in 0..len {
-                    if cached.w[i] != words[i] {
-                        matched = false;
-                        break;
+                let hit = match len {
+                    1 => cached.w[0] == words[0],
+                    2 => cached.w[0] == words[0] && cached.w[1] == words[1],
+                    3 => {
+                        cached.w[0] == words[0]
+                            && cached.w[1] == words[1]
+                            && cached.w[2] == words[2]
                     }
-                }
-                if matched {
+                    _ => {
+                        cached.w[0] == words[0]
+                            && cached.w[1] == words[1]
+                            && cached.w[2] == words[2]
+                            && cached.w[3] == words[3]
+                    }
+                };
+                if hit {
                     return cached.word;
                 }
             }
@@ -578,7 +603,7 @@ impl<'s> StoreWriter<'s> {
             let slot = &mut self.small_l1[idx];
             slot.meta = meta;
             slot.word = word;
-            slot.w[..len].copy_from_slice(&words[..len]);
+            slot.w[..len].copy_from_slice(words);
             return word;
         }
         if self.single_thread {

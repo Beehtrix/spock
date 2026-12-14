@@ -303,6 +303,34 @@ impl<'s> Heap<'s> {
             }
             return;
         }
+        if len == 3 {
+            let (mut a, mut b, mut c) = (elements[0], elements[1], elements[2]);
+            if cmp(store, a, b) == Ordering::Greater {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if cmp(store, b, c) == Ordering::Greater {
+                std::mem::swap(&mut b, &mut c);
+                if cmp(store, a, b) == Ordering::Greater {
+                    std::mem::swap(&mut a, &mut b);
+                }
+            }
+            elements[0] = a;
+            if a == b {
+                if b == c {
+                    elements.truncate(1);
+                } else {
+                    elements[1] = c;
+                    elements.truncate(2);
+                }
+            } else if b == c {
+                elements[1] = b;
+                elements.truncate(2);
+            } else {
+                elements[1] = b;
+                elements[2] = c;
+            }
+            return;
+        }
         elements.sort_unstable_by(|a, b| cmp(store, *a, *b));
         elements.dedup();
     }
@@ -896,6 +924,14 @@ impl<'s> Heap<'s> {
         };
         let store = self.store;
         let words = store.words(m);
+        let n = words.len();
+        if n <= 16 {
+            let mut buf = [Word::FALSE; 16];
+            let p = 2 * i;
+            buf[..p].copy_from_slice(&words[..p]);
+            buf[p..n - 2].copy_from_slice(&words[p + 2..]);
+            return self.writer.intern(Kind::Map, &buf[..n - 2]);
+        }
         let mut out = self.take_scratch();
         out.extend_from_slice(&words[..2 * i]);
         out.extend_from_slice(&words[2 * i + 2..]);
@@ -933,6 +969,13 @@ impl<'s> Heap<'s> {
         let words = self.store.words(s);
         if words[at] == v {
             return Ok(s);
+        }
+        let n = words.len();
+        if n <= 16 {
+            let mut buf = [Word::FALSE; 16];
+            buf[..n].copy_from_slice(words);
+            buf[at] = v;
+            return Ok(self.writer.intern(Kind::Seq, &buf[..n]));
         }
         let mut out = self.take_scratch();
         out.extend_from_slice(words);

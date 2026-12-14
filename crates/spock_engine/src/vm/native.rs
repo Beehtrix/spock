@@ -1014,6 +1014,27 @@ impl Gen<'_, '_> {
                 let w = self.bool_word(c);
                 self.set(dst, w);
             }
+            Inst::Op1 { op: Op1::Neg, dst, a } => {
+                let v = self.reg(a);
+                let (fast, slow, done) =
+                    (self.b.create_block(), self.b.create_block(), self.join());
+                let is_sm = self.is_small(v);
+                self.b.ins().brif(is_sm, fast, &[], slow, &[]);
+                self.b.switch_to_block(fast);
+                let n = self.small(v);
+                let neg = self.b.ins().ineg(n);
+                let back = self.small(neg);
+                let fits = self.b.ins().icmp(IntCC::Equal, back, neg);
+                let ok = self.b.create_block();
+                self.b.ins().brif(fits, ok, &[], slow, &[]);
+                self.b.switch_to_block(ok);
+                let w = self.small_word(neg);
+                self.give(done, w);
+                self.b.switch_to_block(slow);
+                self.fallible(H::Op1, &[Op1::Neg as i64, r(dst), r(a), at]);
+                self.give_back(done, dst);
+                self.joined(done, dst);
+            }
             Inst::Op1 { op: Op1::Len, dst, a } => {
                 // The length in the entry's header: a set's or a sequence's elements, or a
                 // map's words, two for each key.
@@ -1105,7 +1126,16 @@ impl Gen<'_, '_> {
                 self.set(dst, w);
             }
             Inst::Op2 {
-                op: op @ (Op2::Lt | Op2::Le | Op2::Gt | Op2::Ge | Op2::Add | Op2::Sub | Op2::Mul),
+                op:
+                    op @ (Op2::Lt
+                    | Op2::Le
+                    | Op2::Gt
+                    | Op2::Ge
+                    | Op2::Add
+                    | Op2::Sub
+                    | Op2::Mul
+                    | Op2::Div
+                    | Op2::Rem),
                 dst,
                 a,
                 b,
@@ -1575,9 +1605,32 @@ impl Gen<'_, '_> {
                 let store = self.b.create_block();
                 self.b.ins().brif(ok, store, &[], slow, &[]);
                 self.b.switch_to_block(store);
-                let payload = self.b.ins().band_imm_u(n, ((1u64 << 56) - 1) as i64);
-                let w = self.b.ins().bor_imm_u(payload, (crate::word::Tag::Int as i64) << 56);
+                let w = self.small_word(n);
                 self.give(done, w);
+            }
+            None if op == Op2::Div || op == Op2::Rem => {
+                let nz = self.b.ins().icmp_imm_s(IntCC::NotEqual, ny, 0);
+                let do_div = self.b.create_block();
+                self.b.ins().brif(nz, do_div, &[], slow, &[]);
+                self.b.switch_to_block(do_div);
+                let n = if op == Op2::Div {
+                    self.b.ins().sdiv(nx, ny)
+                } else {
+                    self.b.ins().srem(nx, ny)
+                };
+                if op == Op2::Div {
+                    // `-SMALL_MIN` (`-(-2^55) = 2^55`) overflows 56-bit signed payload when `ny == -1`.
+                    let back = self.small(n);
+                    let fits = self.b.ins().icmp(IntCC::Equal, back, n);
+                    let store = self.b.create_block();
+                    self.b.ins().brif(fits, store, &[], slow, &[]);
+                    self.b.switch_to_block(store);
+                    let w = self.small_word(n);
+                    self.give(done, w);
+                } else {
+                    let w = self.small_word(n);
+                    self.give(done, w);
+                }
             }
             None => {
                 let n = if op == Op2::Add {

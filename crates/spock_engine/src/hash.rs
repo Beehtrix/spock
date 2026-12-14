@@ -5,6 +5,7 @@
 const K0: u64 = 0xa076_1d64_78bd_642f;
 const K1: u64 = 0xe703_7ed1_a0b4_28db;
 const K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+const K3: u64 = 0x5899_65cc_7537_4cc3;
 
 #[inline(always)]
 fn fold(a: u64, b: u64) -> u64 {
@@ -70,7 +71,7 @@ fn mix(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
             let h = fold(at(0) ^ K1, at(1) ^ seed);
             fold(h ^ at(2), K2)
         }
-        _ => {
+        4..=7 => {
             let (mut a, mut b) = (seed, seed ^ K2);
             let mut i = 0;
             while i + 4 <= n {
@@ -79,6 +80,26 @@ fn mix(seed: u64, n: usize, at: impl Fn(usize) -> u64) -> u64 {
                 i += 4;
             }
             let mut h = fold(a ^ K0, b ^ K1);
+            while i + 2 <= n {
+                h = fold(at(i) ^ K1, at(i + 1) ^ h);
+                i += 2;
+            }
+            if i < n {
+                h = fold(h ^ at(i), K1);
+            }
+            h
+        }
+        _ => {
+            let (mut a, mut b, mut c, mut d) = (seed, seed ^ K1, seed ^ K2, seed ^ K3);
+            let mut i = 0;
+            while i + 8 <= n {
+                a = fold(at(i) ^ K1, at(i + 1) ^ a);
+                b = fold(at(i + 2) ^ K2, at(i + 3) ^ b);
+                c = fold(at(i + 4) ^ K3, at(i + 5) ^ c);
+                d = fold(at(i + 6) ^ K0, at(i + 7) ^ d);
+                i += 8;
+            }
+            let mut h = fold(fold(a ^ K0, b ^ K1), fold(c ^ K2, d ^ K3));
             while i + 2 <= n {
                 h = fold(at(i) ^ K1, at(i + 1) ^ h);
                 i += 2;
