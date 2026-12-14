@@ -31,6 +31,7 @@ import {
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FindingsTab } from "./FindingsTab.tsx";
+import { SpockEditor } from "./SpockEditor.tsx";
 import type {
   CloudEvent,
   FindingRecord,
@@ -1143,11 +1144,10 @@ export function App() {
             )}
 
             <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-              <textarea
+              <SpockEditor
                 value={playSource}
-                onChange={(e) => setPlaySource(e.target.value)}
-                spellCheck={false}
-                className="flex-1 min-h-[260px] lg:min-h-0 p-3 font-mono text-xs leading-[1.5] bg-[var(--spock-code-bg)] text-[var(--spock-code-ink)] focus:outline-none resize-none border-b lg:border-b-0 lg:border-r border-[var(--spock-term-border)]"
+                onChange={setPlaySource}
+                diagnostics={validation?.diagnostics ?? []}
               />
 
               <div className="w-full lg:w-[360px] xl:w-[400px] shrink-0 overflow-y-auto p-3 space-y-2.5 bg-[var(--spock-paper)]">

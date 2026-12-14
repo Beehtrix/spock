@@ -140,3 +140,40 @@
   border-color: var(--spock-term-border);
   color: var(--spock-term-dim);
 }
+
+/* Spock syntax highlighting (aligned with spock.leostera.dev) */
+.spock-paint {
+  color: var(--spock-code-ink);
+  tab-size: 4;
+}
+.spock-ta {
+  tab-size: 4;
+  -webkit-text-fill-color: transparent;
+}
+.spock-ta::selection {
+  background: rgba(123, 224, 240, 0.25);
+  -webkit-text-fill-color: transparent;
+}
+.spock-paint .sp-k {
+  color: #7be0f0;
+  font-weight: 600;
+}
+.spock-paint .sp-c {
+  color: #83a0a9;
+  font-style: italic;
+}
+.spock-paint .sp-t {
+  color: #f2c66d;
+}
+.spock-paint .sp-s {
+  color: #86e3ad;
+}
+.spock-paint .sp-n {
+  color: #f39962;
+}
+.spock-paint .sp-o {
+  color: #95cdd8;
+}
+.spock-paint .sp-err-line {
+  background: rgba(255, 118, 96, 0.16);
+}

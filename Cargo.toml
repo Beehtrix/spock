@@ -49,7 +49,7 @@ stacker = "0.1"
 tempfile = "3.27.0"
 toml = { version = "0.9.12", default-features = false, features = ["std", "serde", "parse"] }
 tracing = "0.1.44"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "platform-verifier"] }
 wasm-bindgen = "0.2.130"
 
 [profile.release]

@@ -540,6 +540,7 @@ fn run_cloudflared_login(origin: &str) -> Result<(), String> {
     let bin = cloudflared_bin();
     let status = Command::new(&bin)
         .args(["access", "login", origin])
+        .stdout(std::process::Stdio::null())
         .status()
         .map_err(|e| format!("failed to run `{bin} access login`: {e}"))?;
     if !status.success() {
@@ -1682,6 +1683,11 @@ impl CloudClient {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(600)))
             .http_status_as_error(false)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .build();
         Self {
             endpoint: cfg.endpoint.trim_end_matches('/').to_owned(),
