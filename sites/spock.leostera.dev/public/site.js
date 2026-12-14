@@ -622,6 +622,30 @@ for (const stage of document.querySelectorAll('[data-code-stage]')) {
   const root = document.querySelector('[data-benchmarks-root]');
   if (!root) return;
 
+  const tabs = [...root.querySelectorAll('button[data-bench-tab]')];
+  const panels = [...root.querySelectorAll('[data-bench-panel]')];
+  const activateTab = (tabName) => {
+    for (const tab of tabs) {
+      tab.setAttribute('aria-selected', String(tab.dataset.benchTab === tabName));
+    }
+    for (const panel of panels) {
+      panel.hidden = tabName !== 'all' && panel.dataset.benchPanel !== tabName;
+    }
+  };
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => activateTab(tab.dataset.benchTab || 'all'));
+    tab.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const idx = tabs.indexOf(tab);
+      const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+      if (next) {
+        next.focus();
+        activateTab(next.dataset.benchTab || 'all');
+      }
+    });
+  }
+
   const findDetail = (slug) => root.querySelector('tr.umatrix-detail-row[data-detail-for="' + slug + '"]');
 
   const toggle = (row) => {

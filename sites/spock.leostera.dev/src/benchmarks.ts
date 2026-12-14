@@ -214,7 +214,7 @@ function renderArenaTable(openSlug?: string): string {
     })}`;
   }).join('');
 
-  return `<section class="umatrix-section" id="arena">
+  return `<section class="umatrix-section" id="arena" data-bench-panel="arena">
     <div class="umatrix-wrap">
       <table class="umatrix-table">
         <thead>
@@ -289,16 +289,13 @@ function renderMatrixRow(row: CheckerMatrixRow, openSlug?: string): string {
 }
 
 function renderCheckerMatrix(openSlug?: string): string {
-  const body = [
-    ...MATRIX_GROUPS.map(
-      (g) => `<tr class="umatrix-group-row"><th colspan="7">${esc(g.title)}</th></tr>${g.rows.map((r) => renderMatrixRow(r, openSlug)).join('')}`,
-    ),
-    `<tr class="umatrix-group-row"><th colspan="7">Unbounded inductive proofs (spock prove · all N)</th></tr>${PROOF_ROWS.map((r) => renderMatrixRow(r, openSlug)).join('')}`,
-  ].join('');
+  const body = MATRIX_GROUPS.map(
+    (g) => `<tr class="umatrix-group-row"><th colspan="7">${esc(g.title)}</th></tr>${g.rows.map((r) => renderMatrixRow(r, openSlug)).join('')}`,
+  ).join('');
 
-  return `<section class="umatrix-section" id="checkers">
+  return `<section class="umatrix-section" id="checkers" data-bench-panel="checkers">
     <div class="umatrix-section-head">
-      <h2>Checker matrix</h2>
+      <h2>Model checkers</h2>
       <p>Click any protocol row for worker scaling (1w → 12w / Metal GPU), live RSS memory curve, throughput, and repro commands.</p>
     </div>
     <div class="umatrix-wrap">
@@ -306,6 +303,32 @@ function renderCheckerMatrix(openSlug?: string): string {
         <thead>
           <tr>
             <th>Protocol / Scope</th>
+            <th class="is-spock">Spock</th>
+            <th>warpspec</th>
+            <th>tla-ts</th>
+            <th>everystate</th>
+            <th>TLC</th>
+            <th>Quint</th>
+          </tr>
+        </thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+  </section>`;
+}
+
+function renderProofsSection(openSlug?: string): string {
+  const body = PROOF_ROWS.map((r) => renderMatrixRow(r, openSlug)).join('');
+  return `<section class="umatrix-section" id="proofs" data-bench-panel="proofs">
+    <div class="umatrix-section-head">
+      <h2>Unbounded inductive proofs</h2>
+      <p>All-N safety proofs discharged automatically by <code>spock prove</code> with content-addressed VC caching.</p>
+    </div>
+    <div class="umatrix-wrap">
+      <table class="umatrix-table umatrix-table-checkers">
+        <thead>
+          <tr>
+            <th>Protocol / VCs</th>
             <th class="is-spock">Spock</th>
             <th>warpspec</th>
             <th>tla-ts</th>
@@ -371,7 +394,7 @@ function renderNumericSection(openSlug?: string): string {
     )
     .join('');
 
-  return `<section class="umatrix-section" id="numeric">
+  return `<section class="umatrix-section" id="numeric" data-bench-panel="numeric">
     <div class="umatrix-section-head">
       <h2>Numeric, SMT &amp; Metal GPU verification</h2>
       <p>Exact Rational BFS, unbounded LIRA proofs vs. Dafny, IEEE-754 f32 vs. CBMC, and bit-packed Metal GPU search.</p>
@@ -402,8 +425,19 @@ export function benchmarksPage(openSlug?: string): string {
       <p>Spock v${esc(MATRIX.version)} vs. ttla, warpspec, tla-ts, everystate, TLC, Quint, Dafny, and CBMC. Click any row for live RSS memory, worker scaling, throughput, and repro commands.</p>
     </header>
 
+    <div class="umatrix-toolbar">
+      <div class="umatrix-seg" role="tablist" aria-label="Benchmark category">
+        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="true" data-bench-tab="all">All</button>
+        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="arena">158-Spec Arena</button>
+        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="checkers">Model Checkers</button>
+        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="proofs">Unbounded Proofs</button>
+        <button type="button" class="umatrix-seg-btn" role="tab" aria-selected="false" data-bench-tab="numeric">Numeric &amp; GPU</button>
+      </div>
+    </div>
+
     ${renderArenaTable(effectiveOpen)}
     ${renderCheckerMatrix(effectiveOpen)}
+    ${renderProofsSection(effectiveOpen)}
     ${renderNumericSection(effectiveOpen)}
   </div>`;
 

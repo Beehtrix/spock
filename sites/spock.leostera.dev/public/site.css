@@ -2245,6 +2245,50 @@ body:not(.play) > main {
   padding-bottom: 56px;
 }
 
+.umatrix-toolbar {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin: 4px 0 22px;
+}
+
+.umatrix-seg {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+}
+
+.umatrix-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-soft);
+  font: 700 13px/1 var(--font-sans);
+  padding: 8px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.umatrix-seg-btn:hover {
+  color: var(--ink);
+}
+
+.umatrix-seg-btn[aria-selected="true"] {
+  background: var(--ink);
+  color: var(--surface);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+}
+
 .umatrix-section {
   margin-top: 28px;
 }
