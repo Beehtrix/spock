@@ -230,8 +230,13 @@ export async function verifyAccessJwt(
     typeof payload.email === "string" && payload.email.trim().length > 0
       ? payload.email.trim().toLowerCase()
       : undefined;
+  const commonName =
+    typeof payload.common_name === "string" && payload.common_name.trim().length > 0
+      ? payload.common_name.trim()
+      : undefined;
   const user =
     email ??
+    commonName ??
     (typeof payload.sub === "string" && payload.sub.length > 0
       ? payload.sub
       : "cloudflare-access-user");
@@ -295,7 +300,13 @@ export async function authenticateRequest(
     if (allowedAuds.length > 0 && (!accessCtx.aud || !allowedAuds.includes(accessCtx.aud))) {
       throw new AuthError(403, "Cloudflare Access audience not allowed");
     }
-    const id = await accessCtx.getIdentity();
+    let id: Record<string, unknown> | undefined;
+    try {
+      id = await accessCtx.getIdentity();
+    } catch {
+      // Service-token (non_identity) requests have no interactive user identity.
+      id = undefined;
+    }
     const email =
       (typeof id?.email === "string" && id.email.trim()) ||
       request.headers.get("cf-access-authenticated-user-email")?.trim() ||
@@ -303,7 +314,9 @@ export async function authenticateRequest(
     const user =
       email ||
       (typeof id?.name === "string" && id.name.trim()) ||
+      (typeof id?.common_name === "string" && id.common_name.trim()) ||
       (typeof id?.user_uuid === "string" && id.user_uuid.trim()) ||
+      request.headers.get("cf-access-client-id")?.trim() ||
       "cloudflare-access";
     return {
       authMode: "cloudflare-access",
