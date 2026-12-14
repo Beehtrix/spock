@@ -667,6 +667,7 @@ pub fn lower_with_total_maps(
         unroll_nodes: 0,
         lower_calls: 0,
         nesting: 0,
+        rec_stack: Vec::new(),
     };
 
     // Lower `next` into flat ground actions.
@@ -1236,6 +1237,26 @@ enum MapOp {
     Remove(PExpr),
 }
 
+/// Signature of one active recursive call's static arguments, used to detect static-unrolling
+/// cycles where every argument is either identical or an opaque `PExpr::Var` (which carries no
+/// static bounds or constants and therefore cannot trigger a new constant base case).
+#[derive(Clone, PartialEq, Eq)]
+enum RecArgSig {
+    Const(Value),
+    State(StateRef),
+    RuntimeVar,
+    Other,
+}
+
+fn rec_arg_sig(sym: &Sym) -> RecArgSig {
+    match sym {
+        Sym::Const(v) => RecArgSig::Const(v.clone()),
+        Sym::State(w) => RecArgSig::State(*w),
+        Sym::Expr(PExpr::Var(_), _) => RecArgSig::RuntimeVar,
+        _ => RecArgSig::Other,
+    }
+}
+
 struct LowerCtx<'a> {
     program: &'a Program,
     consts: &'a [Value],
@@ -1249,6 +1270,8 @@ struct LowerCtx<'a> {
     lower_calls: usize,
     /// Current depth of `lower_expr`/`lower_step`/`collect_step_yields` calls (P1-Y).
     nesting: usize,
+    /// Active recursive calls' static-argument signatures for early cycle detection.
+    rec_stack: Vec<(FnId, Vec<RecArgSig>)>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -1275,15 +1298,22 @@ impl<'a> LowerCtx<'a> {
         let mut kept = Vec::new();
         for (i, a) in args.iter().enumerate() {
             callee_env[i] = Some(Rc::new(match self.lower_expr(a, env, depth)? {
-                // Bounded arithmetic stays inline: it cannot fail, and the callee may fold it
-                // (a recursive call's bound check, say). Packed composites stay inline too, as
-                // the callee may take them apart by shape; they are kept instead.
+                // Bind non-trivial packed `Sym::Expr` arguments to a `PExpr::Var` so multi-use
+                // or recursive callees cannot exponentially duplicate the argument expression
+                // tree (e.g. `MCbtree::find_leaf_node` passing `Option<Nodes>` into
+                // `child_node_for`). Small non-failing `Int`/`Range`/`Set` expressions stay
+                // inline so `int_bounds` and `chunk_possible_mask` keep full precision.
                 Sym::Expr(pe, ty)
-                    if can_fail(&pe)
+                    if (can_fail(&pe)
                         && matches!(
                             self.program.ty(a.ty),
                             Type::Bool | Type::Int | Type::Range { .. }
-                        ) =>
+                        ))
+                        || (!is_cheap_pexpr(&pe)
+                            && (!matches!(
+                                self.program.ty(a.ty),
+                                Type::Int | Type::Range { .. } | Type::Set(_)
+                            ) || count_pexpr_nodes_capped(&pe, 33) > 32)) =>
                 {
                     let v = self.alloc_var();
                     bound.push((v, pe));
@@ -1416,13 +1446,64 @@ impl<'a> LowerCtx<'a> {
 
     /// Charges one unrolled quantifier body against `MAX_UNROLL_NODES`.
     fn charge_unroll(&mut self, body: &PExpr) -> Result<(), Ineligible> {
-        self.unroll_nodes = self.unroll_nodes.saturating_add(1 + count_pexpr_nodes(body));
+        let budget = MAX_UNROLL_NODES.saturating_sub(self.unroll_nodes);
+        let n = count_pexpr_nodes_capped(body, budget);
+        self.unroll_nodes = self.unroll_nodes.saturating_add(1 + n);
         if self.unroll_nodes > MAX_UNROLL_NODES {
             return Err(Ineligible::new(format!(
                 "quantifier unrolling exceeds the GPU limit of {MAX_UNROLL_NODES} expression nodes"
             )));
         }
         Ok(())
+    }
+
+    /// Charges a lowered `Sym` (e.g. from an inlined recursive call) against `MAX_UNROLL_NODES`.
+    fn charge_sym_unroll(&mut self, sym: &Sym) -> Result<(), Ineligible> {
+        match sym {
+            Sym::Expr(e, _) => self.charge_unroll(e),
+            Sym::Seq { len, elems, .. } => {
+                self.charge_unroll(len)?;
+                for e in elems {
+                    self.charge_sym_unroll(e)?;
+                }
+                Ok(())
+            }
+            Sym::WideSet { chunks, .. } => {
+                for c in chunks {
+                    self.charge_unroll(c)?;
+                }
+                Ok(())
+            }
+            Sym::Struct { fields: parts }
+            | Sym::Ctor { args: parts, .. }
+            | Sym::MapOf { entries: parts, .. }
+            | Sym::SetElems { elems: parts, .. } => {
+                for p in parts {
+                    self.charge_sym_unroll(p)?;
+                }
+                Ok(())
+            }
+            Sym::MapUpd { base, updates, .. } => {
+                self.charge_sym_unroll(base)?;
+                for (op, _) in updates {
+                    match op {
+                        MapOp::Set(k, v) => {
+                            self.charge_unroll(k)?;
+                            self.charge_sym_unroll(v)?;
+                        }
+                        MapOp::SetDynNested { index, per_key } => {
+                            self.charge_unroll(index)?;
+                            for v in per_key {
+                                self.charge_sym_unroll(v)?;
+                            }
+                        }
+                        MapOp::Remove(k) => self.charge_unroll(k)?,
+                    }
+                }
+                Ok(())
+            }
+            Sym::State(_) | Sym::Const(_) | Sym::Slice { .. } => Ok(()),
+        }
     }
 
     fn lower_state_pred(
@@ -3313,9 +3394,34 @@ impl<'a> LowerCtx<'a> {
                     )));
                 }
                 let (callee_env, bound, kept) = self.bind_args(args, f.locals.len(), env, depth)?;
-                let out =
-                    self.lower_expr(&f.body, &callee_env, depth + usize::from(f.recursive))?;
-                self.finish_args(out, bound, &kept, expr.ty)
+                let pushed_rec = if f.recursive {
+                    let sig: Vec<RecArgSig> = callee_env
+                        .iter()
+                        .take(args.len())
+                        .map(|b| b.as_deref().map_or(RecArgSig::Other, rec_arg_sig))
+                        .collect();
+                    if sig.iter().all(|s| !matches!(s, RecArgSig::Other))
+                        && self.rec_stack.iter().any(|(id, prev)| id == fid && prev == &sig)
+                    {
+                        return Err(Ineligible::new(format!(
+                            "recursive function {} has a runtime-conditioned cycle that cannot statically unroll on GPU",
+                            f.name
+                        )));
+                    }
+                    self.rec_stack.push((*fid, sig));
+                    true
+                } else {
+                    false
+                };
+                let out = self.lower_expr(&f.body, &callee_env, depth + usize::from(f.recursive));
+                if pushed_rec {
+                    self.rec_stack.pop();
+                }
+                let res = self.finish_args(out?, bound, &kept, expr.ty)?;
+                if f.recursive {
+                    self.charge_sym_unroll(&res)?;
+                }
+                Ok(res)
             }
 
             ExprKind::Quant { exists, binders, body } => {
@@ -8237,6 +8343,74 @@ fn wrap_let_sym(var: u32, val: &PExpr, sym: Sym) -> Sym {
         },
         other => other,
     }
+}
+
+/// Counts `PExpr` nodes, stopping early once `limit` is exceeded so huge trees cannot hang
+/// budget checks.
+fn count_pexpr_nodes_capped(e: &PExpr, limit: usize) -> usize {
+    fn walk(e: &PExpr, rem: &mut usize) {
+        if *rem == 0 {
+            return;
+        }
+        *rem -= 1;
+        match e {
+            PExpr::Bool(_)
+            | PExpr::Int(_)
+            | PExpr::Bits(_)
+            | PExpr::Var(_)
+            | PExpr::Read { .. }
+            | PExpr::MapLen { .. } => {}
+            PExpr::ReadIndexed { index, .. }
+            | PExpr::HasKey { index, .. }
+            | PExpr::BitSingleton { idx: index, .. }
+            | PExpr::Not(index)
+            | PExpr::Neg(index)
+            | PExpr::BitLen(index)
+            | PExpr::BitExtremum { set: index, .. }
+            | PExpr::CheckSeqCap { len: index, .. }
+            | PExpr::ExtractBits { val: index, .. } => walk(index, rem),
+            PExpr::Bin { lhs, rhs, .. }
+            | PExpr::BitIn { idx: lhs, set: rhs, .. }
+            | PExpr::BitRange { lo: lhs, hi: rhs, .. } => {
+                walk(lhs, rem);
+                walk(rhs, rem);
+            }
+            PExpr::FloatOp { a, b, .. } | PExpr::RationalOp { a, b, .. } => {
+                walk(a, rem);
+                if let Some(b) = b {
+                    walk(b, rem);
+                }
+            }
+            PExpr::If { cond, then, otherwise } => {
+                walk(cond, rem);
+                walk(then, rem);
+                walk(otherwise, rem);
+            }
+            PExpr::Let { val, body, .. } => {
+                walk(val, rem);
+                walk(body, rem);
+            }
+            PExpr::QuantRange { lo, hi, body, .. } => {
+                walk(lo, rem);
+                walk(hi, rem);
+                walk(body, rem);
+            }
+            PExpr::QuantBits { words, body, .. } => {
+                for w in words {
+                    walk(w, rem);
+                }
+                walk(body, rem);
+            }
+            PExpr::PackBits { parts } => {
+                for (_, _, p) in parts {
+                    walk(p, rem);
+                }
+            }
+        }
+    }
+    let mut rem = limit.saturating_add(1);
+    walk(e, &mut rem);
+    limit.saturating_add(1) - rem
 }
 
 fn is_cheap_pexpr(e: &PExpr) -> bool {
