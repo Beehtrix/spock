@@ -227,6 +227,12 @@ impl<'s> Shared<'s> {
             // SAFETY: as above.
             unsafe { self.store.grow(log2, self.workers) };
         }
+        // If we are growing a table during a large `init()` (e.g. MCBakery with 655K initial
+        // states), every worker is already parked: promote to native machine code right now so
+        // the remaining hundreds of thousands of initial invariant checks run natively!
+        if self.compiled.code.wants_native && self.compiled.code.native.get().is_none() {
+            let _ = self.compiled.code.promote_native(self.store);
+        }
     }
 
     /// Waits for every worker in the level to stop, and grows the tables.
@@ -1420,6 +1426,16 @@ impl Search<'_, '_> {
     /// alone would find them. Returns the outcome if the check stops there.
     fn initial(&mut self) -> Option<(Outcome, u32)> {
         let shared = self.shared;
+        if shared.compiled.code.init_heavy
+            && shared.compiled.code.wants_native
+            && shared.compiled.code.native.get().is_none()
+            && let Err(err) = shared.compiled.code.promote_native(shared.store)
+        {
+            return Some((
+                Outcome::Error { message: err.message, span: err.span, trace: Vec::new() },
+                0,
+            ));
+        }
         shared.run_task(Task::Init, self.crew.as_mut());
         if shared.needs_growth() {
             // SAFETY: the workers wait at the start barrier.
@@ -2613,6 +2629,12 @@ struct Look<'a, 'w, 'c, 's> {
 impl<'s> Look<'_, '_, '_, 's> {
     /// Looks at the batch's successors in order, until one stops the search, and empties it.
     fn flush(&mut self, heap: &mut Heap<'s>, batch: &mut Batch) -> Option<Stop> {
+        if batch.found.len() >= 2 {
+            let seen = self.shared.seen;
+            for &(_, hash) in &batch.found {
+                seen.prefetch_arena(hash);
+            }
+        }
         let mut stop = None;
         for (i, &(at, hash)) in batch.found.iter().enumerate() {
             let entry = &batch.entries[i * batch.width..(i + 1) * batch.width];

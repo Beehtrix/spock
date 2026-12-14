@@ -96,31 +96,35 @@ const ID_BITS: u32 = 48;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
 /// An entry's header holds its length in these bits, under its kind.
 pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
-/// Tiny per-writer direct-mapped L1 cache strictly for small (len <= 2) compound values
-/// (`Some(x)`, `(a, b)`, `{x}`, `[x]`, `Big(n)`): 256 * 32B = 8 KiB (power-of-two aligned),
-/// never reads `store.entry` and never thrashes L1d on large sets/maps.
+/// Per-writer direct-mapped L1 cache for small (len <= 6) compound values (records, messages,
+/// tuples, short sets/seqs/maps): 256 * 64B = 16 KiB (one cache line per entry), avoiding
+/// global `Store` table probes, atomics, and `Store::entry` pointer chasing on hits.
 const SMALL_L1_SIZE: usize = 256;
 const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
 const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
+const SMALL_L1_MAX_LEN: usize = 6;
 
 #[derive(Clone, Copy)]
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 struct SmallL1 {
-    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..62: `len` (0..=2).
+    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (1..=7).
     /// Zero means empty (valid entries are always non-zero).
     meta: u64,
     word: Word,
-    w0: Word,
-    w1: Word,
+    w: [Word; SMALL_L1_MAX_LEN],
 }
 
 impl SmallL1 {
-    const EMPTY: SmallL1 = SmallL1 { meta: 0, word: Word::ABSENT, w0: Word::ABSENT, w1: Word::ABSENT };
+    const EMPTY: SmallL1 = SmallL1 {
+        meta: 0,
+        word: Word::ABSENT,
+        w: [Word::ABSENT; SMALL_L1_MAX_LEN],
+    };
 }
 
 #[inline(always)]
 fn small_l1_meta(kind: Kind, len: usize, hash: u64) -> u64 {
-    ((len as u64) << 60) | ((kind as u64) << 56) | (hash & SMALL_L1_HASH_MASK)
+    (((len as u64) + 1) << 60) | ((kind as u64) << 56) | (hash & SMALL_L1_HASH_MASK)
 }
 
 #[repr(align(128))]
@@ -549,16 +553,19 @@ impl<'s> StoreWriter<'s> {
     #[inline]
     pub fn intern(&mut self, kind: Kind, words: &[Word]) -> Word {
         let hash = entry_hash(kind, words);
-        if words.len() <= 2 {
+        let len = words.len();
+        if len <= SMALL_L1_MAX_LEN {
             let idx = (hash as usize) & SMALL_L1_MASK;
-            let meta = small_l1_meta(kind, words.len(), hash);
-            let cached = self.small_l1[idx];
+            let meta = small_l1_meta(kind, len, hash);
+            let cached = &self.small_l1[idx];
             if cached.meta == meta {
-                let matched = match words.len() {
-                    0 => true,
-                    1 => cached.w0 == words[0],
-                    _ => cached.w0 == words[0] && cached.w1 == words[1],
-                };
+                let mut matched = true;
+                for i in 0..len {
+                    if cached.w[i] != words[i] {
+                        matched = false;
+                        break;
+                    }
+                }
                 if matched {
                     return cached.word;
                 }
@@ -568,9 +575,10 @@ impl<'s> StoreWriter<'s> {
             } else {
                 self.intern_shared(kind, words, hash)
             };
-            let w0 = words.first().copied().unwrap_or(Word::ABSENT);
-            let w1 = words.get(1).copied().unwrap_or(Word::ABSENT);
-            self.small_l1[idx] = SmallL1 { meta, word, w0, w1 };
+            let slot = &mut self.small_l1[idx];
+            slot.meta = meta;
+            slot.word = word;
+            slot.w[..len].copy_from_slice(&words[..len]);
             return word;
         }
         if self.single_thread {

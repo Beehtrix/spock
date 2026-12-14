@@ -537,6 +537,9 @@ pub(crate) struct Code {
     pub native_entries: Vec<usize>,
     /// Whether this code should be promoted to Cranelift machine code once hot.
     pub wants_native: bool,
+    /// Whether `init` iterates over large function/subset spaces (e.g. `IterMaps`) and
+    /// should promote to native machine code before running `Search::initial`.
+    pub init_heavy: bool,
 }
 
 impl Code {

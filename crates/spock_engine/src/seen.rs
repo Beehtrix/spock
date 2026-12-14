@@ -367,6 +367,26 @@ impl SeenSet {
         let _ = slot;
     }
 
+    /// Stage-2 prefetch: given that `slots[hash & mask]` was prefetched earlier, peeks the
+    /// slot and prefetches the matching arena entry so comparing duplicate states overlaps
+    /// DRAM latency across a batch.
+    #[inline(always)]
+    pub fn prefetch_arena(&self, hash: u64) {
+        let (slots, mask) = self.table();
+        let slot = slots[hash as usize & mask].load(Ordering::Relaxed);
+        if slot != 0 && slot >> TAG_SHIFT == ((hash >> TAG_SHIFT) | 1) {
+            let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
+            let ptr = self.entry(id);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: a prefetch reads nothing and can't fault.
+            unsafe {
+                std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = ptr;
+        }
+    }
+
     /// The state stored under `id`.
     ///
     /// # Safety
@@ -442,11 +462,27 @@ impl SeenSet {
             .collect();
         in_parallel(threads, runs.len(), |run| {
             let (worker, from, to) = runs[run];
-            for index in from..to {
-                let id = StateId::new(worker, index);
-                let hash = hash::words(&self.published(id)[self.key_at..]);
-                let tag = (hash >> TAG_SHIFT) | 1;
-                put_rehashed(&slots, mask, hash, (tag << TAG_SHIFT) | id.0);
+            const PIPE: usize = 16;
+            let mut buf = [(0u64, 0u64); PIPE];
+            let mut idx = from;
+            while idx < to {
+                let n = (to - idx).min(PIPE);
+                for (k, entry) in buf[..n].iter_mut().enumerate() {
+                    let id = StateId::new(worker, idx + k);
+                    let hash = hash::words(&self.published(id)[self.key_at..]);
+                    let tag = (hash >> TAG_SHIFT) | 1;
+                    *entry = (hash, (tag << TAG_SHIFT) | id.0);
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: write prefetch of destination slot in the new table.
+                    unsafe {
+                        let ptr = slots.as_ptr().add(hash as usize & mask);
+                        std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+                    }
+                }
+                for &(hash, raw) in &buf[..n] {
+                    put_rehashed(&slots, mask, hash, raw);
+                }
+                idx += n;
             }
         });
         // SAFETY: the caller guarantees no one else uses the set.

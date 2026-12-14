@@ -287,8 +287,22 @@ impl<'s> Heap<'s> {
 
     /// Sorts `elements` and drops the duplicates: a set's elements, as [`Heap::set_sorted`]
     /// takes them.
+    #[inline]
     pub fn distinct(&self, elements: &mut Vec<Word>) {
+        let len = elements.len();
+        if len <= 1 {
+            return;
+        }
         let store = self.store;
+        if len == 2 {
+            let (a, b) = (elements[0], elements[1]);
+            if a == b {
+                elements.truncate(1);
+            } else if cmp(store, a, b) == Ordering::Greater {
+                elements.swap(0, 1);
+            }
+            return;
+        }
         elements.sort_unstable_by(|a, b| cmp(store, *a, *b));
         elements.dedup();
     }
@@ -340,25 +354,37 @@ impl<'s> Heap<'s> {
         true
     }
 
-    /// Where `x` is among the set `s`'s elements, or where it would go.
-    fn place(&self, s: Word, x: Word) -> std::result::Result<usize, usize> {
+    /// Where `x` is among the set `s`'s elements, or (with `Position::Insert`) where it would go.
+    #[inline]
+    fn search_set(&self, s: Word, x: Word, position: Position) -> std::result::Result<usize, usize> {
         let store = self.store;
         let elements = store.words(s);
         if let Some(i) = guess(elements, x, |e| *e) {
             return Ok(i);
         }
         if x.is_compound() {
-            return search_compound(store, elements, x, |e| *e, Position::Insert);
+            return search_compound(store, elements, x, |e| *e, position);
         }
-        search_immediate(store, elements, x, |e| *e, Position::Insert)
+        search_immediate(store, elements, x, |e| *e, position)
     }
 
     /// The set `s` with the element `x`, `s | {x}`, without building `{x}` or merging.
     pub fn with_element(&mut self, s: Word, x: Word) -> Word {
-        let Err(i) = self.place(s, x) else {
+        let elements = self.store.words(s);
+        if elements.is_empty() {
+            return self.writer.intern(Kind::Set, &[x]);
+        }
+        let Err(i) = self.search_set(s, x, Position::Insert) else {
             return s;
         };
-        let elements = self.store.words(s);
+        let n = elements.len();
+        if n < 16 {
+            let mut buf = [Word::FALSE; 16];
+            buf[..i].copy_from_slice(&elements[..i]);
+            buf[i] = x;
+            buf[i + 1..=n].copy_from_slice(&elements[i..]);
+            return self.writer.intern(Kind::Set, &buf[..=n]);
+        }
         let mut out = self.take_scratch();
         out.extend_from_slice(&elements[..i]);
         out.push(x);
@@ -368,10 +394,20 @@ impl<'s> Heap<'s> {
 
     /// The set `s` without the element `x`, `s - {x}`.
     pub fn without_element(&mut self, s: Word, x: Word) -> Word {
-        let Ok(i) = self.place(s, x) else {
+        let Ok(i) = self.search_set(s, x, Position::Found) else {
             return s;
         };
         let elements = self.store.words(s);
+        let n = elements.len();
+        if n == 1 {
+            return self.writer.intern(Kind::Set, &[]);
+        }
+        if n <= 16 {
+            let mut buf = [Word::FALSE; 16];
+            buf[..i].copy_from_slice(&elements[..i]);
+            buf[i..n - 1].copy_from_slice(&elements[i + 1..]);
+            return self.writer.intern(Kind::Set, &buf[..n - 1]);
+        }
         let mut out = self.take_scratch();
         out.extend_from_slice(&elements[..i]);
         out.extend_from_slice(&elements[i + 1..]);
@@ -387,6 +423,60 @@ impl<'s> Heap<'s> {
         }
         let store = self.store;
         let (x, y) = (store.words(a), store.words(b));
+        if x.is_empty() {
+            return match op {
+                SetOp::Union => b,
+                SetOp::Intersect | SetOp::Diff => a,
+            };
+        }
+        if y.is_empty() {
+            return match op {
+                SetOp::Union | SetOp::Diff => a,
+                SetOp::Intersect => b,
+            };
+        }
+        if x.len() + y.len() <= 16 {
+            let mut buf = [Word::FALSE; 16];
+            let mut len = 0usize;
+            let (mut i, mut j) = (0, 0);
+            while i < x.len() && j < y.len() {
+                match cmp(store, x[i], y[j]) {
+                    Ordering::Less => {
+                        if op != SetOp::Intersect {
+                            buf[len] = x[i];
+                            len += 1;
+                        }
+                        i += 1;
+                    }
+                    Ordering::Greater => {
+                        if op == SetOp::Union {
+                            buf[len] = y[j];
+                            len += 1;
+                        }
+                        j += 1;
+                    }
+                    Ordering::Equal => {
+                        if op != SetOp::Diff {
+                            buf[len] = x[i];
+                            len += 1;
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            if op != SetOp::Intersect {
+                let tail = &x[i..];
+                buf[len..len + tail.len()].copy_from_slice(tail);
+                len += tail.len();
+            }
+            if op == SetOp::Union {
+                let tail = &y[j..];
+                buf[len..len + tail.len()].copy_from_slice(tail);
+                len += tail.len();
+            }
+            return self.writer.intern(Kind::Set, &buf[..len]);
+        }
         let mut out = self.take_scratch();
         let (mut i, mut j) = (0, 0);
         while i < x.len() && j < y.len() {
@@ -742,9 +832,17 @@ impl<'s> Heap<'s> {
     }
 
     pub fn keys(&mut self, m: Word) -> Word {
-        let store = self.store;
+        let words = self.store.words(m);
+        let n = words.len() / 2;
+        if n <= 16 {
+            let mut buf = [Word::FALSE; 16];
+            for (dst, pair) in buf[..n].iter_mut().zip(words.as_chunks::<2>().0) {
+                *dst = pair[0];
+            }
+            return self.writer.intern(Kind::Set, &buf[..n]);
+        }
         let mut out = self.take_scratch();
-        out.extend(store.words(m).iter().step_by(2));
+        out.extend(words.iter().step_by(2));
         self.intern_scratch(Kind::Set, out)
     }
 
@@ -757,6 +855,24 @@ impl<'s> Heap<'s> {
             && words[2 * i + 1] == v
         {
             return m;
+        }
+        match found {
+            Ok(i) if words.len() <= 16 => {
+                let mut buf = [Word::FALSE; 16];
+                buf[..words.len()].copy_from_slice(words);
+                buf[2 * i + 1] = v;
+                return self.writer.intern(Kind::Map, &buf[..words.len()]);
+            }
+            Err(i) if words.len() <= 14 => {
+                let mut buf = [Word::FALSE; 16];
+                let p = 2 * i;
+                buf[..p].copy_from_slice(&words[..p]);
+                buf[p] = k;
+                buf[p + 1] = v;
+                buf[p + 2..words.len() + 2].copy_from_slice(&words[p..]);
+                return self.writer.intern(Kind::Map, &buf[..words.len() + 2]);
+            }
+            _ => {}
         }
         let mut out = self.take_scratch();
         match found {
@@ -825,8 +941,16 @@ impl<'s> Heap<'s> {
     }
 
     pub fn push(&mut self, s: Word, x: Word) -> Word {
+        let words = self.store.words(s);
+        let n = words.len();
+        if n < 16 {
+            let mut buf = [Word::FALSE; 16];
+            buf[..n].copy_from_slice(words);
+            buf[n] = x;
+            return self.writer.intern(Kind::Seq, &buf[..=n]);
+        }
         let mut out = self.take_scratch();
-        out.extend_from_slice(self.store.words(s));
+        out.extend_from_slice(words);
         out.push(x);
         self.intern_scratch(Kind::Seq, out)
     }
@@ -862,9 +986,23 @@ impl<'s> Heap<'s> {
 
     pub fn concat(&mut self, a: Word, b: Word) -> Word {
         let store = self.store;
+        let (wa, wb) = (store.words(a), store.words(b));
+        if wa.is_empty() {
+            return b;
+        }
+        if wb.is_empty() {
+            return a;
+        }
+        let n = wa.len() + wb.len();
+        if n <= 16 {
+            let mut buf = [Word::FALSE; 16];
+            buf[..wa.len()].copy_from_slice(wa);
+            buf[wa.len()..n].copy_from_slice(wb);
+            return self.writer.intern(Kind::Seq, &buf[..n]);
+        }
         let mut out = self.take_scratch();
-        out.extend_from_slice(store.words(a));
-        out.extend_from_slice(store.words(b));
+        out.extend_from_slice(wa);
+        out.extend_from_slice(wb);
         self.intern_scratch(Kind::Seq, out)
     }
 
@@ -892,6 +1030,13 @@ impl<'s> Heap<'s> {
         let words = self.store.words(t);
         if words[i as usize] == v {
             return t;
+        }
+        let n = words.len();
+        if n <= 8 {
+            let mut buf = [Word::FALSE; 8];
+            buf[..n].copy_from_slice(words);
+            buf[i as usize] = v;
+            return self.writer.intern(Kind::Tuple, &buf[..n]);
         }
         let mut out = self.take_scratch();
         out.extend_from_slice(words);

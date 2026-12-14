@@ -15,6 +15,7 @@ use crate::{
 };
 
 /// The integer `w` is: in its payload, or in the store.
+#[inline(always)]
 pub(crate) fn int_of(store: &Store, w: Word) -> i64 {
     match w.as_small() {
         Some(n) => n,
@@ -23,6 +24,7 @@ pub(crate) fn int_of(store: &Store, w: Word) -> i64 {
 }
 
 /// A constructor value's `Ctor` word and its fields.
+#[inline(always)]
 pub(crate) fn data_of(store: &Store, w: Word) -> (Word, &[Word]) {
     if w.tag() == Tag::Ctor {
         (w, &[])
@@ -61,8 +63,24 @@ fn cmp_slow(store: &Store, a: Word, b: Word, ta: Tag, tb: Tag) -> Ordering {
             if o.is_ne() {
                 return o;
             }
-            if fa.len() == 1 && fb.len() == 1 {
-                return cmp(store, fa[0], fb[0]);
+            if fa.len() == fb.len() {
+                match fa.len() {
+                    0 => return Ordering::Equal,
+                    1 => return cmp(store, fa[0], fb[0]),
+                    2 => {
+                        let o = cmp(store, fa[0], fb[0]);
+                        return if o.is_ne() { o } else { cmp(store, fa[1], fb[1]) };
+                    }
+                    3 => {
+                        let o = cmp(store, fa[0], fb[0]);
+                        if o.is_ne() {
+                            return o;
+                        }
+                        let o = cmp(store, fa[1], fb[1]);
+                        return if o.is_ne() { o } else { cmp(store, fa[2], fb[2]) };
+                    }
+                    _ => {}
+                }
             }
             cmp_all(store, fa, fb)
         }
@@ -94,6 +112,7 @@ fn cmp_slow(store: &Store, a: Word, b: Word, ta: Tag, tb: Tag) -> Ordering {
     }
 }
 
+#[inline]
 fn cmp_all(store: &Store, x: &[Word], y: &[Word]) -> Ordering {
     for (a, b) in x.iter().zip(y) {
         let o = cmp(store, *a, *b);

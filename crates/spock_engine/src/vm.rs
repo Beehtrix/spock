@@ -975,9 +975,17 @@ fn build(heap: &mut Heap, kind: Build, builder: &mut Builder, limited: bool) -> 
         Build::Set => builder.with_words(|words| heap.set(words)),
         Build::Seq => heap.seq(words),
         Build::Map => {
-            let mut pairs: Vec<(Word, Word)> =
-                words.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
-            heap.map(&mut pairs)?
+            let chunks = words.as_chunks::<2>().0;
+            if chunks.len() <= 16 {
+                let mut stack = [(Word::FALSE, Word::FALSE); 16];
+                for (i, p) in chunks.iter().enumerate() {
+                    stack[i] = (p[0], p[1]);
+                }
+                heap.map(&mut stack[..chunks.len()])?
+            } else {
+                let mut pairs: Vec<(Word, Word)> = chunks.iter().map(|p| (p[0], p[1])).collect();
+                heap.map(&mut pairs)?
+            }
         }
         Build::SortedMap => heap.map_sorted(words),
         Build::Tuple => heap.tuple(words),
