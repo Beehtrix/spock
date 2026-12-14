@@ -102,7 +102,11 @@ function parseTarOctal(buf, start, len) {
  * - Explicitly rejects symlinks/hardlinks/devices/FIFOs.
  * - Strips any `.git` directory so untrusted `.git/hooks` or `.git/config` can NEVER execute.
  */
-function extractArchiveSafe(archivePath, targetDir, { stripGit = true } = {}) {
+function extractArchiveSafe(
+  archivePath,
+  targetDir,
+  { stripGit = true, stripSingleTopDir = false } = {},
+) {
   let buf = readFileSync(archivePath);
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
     try {
@@ -115,6 +119,7 @@ function extractArchiveSafe(archivePath, targetDir, { stripGit = true } = {}) {
   let paxPath = null;
   let totalBytes = 0;
   let totalFiles = 0;
+  const entries = [];
 
   while (offset + 512 <= buf.length) {
     const header = buf.subarray(offset, offset + 512);
@@ -174,23 +179,58 @@ function extractArchiveSafe(archivePath, targetDir, { stripGit = true } = {}) {
     const cleaned = entryName.replace(/^\.?\//, "").replace(/\/+$/, "");
     if (!cleaned || cleaned === ".") continue;
     const rel = safeRelPath(cleaned);
+    if (typeFlag !== 53) {
+      totalBytes += size;
+      if (totalBytes > MAX_EXTRACTED_BYTES) {
+        throw new HttpError(400, `tar archive exceeds max extracted size (${MAX_EXTRACTED_BYTES} bytes)`);
+      }
+    }
+    entries.push({ rel, typeFlag, mode, dataStart, dataEnd, entryName });
+  }
+
+  // Strip a single top-level wrapper directory (e.g. GitHub codeload `repo-sha/`).
+  let stripPrefix = null;
+  if (stripSingleTopDir && entries.length > 0) {
+    const roots = new Set();
+    let hasTopLevelFile = false;
+    for (const e of entries) {
+      const slash = e.rel.indexOf("/");
+      if (slash === -1) {
+        if (e.typeFlag !== 53) hasTopLevelFile = true;
+        roots.add(e.rel);
+      } else {
+        roots.add(e.rel.slice(0, slash));
+      }
+    }
+    if (!hasTopLevelFile && roots.size === 1) {
+      const onlyRoot = [...roots][0];
+      if (entries.some((e) => e.rel.startsWith(`${onlyRoot}/`))) {
+        stripPrefix = `${onlyRoot}/`;
+      }
+    }
+  }
+
+  for (const e of entries) {
+    let rel = e.rel;
+    if (stripPrefix) {
+      if (rel === stripPrefix.slice(0, -1)) continue;
+      if (rel.startsWith(stripPrefix)) rel = rel.slice(stripPrefix.length);
+    }
+    if (!rel || rel === ".") continue;
+    rel = safeRelPath(rel);
     if (stripGit && (rel === ".git" || rel.startsWith(".git/") || rel.split("/").includes(".git"))) {
       continue;
     }
     const dest = resolve(targetDir, rel);
     const checkRel = relative(targetDir, dest);
     if (checkRel.startsWith("..") || checkRel.startsWith("/")) {
-      throw new HttpError(400, `tar entry escapes workspace: ${entryName}`);
+      throw new HttpError(400, `tar entry escapes workspace: ${e.entryName}`);
     }
-    if (typeFlag === 53) {
+    if (e.typeFlag === 53) {
       mkdirSync(dest, { recursive: true });
     } else {
-      totalBytes += size;
-      if (totalBytes > MAX_EXTRACTED_BYTES) {
-        throw new HttpError(400, `tar archive exceeds max extracted size (${MAX_EXTRACTED_BYTES} bytes)`);
-      }
       mkdirSync(dirname(dest), { recursive: true });
-      writeFileSync(dest, buf.subarray(dataStart, dataEnd), { mode: mode & 0o755 ? 0o755 : 0o644 });
+      writeFileSync(dest, buf.subarray(e.dataStart, e.dataEnd), { mode: e.mode & 0o755 ? 0o755 : 0o644 });
     }
   }
 }
@@ -291,13 +331,15 @@ function runSubprocess(bin, args, cwd, signal, env) {
   });
 }
 
-function makeSanitizedEnv(jobDir, vendorDir) {
-  const homeDir = join(jobDir, "home");
+function makeSanitizedEnv(jobDir, vendorDir, phase = "base") {
+  const homeDir = join(jobDir, `home-${phase}`);
+  const tmpDir = join(jobDir, `tmp-${phase}`);
   mkdirSync(homeDir, { recursive: true });
+  mkdirSync(tmpDir, { recursive: true });
   const env = {
-    PATH: process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    PATH: process.env.PATH ?? "/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     HOME: homeDir,
-    TMPDIR: join(jobDir, "tmp"),
+    TMPDIR: tmpDir,
     LANG: "C.UTF-8",
     CI: "1",
     CARGO_BUILD_JOBS: "2",
@@ -461,15 +503,50 @@ async function handleVerify(req, signal) {
   const logs = [];
   const log = (line) => logs.push(line);
 
+  const verifyStagedFiles = async (gitFn, allowedFiles, label, disallowedSet = null) => {
+    const allowed = new Set(allowedFiles);
+    const diffOut = await gitFn(["diff", "--cached", "--name-only", "--no-renames"]);
+    if (diffOut.exit_code !== 0) {
+      return `${label}: git diff --cached failed: ${diffOut.stderr}`;
+    }
+    const staged = diffOut.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (staged.length === 0) {
+      return `${label}: staged diff is empty`;
+    }
+    const unexpected = staged.filter((p) => !allowed.has(p));
+    if (unexpected.length > 0) {
+      return `${label}: staged files outside static allowlist (rename/header bypass blocked): ${unexpected.join(", ")}`;
+    }
+    if (disallowedSet) {
+      const overlap = staged.filter((p) => disallowedSet.has(p));
+      if (overlap.length > 0) {
+        return `${label}: staged files overlap Commit 1 test files: ${overlap.join(", ")}`;
+      }
+    }
+    const lsOut = await gitFn(["ls-files", "-s", "--cached"]);
+    for (const line of lsOut.stdout.split(/\r?\n/)) {
+      if (line.startsWith("120000 ")) {
+        return `${label}: symlink staged in git index (forbidden): ${line}`;
+      }
+    }
+    return null;
+  };
+
   try {
-    extractArchiveSafe(artifactPath(repo_artifact_hash), repoDir, { stripGit: true });
+    extractArchiveSafe(artifactPath(repo_artifact_hash), repoDir, {
+      stripGit: true,
+      stripSingleTopDir: true,
+    });
     if (vendor_artifact_hash && vendorDir) {
       extractArchiveSafe(artifactPath(vendor_artifact_hash), vendorDir, { stripGit: true });
     }
-    const env = makeSanitizedEnv(jobDir, vendorDir);
+    const baseEnv = makeSanitizedEnv(jobDir, vendorDir, "base");
 
-    const git = async (args) => runSubprocess("git", args, repoDir, timed.signal, env);
-    const sh = async (cmd) => runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env);
+    const git = async (args) => runSubprocess("git", args, repoDir, timed.signal, baseEnv);
+    const shWith = async (cmd, env) => runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env);
 
     // 1. Clean base commit at base_sha (no untrusted .git/hooks)
     for (const args of [
@@ -505,6 +582,17 @@ async function handleVerify(req, signal) {
         fix_files: fixFiles,
       };
     }
+    const stagedErr1 = await verifyStagedFiles(git, reproFiles, "01-repro.patch");
+    if (stagedErr1) {
+      return {
+        verified: false,
+        rejection_reason: stagedErr1,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
     const commit1 = await git(["commit", "-m", `test: reproduce ${bug_slug}`]);
     if (commit1.exit_code !== 0) {
       return {
@@ -517,9 +605,17 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 3. GATE 1: Run repro_cmd on base_sha + Commit 1 -> MUST FAIL (exit != 0)
-    const runRepro = await sh(repro_cmd);
+    // 3. GATE 1: Run repro_cmd on base_sha + Commit 1 in isolated HOME/TMPDIR -> MUST FAIL (exit != 0)
+    const gate1Env = makeSanitizedEnv(jobDir, vendorDir, "gate1");
+    const runRepro = await shWith(repro_cmd, gate1Env);
     log(`=== GATE 1: repro_cmd on base_sha + Commit 1 (exit ${runRepro.exit_code}, ${runRepro.elapsed_ms}ms) ===\n${runRepro.stdout}${runRepro.stderr}`.trim());
+
+    // Hard reset working tree & scrub Gate 1's HOME/TMPDIR so Gate 1 cannot plant marker files to fake Gate 2!
+    await git(["reset", "--hard", "HEAD"]);
+    await git(["clean", "-fdx"]);
+    rmSync(gate1Env.HOME, { recursive: true, force: true });
+    rmSync(gate1Env.TMPDIR, { recursive: true, force: true });
+
     if (runRepro.exit_code === 0) {
       return {
         verified: false,
@@ -532,7 +628,7 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 4. Apply Commit 2 (02-fix.patch)
+    // 4. Apply Commit 2 (02-fix.patch) & verify staged diff matches fixFiles and is disjoint from Commit 1
     const fixFile = join(jobDir, "02-fix.patch");
     writeFileSync(fixFile, fix_patch, "utf8");
     const applyFix = await git(["apply", "--index", fixFile]);
@@ -541,6 +637,18 @@ async function handleVerify(req, signal) {
       return {
         verified: false,
         rejection_reason: `02-fix.patch failed to apply cleanly: ${(applyFix.stderr || applyFix.stdout).trim().slice(0, 400)}`,
+        repro_exit_code: runRepro.exit_code,
+        duration_ms: Date.now() - started,
+        verifier_log: logs.join("\n\n"),
+        repro_files: reproFiles,
+        fix_files: fixFiles,
+      };
+    }
+    const stagedErr2 = await verifyStagedFiles(git, fixFiles, "02-fix.patch", new Set(reproFiles));
+    if (stagedErr2) {
+      return {
+        verified: false,
+        rejection_reason: stagedErr2,
         repro_exit_code: runRepro.exit_code,
         duration_ms: Date.now() - started,
         verifier_log: logs.join("\n\n"),
@@ -562,8 +670,9 @@ async function handleVerify(req, signal) {
       };
     }
 
-    // 5. GATE 2: Re-run repro_cmd after Commit 2 -> MUST PASS (exit 0)
-    const runFix = await sh(repro_cmd);
+    // 5. GATE 2: Re-run repro_cmd after Commit 2 in a brand-new HOME/TMPDIR -> MUST PASS (exit 0)
+    const gate2Env = makeSanitizedEnv(jobDir, vendorDir, "gate2");
+    const runFix = await shWith(repro_cmd, gate2Env);
     log(`=== GATE 2: repro_cmd after Commit 2 (exit ${runFix.exit_code}, ${runFix.elapsed_ms}ms) ===\n${runFix.stdout}${runFix.stderr}`.trim());
     if (runFix.exit_code !== 0) {
       return {
@@ -581,7 +690,7 @@ async function handleVerify(req, signal) {
     // 6. GATE 3 (optional): Run upstream suite_cmd -> MUST PASS (exit 0)
     let suiteExit = null;
     if (typeof suite_cmd === "string" && suite_cmd.trim()) {
-      const runSuite = await sh(suite_cmd);
+      const runSuite = await shWith(suite_cmd, gate2Env);
       suiteExit = runSuite.exit_code;
       log(`=== GATE 3: suite_cmd (exit ${runSuite.exit_code}, ${runSuite.elapsed_ms}ms) ===\n${runSuite.stdout}${runSuite.stderr}`.trim());
       if (runSuite.exit_code !== 0) {

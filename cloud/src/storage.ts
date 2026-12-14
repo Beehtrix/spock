@@ -972,15 +972,34 @@ export class SpockStorage {
     return next;
   }
 
+  /** Transition any finding stalled in `verifying` past `staleMs` to `rejected`. */
+  async reapStaleVerifyingFindings(staleMs = 10 * 60 * 1000): Promise<FindingRecord[]> {
+    const stuck = await this.listFindings({ status: "verifying", limit: 100 });
+    const now = Date.now();
+    const reaped: FindingRecord[] = [];
+    for (const f of stuck) {
+      if (now - f.updatedAt > staleMs) {
+        const updated = await this.updateFinding(f.id, {
+          status: "rejected",
+          rejectionReason: `verifier timed out (stalled >${Math.round(staleMs / 60_000)}m)`,
+        });
+        if (updated) reaped.push(updated);
+      }
+    }
+    return reaped;
+  }
+
   async storageStats(): Promise<{
     engine: "keystonedb";
     artifacts?: { rows: number; liveBytes: number; shards: number };
     jobs?: { rows: number; liveBytes: number; shards: number };
   }> {
-    const [artStats, jobStats] = await Promise.all([
+    const [artStats, jobStats, recentJobs] = await Promise.all([
       this.artifacts.stats?.().catch(() => undefined),
       this.jobs.stats?.().catch(() => undefined),
+      this.listRecentJobs(100).catch(() => [] as JobRecord[]),
     ]);
+    const jobRows = Math.max(jobStats?.totalRows ?? 0, recentJobs.length);
     return {
       engine: "keystonedb",
       ...(artStats
@@ -992,12 +1011,12 @@ export class SpockStorage {
             },
           }
         : {}),
-      ...(jobStats
+      ...(jobStats || recentJobs.length > 0
         ? {
             jobs: {
-              rows: jobStats.totalRows,
-              liveBytes: jobStats.totalLiveBytes,
-              shards: jobStats.shards.length,
+              rows: jobRows,
+              liveBytes: jobStats?.totalLiveBytes ?? 0,
+              shards: jobStats?.shards.length ?? 0,
             },
           }
         : {}),

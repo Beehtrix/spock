@@ -1042,6 +1042,7 @@ app.put("/admin/api/config", handlePutConfig);
 async function handleOverview(c: AppContext) {
   const storage = c.get("storage");
   const identity = c.get("identity");
+  await storage.reapStaleVerifyingFindings().catch(() => undefined);
   const [active, recent, stats, config, snapshots, findings, campaigns] = await Promise.all([
     storage.listActiveJobs(50),
     storage.listRecentJobs(50),
@@ -1340,7 +1341,7 @@ async function submitFindingService(
   if (!saved.deduplicated) {
     publish({ type: "finding:created", finding: saved.finding });
   }
-  if (input.verify_now && saved.finding.repoArtifactHash && !saved.deduplicated) {
+  if (input.verify_now && (saved.finding.repoArtifactHash || saved.finding.visibility === "public") && !saved.deduplicated) {
     const verified = await verifyFindingService(env, storage, publish, saved.finding.id, {});
     return { finding: verified.finding, deduplicated: false };
   }
@@ -1380,6 +1381,102 @@ async function getFindingDetailService(
   };
 }
 
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
+
+async function storeArtifactBytes(
+  env: Env,
+  storage: SpockStorage,
+  opts: { kind: string; name: string; bytes: Uint8Array; preferR2?: boolean },
+): Promise<{ artifact_hash: string; sha256: string; size: number; existed: boolean; storage: string }> {
+  if (opts.bytes.byteLength > MAX_ARTIFACT_BYTES) {
+    throw new Error(`artifact exceeds max size (${MAX_ARTIFACT_BYTES} bytes)`);
+  }
+  const hash = await sha256Hex(opts.bytes);
+  if (await storage.hasArtifact(hash)) {
+    const meta = await storage.getArtifactMeta(hash);
+    return {
+      artifact_hash: hash,
+      sha256: hash,
+      size: meta?.size ?? opts.bytes.byteLength,
+      existed: true,
+      storage: meta?.storage ?? "keystonedb",
+    };
+  }
+  if (env.SNAPSHOTS && (opts.preferR2 || opts.bytes.byteLength > R2_ARTIFACT_THRESHOLD_BYTES)) {
+    const r2Key = `artifacts/${hash}`;
+    const expiresAtIso = new Date(Date.now() + DEFAULT_ARTIFACT_TTL_MS).toISOString();
+    const putObj = await env.SNAPSHOTS.put(r2Key, opts.bytes, {
+      sha256: hash,
+      customMetadata: { kind: opts.kind, name: opts.name, expiresAt: expiresAtIso },
+    });
+    if (!putObj) throw new Error("failed writing artifact to R2");
+    await storage.putArtifactR2Meta(
+      hash,
+      opts.kind,
+      opts.name,
+      putObj.size,
+      r2Key,
+      DEFAULT_ARTIFACT_TTL_MS,
+    );
+    return {
+      artifact_hash: hash,
+      sha256: hash,
+      size: putObj.size,
+      existed: false,
+      storage: "r2",
+    };
+  }
+  await storage.putArtifact(hash, opts.kind, opts.name, opts.bytes);
+  return {
+    artifact_hash: hash,
+    sha256: hash,
+    size: opts.bytes.byteLength,
+    existed: false,
+    storage: "keystonedb",
+  };
+}
+
+/**
+ * Worker-side public GitHub source auto-staging so VerifierSandbox stays strictly
+ * `enableInternet: false` while 1-click verification works on public GitHub findings.
+ */
+async function stagePublicGithubRepo(
+  env: Env,
+  storage: SpockStorage,
+  repo: string,
+  baseSha: string,
+): Promise<string> {
+  if (!GITHUB_REPO_RE.test(repo)) {
+    throw new Error(`cannot auto-stage repo '${repo}': expected GitHub 'owner/repo'`);
+  }
+  if (!GITHUB_SHA_RE.test(baseSha)) {
+    throw new Error(`cannot auto-stage base_sha '${baseSha}': expected 7..40 hex commit SHA`);
+  }
+  const url = `https://codeload.github.com/${repo}/tar.gz/${baseSha}`;
+  const resp = await fetch(url, {
+    redirect: "follow",
+    headers: { "user-agent": "spock-cloud-verifier/0.17" },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!resp.ok) {
+    throw new Error(`failed to auto-stage public GitHub tarball ${repo}@${baseSha.slice(0, 12)} (HTTP ${resp.status})`);
+  }
+  const cl = Number(resp.headers.get("content-length") ?? "0");
+  if (cl > MAX_ARTIFACT_BYTES) {
+    await resp.body?.cancel().catch(() => undefined);
+    throw new Error(`GitHub tarball exceeds max artifact size (${MAX_ARTIFACT_BYTES} bytes)`);
+  }
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const saved = await storeArtifactBytes(env, storage, {
+    kind: "repo-tar",
+    name: `${repo.replace("/", "-")}-${baseSha.slice(0, 12)}.tar.gz`,
+    bytes,
+    preferR2: true,
+  });
+  return saved.artifact_hash;
+}
+
 async function verifyFindingService(
   env: Env,
   storage: SpockStorage,
@@ -1392,10 +1489,13 @@ async function verifyFindingService(
   if (!env.SNAPSHOTS) throw new Error("SNAPSHOTS R2 bucket is not bound");
   if (!env.VERIFIER_SANDBOX) throw new Error("VERIFIER_SANDBOX Durable Object is not bound");
 
-  const repoHash = opts.repoArtifactHash ?? existing.repoArtifactHash;
+  let repoHash = opts.repoArtifactHash ?? existing.repoArtifactHash;
   const vendorHash = opts.vendorArtifactHash ?? existing.vendorArtifactHash;
+  if (!repoHash && existing.visibility === "public") {
+    repoHash = await stagePublicGithubRepo(env, storage, existing.repo, existing.baseSha);
+  }
   if (!repoHash) {
-    throw new Error("finding has no repo_artifact_hash; upload repo tar via /v1/artifacts and pass repo_artifact_hash");
+    throw new Error("finding has no repo_artifact_hash; upload repo tar via spock_cloud_artifact_upload or /v1/artifacts and pass repo_artifact_hash");
   }
   if (!(await storage.hasArtifact(repoHash))) {
     throw new Error(`repo_artifact_hash ${repoHash} missing from artifact store`);
@@ -1440,22 +1540,34 @@ async function verifyFindingService(
   const stub = env.VERIFIER_SANDBOX.getByName(
     `verifier-${effectiveInstanceType}-${repoHash.slice(0, 8)}`,
   );
-  const res = await stub.fetch("http://verifier/internal/verify", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      repo_artifact_hash: repoHash,
-      vendor_artifact_hash: vendorHash ?? null,
-      base_sha: existing.baseSha,
-      bug_slug: existing.bugSlug,
-      title: existing.title,
-      repro_patch: reproPatch,
-      fix_patch: fixPatch,
-      repro_cmd: existing.reproCmd,
-      suite_cmd: existing.suiteCmd ?? null,
-      instance_type: effectiveInstanceType,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await stub.fetch("http://verifier/internal/verify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(6 * 60 * 1000),
+      body: JSON.stringify({
+        repo_artifact_hash: repoHash,
+        vendor_artifact_hash: vendorHash ?? null,
+        base_sha: existing.baseSha,
+        bug_slug: existing.bugSlug,
+        title: existing.title,
+        repro_patch: reproPatch,
+        fix_patch: fixPatch,
+        repro_cmd: existing.reproCmd,
+        suite_cmd: existing.suiteCmd ?? null,
+        instance_type: effectiveInstanceType,
+      }),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const failed = await storage.updateFinding(id, {
+      status: "rejected",
+      rejectionReason: `verifier invocation failed: ${msg.slice(0, 400)}`,
+    });
+    if (failed) publish({ type: "finding:updated", finding: failed });
+    return { finding: failed ?? existing, verified: false, verifier_log: msg };
+  }
   if (!res.ok) {
     const errText = await res.text();
     const failed = await storage.updateFinding(id, {
@@ -1580,11 +1692,14 @@ app.patch("/api/campaigns/:id", handlePatchCampaign);
 
 // Findings REST routes (`/v1/findings*` + `/api/findings*`)
 async function handleListFindings(c: AppContext) {
+  const storage = c.get("storage");
+  const reaped = await storage.reapStaleVerifyingFindings().catch(() => []);
+  for (const f of reaped) c.get("publish")({ type: "finding:updated", finding: f });
   const status = (c.req.query("status") || undefined) as FindingStatus | undefined;
   const repo = c.req.query("repo") || undefined;
   const campaignId = c.req.query("campaign_id") || undefined;
   const limit = Math.min(200, Math.max(1, Number(c.req.query("limit") ?? "50") || 50));
-  const findings = await c.get("storage").listFindings({ status, repo, campaignId, limit });
+  const findings = await storage.listFindings({ status, repo, campaignId, limit });
   return c.json({ findings });
 }
 async function handleCreateFinding(c: AppContext) {
@@ -1696,6 +1811,13 @@ app.all("/mcp", async (c) => {
     version: c.env.SPOCK_CLOUD_VERSION ?? "0.17.0",
     runtimes: DEFAULT_RUNTIMES,
     user: identity.user,
+    uploadArtifact: (input) =>
+      storeArtifactBytes(c.env, storage, {
+        kind: input.kind,
+        name: input.filename,
+        bytes: input.bytes,
+        preferR2: input.kind === "repo-tar" || input.kind === "vendor-tar" || input.kind === "wasm",
+      }),
     submitFinding: (input) => submitFindingService(c.env, storage, identity, publish, input),
     getFindingDetail: (id) => getFindingDetailService(c.env, storage, id),
     verifyFinding: (id, opts) => verifyFindingService(c.env, storage, publish, id, opts ?? {}),
@@ -2189,6 +2311,9 @@ app.all("*", async (c) => {
 export default {
   fetch: app.fetch,
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      openStorage(env).reapStaleVerifyingFindings().catch(() => undefined),
+    );
     if (!env.SNAPSHOTS) return;
     ctx.waitUntil(
       sweepExpiredR2Artifacts(

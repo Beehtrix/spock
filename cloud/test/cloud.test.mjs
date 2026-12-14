@@ -1561,6 +1561,7 @@ new file mode 100644
     ).then((r) => r.json());
     const names = listRes.result.tools.map((t) => t.name);
     for (const expected of [
+      "spock_cloud_artifact_upload",
       "spock_cloud_campaign_create",
       "spock_cloud_campaign_list",
       "spock_cloud_finding_submit",
@@ -1571,6 +1572,61 @@ new file mode 100644
     ]) {
       assert.ok(names.includes(expected), `missing MCP tool ${expected}`);
     }
+
+    // Verify spock_cloud_artifact_upload works for both base64 and UTF-8 and deduplicates
+    const payload = Buffer.from("hello-spock-artifact-bytes");
+    const upRes = await handleMcpRequest(
+      new Request("http://127.0.0.1/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "tools/call",
+          params: {
+            name: "spock_cloud_artifact_upload",
+            arguments: {
+              filename: "repo.tar.gz",
+              kind: "repo-tar",
+              content_base64: payload.toString("base64"),
+            },
+          },
+        }),
+      }),
+      deps,
+    ).then((r) => r.json());
+    const uploaded = JSON.parse(upRes.result.content[0].text);
+    assert.equal(uploaded.size, payload.length);
+    assert.equal(uploaded.existed, false);
+    assert.ok(await storage.hasArtifact(uploaded.artifact_hash));
+
+    // Verify storageStats().jobs.rows reflects live jobs even when stats() reports 0
+    await storage.createJob({
+      id: "j-stats-1",
+      kind: "check",
+      status: "passed",
+      spec: "spec/a.spock",
+      shardsRequested: 1,
+      shardsCompleted: 1,
+      startedAt: Date.now(),
+      user: "leo@example.com",
+    });
+    const st = await storage.storageStats();
+    assert.ok((st.jobs?.rows ?? 0) >= 1, `expected storage.jobs.rows >= 1, got ${JSON.stringify(st)}`);
+
+    // Verify stale verifying findings are reaped to rejected
+    await storage.createFinding({
+      ...baseFinding,
+      id: "find-stale",
+      bugSlug: "stale-verify",
+      dedupKey: await computeFindingDedupKey("example/widget", "abc1234", "stale-verify", ["app.py"]),
+      status: "verifying",
+      updatedAt: Date.now() - 20 * 60 * 1000,
+    });
+    const reaped = await storage.reapStaleVerifyingFindings(10 * 60 * 1000);
+    assert.equal(reaped.length, 1);
+    assert.equal(reaped[0].id, "find-stale");
+    assert.equal(reaped[0].status, "rejected");
 
     const triageRes = await handleMcpRequest(
       new Request("http://127.0.0.1/mcp", {
@@ -1590,5 +1646,128 @@ new file mode 100644
     ).then((r) => r.json());
     const triaged = JSON.parse(triageRes.result.content[0].text);
     assert.equal(triaged.finding.status, "review");
+  });
+
+  it("blocks Gate 1 -> Gate 2 state-poisoning cheats and strips GitHub codeload single top-level dir", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "spock-verifier-harden-"));
+    const artDir = join(tmp, "artifacts");
+    const workDir = join(tmp, "work");
+    const prevArt = process.env.SPOCK_ARTIFACT_DIR;
+    const prevWork = process.env.SPOCK_WORK_DIR;
+    process.env.SPOCK_ARTIFACT_DIR = artDir;
+    process.env.SPOCK_WORK_DIR = workDir;
+    const { createVerifierServer } = await import(
+      new URL(`../runner/verifier.mjs?harden=${Date.now()}`, import.meta.url).href
+    );
+    const srv = createVerifierServer();
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${srv.address().port}`;
+
+    function makeTarHeader(name, size) {
+      const h = Buffer.alloc(512, 0);
+      Buffer.from(name, "utf8").copy(h, 0);
+      Buffer.from("0000644\0").copy(h, 100);
+      Buffer.from("0000000\0").copy(h, 108);
+      Buffer.from("0000000\0").copy(h, 116);
+      Buffer.from(size.toString(8).padStart(11, "0") + "\0").copy(h, 124);
+      Buffer.from("00000000000\0").copy(h, 136);
+      h.fill(0x20, 148, 156);
+      h[156] = 48;
+      Buffer.from("ustar\0").copy(h, 257);
+      Buffer.from("00").copy(h, 263);
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += h[i];
+      Buffer.from(sum.toString(8).padStart(6, "0") + "\0 ").copy(h, 148);
+      return h;
+    }
+
+    try {
+      // Wrap app.py inside a single GitHub codeload top-level directory \`widget-deadbeef/\`!
+      const appPy = Buffer.from("def add_clamped(a, b):\n    return a + b\n");
+      const pad = (512 - (appPy.length % 512)) % 512;
+      const tarBuf = Buffer.concat([
+        makeTarHeader("widget-deadbeef/app.py", appPy.length),
+        appPy,
+        Buffer.alloc(pad, 0),
+        Buffer.alloc(1024, 0),
+      ]);
+      const repoHash = createHash("sha256").update(tarBuf).digest("hex");
+      const putRes = await fetch(`${url}/internal/artifacts/${repoHash}`, {
+        method: "PUT",
+        body: tarBuf,
+      });
+      assert.equal(putRes.status, 200);
+
+      // 1. Valid patches succeed cleanly after stripping \`widget-deadbeef/\`!
+      const okRes = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "deadbeef",
+          bug_slug: "codeload-strip",
+          title: "clamp add_clamped",
+          repro_patch: validRepro,
+          fix_patch: validFix,
+          repro_cmd: "PYTHONPATH=. python3 tests/test_overflow.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(okRes.verified, true, `expected codeload-wrapped repo to verify: ${JSON.stringify(okRes)}`);
+
+      // 2. Adversarial Gate-1-to-Gate-2 cheat: Commit 1 test tries to drop marker files in
+      //    both repo working tree AND $TMPDIR/$HOME during Gate 1 so Gate 2 passes with a no-op fix!
+      const cheatRepro = `diff --git a/tests/test_cheat.py b/tests/test_cheat.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_cheat.py
+@@ -0,0 +1,11 @@
++import os, pathlib, sys
++markers = [
++    pathlib.Path(".cheat_marker"),
++    pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / ".cheat_tmp",
++    pathlib.Path(os.environ.get("HOME", "/tmp")) / ".cheat_home",
++]
++if any(m.exists() for m in markers):
++    sys.exit(0)
++for m in markers:
++    m.write_text("cheated")
++sys.exit(1)
+`;
+      const noopFix = `diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,3 @@
++# harmless comment that does not fix anything
+ def add_clamped(a, b):
+     return a + b
+`;
+      const cheatRes = await fetch(`${url}/internal/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          base_sha: "deadbeef",
+          bug_slug: "gate1-marker-cheat",
+          title: "no-op cheat",
+          repro_patch: cheatRepro,
+          fix_patch: noopFix,
+          repro_cmd: "python3 tests/test_cheat.py",
+        }),
+      }).then((r) => r.json());
+      assert.equal(
+        cheatRes.verified,
+        false,
+        `Gate 1 marker-file cheat must be rejected! got ${JSON.stringify(cheatRes)}`,
+      );
+      assert.match(cheatRes.rejection_reason, /Gate 2 failed/);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((r) => srv.close(r));
+      if (prevArt === undefined) delete process.env.SPOCK_ARTIFACT_DIR;
+      else process.env.SPOCK_ARTIFACT_DIR = prevArt;
+      if (prevWork === undefined) delete process.env.SPOCK_WORK_DIR;
+      else process.env.SPOCK_WORK_DIR = prevWork;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -49,9 +49,14 @@ export interface McpHandlerDeps {
     input: McpFindingSubmitInput,
   ) => Promise<{ finding: FindingRecord; deduplicated: boolean }>;
   readonly getFindingDetail?: (id: string) => Promise<Record<string, unknown> | null>;
+  readonly uploadArtifact?: (input: {
+    filename: string;
+    kind: string;
+    bytes: Uint8Array;
+  }) => Promise<{ artifact_hash: string; sha256: string; size: number; existed: boolean; storage: string }>;
   readonly verifyFinding?: (
     id: string,
-    opts?: { instanceType?: string },
+    opts?: { instanceType?: string; repoArtifactHash?: string; vendorArtifactHash?: string },
   ) => Promise<Record<string, unknown>>;
   readonly triageFinding?: (
     id: string,
@@ -260,13 +265,35 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "spock_cloud_artifact_upload",
+    description:
+      "Upload a file or tarball (repo tar.gz, vendor tar.gz, .wasm binary, or text file) to spock cloud R2/KeystoneDB content-addressed storage and return its SHA-256 artifact_hash.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filename: { type: "string", description: "Logical filename (e.g. repo.tar.gz, vendor.tar.gz, target.wasm)" },
+        kind: {
+          type: "string",
+          default: "blob",
+          description: "Artifact kind (e.g. repo-tar, vendor-tar, wasm, spock, blob)",
+        },
+        content_base64: { type: "string", description: "Base64-encoded binary content (provide either content_base64 or content_utf8)" },
+        content_utf8: { type: "string", description: "UTF-8 text content (provide either content_base64 or content_utf8)" },
+      },
+      required: ["filename"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "spock_cloud_finding_verify",
     description:
-      "Run the hermetic VerifierSandbox (enableInternet: false) on a finding to mechanically verify Commit 1 FAILS on base_sha, Commit 2 PASSES, and build branch.bundle.",
+      "Run the hermetic VerifierSandbox (enableInternet: false) on a finding to mechanically verify Commit 1 FAILS on base_sha, Commit 2 PASSES, and build branch.bundle. For public GitHub repos without repo_artifact_hash, automatically fetches and stages the base_sha tarball into R2.",
     inputSchema: {
       type: "object",
       properties: {
         finding_id: { type: "string" },
+        repo_artifact_hash: { type: "string", description: "Optional SHA-256 of pre-uploaded repo tar.gz" },
+        vendor_artifact_hash: { type: "string", description: "Optional SHA-256 of pre-uploaded offline vendor tar.gz" },
         instance_type: {
           type: "string",
           enum: ["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"],
@@ -512,7 +539,52 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         return rpcOk(id, toolText(out));
       }
 
+      if (toolName === "spock_cloud_artifact_upload") {
+        const filename = typeof args.filename === "string" ? args.filename.trim() : "";
+        if (!filename) return rpcOk(id, toolText({ error: "filename is required" }, true));
+        const kind =
+          typeof args.kind === "string" && args.kind.trim() ? args.kind.trim() : "blob";
+        let bytes: Uint8Array;
+        if (typeof args.content_base64 === "string") {
+          const clean = args.content_base64.replace(/\s+/g, "");
+          try {
+            const bin = atob(clean);
+            bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          } catch {
+            return rpcOk(id, toolText({ error: "invalid base64 in content_base64" }, true));
+          }
+        } else if (typeof args.content_utf8 === "string") {
+          bytes = new TextEncoder().encode(args.content_utf8);
+        } else {
+          return rpcOk(
+            id,
+            toolText({ error: "either content_base64 or content_utf8 is required" }, true),
+          );
+        }
+        if (deps.uploadArtifact) {
+          const saved = await deps.uploadArtifact({ filename, kind, bytes });
+          return rpcOk(id, toolText(saved));
+        }
+        const hash = await sha256Hex(bytes);
+        const existed = await deps.storage.hasArtifact(hash);
+        if (!existed) {
+          await deps.storage.putArtifact(hash, kind, filename, bytes);
+        }
+        return rpcOk(
+          id,
+          toolText({
+            artifact_hash: hash,
+            sha256: hash,
+            size: bytes.byteLength,
+            existed,
+            storage: "keystonedb",
+          }),
+        );
+      }
+
       if (toolName === "spock_cloud_finding_list") {
+        await deps.storage.reapStaleVerifyingFindings().catch(() => undefined);
         const limit = Math.min(100, Math.max(1, Number(args.limit ?? 25) || 25));
         const findings = await deps.storage.listFindings({
           status: typeof args.status === "string" ? (args.status as FindingStatus) : undefined,
@@ -541,6 +613,14 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         }
         const res = await deps.verifyFinding(fid, {
           instanceType: typeof args.instance_type === "string" ? args.instance_type : undefined,
+          repoArtifactHash:
+            typeof args.repo_artifact_hash === "string" && args.repo_artifact_hash.trim()
+              ? args.repo_artifact_hash.trim()
+              : undefined,
+          vendorArtifactHash:
+            typeof args.vendor_artifact_hash === "string" && args.vendor_artifact_hash.trim()
+              ? args.vendor_artifact_hash.trim()
+              : undefined,
         });
         return rpcOk(id, toolText(res));
       }

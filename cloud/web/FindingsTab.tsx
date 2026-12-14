@@ -314,7 +314,7 @@ export function FindingsTab({
                     Bundle
                   </a>
                 )}
-                {active.repoArtifactHash && (
+                {(active.repoArtifactHash || active.visibility === "public") && (
                   <Button
                     size="sm"
                     variant="secondary"
