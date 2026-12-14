@@ -666,6 +666,16 @@ impl Gen<'_, '_> {
         self.b.inst_results(call)[0]
     }
 
+    /// Calls helper `h` with the context and pre-evaluated SSA `Value`s, returning its result
+    /// directly in a register (zero `vm.regs` traffic, zero error branch for infallible ops).
+    fn call_vals(&mut self, h: H, args: &[Value]) -> Value {
+        let mut vals = Vec::with_capacity(args.len() + 1);
+        vals.push(self.ctx);
+        vals.extend_from_slice(args);
+        let call = self.b.ins().call(self.helpers[h as usize], &vals);
+        self.b.inst_results(call)[0]
+    }
+
     /// Leaves the run with `r` if it is negative: a helper failed or panicked.
     fn check(&mut self, r: Value) {
         let cont = self.b.create_block();
@@ -991,7 +1001,12 @@ impl Gen<'_, '_> {
                 self.b.switch_to_block(done);
             }
             Inst::BuildFinish { b, dst, kind } => {
-                self.fallible(H::BuildFinish, &[b.into(), r(dst), kind as i64, at]);
+                if kind != Build::Map && self.code.limited[b as usize].is_none() {
+                    let w = self.call(H::BuildFast, &[b.into(), kind as i64]);
+                    self.set(dst, w);
+                } else {
+                    self.fallible(H::BuildFinish, &[b.into(), r(dst), kind as i64, at]);
+                }
             }
             Inst::Op1 { op: Op1::Not, dst, a } => {
                 let v = self.reg(a);
@@ -1064,6 +1079,21 @@ impl Gen<'_, '_> {
                 self.give_back(done, dst);
                 self.joined(done, dst);
             }
+            Inst::Op1 { op: Op1::Keys, dst, a } => {
+                let va = self.reg(a);
+                let w = self.call_vals(H::Op1Keys, &[va]);
+                self.set(dst, w);
+            }
+            Inst::Op1 { op: Op1::Elements, dst, a } => {
+                let va = self.reg(a);
+                let w = self.call_vals(H::Op1Elements, &[va]);
+                self.set(dst, w);
+            }
+            Inst::Op1 { op: Op1::UnionAll, dst, a } => {
+                let va = self.reg(a);
+                let w = self.call_vals(H::Op1UnionAll, &[va]);
+                self.set(dst, w);
+            }
             Inst::Op1 { op, dst, a } => {
                 self.fallible(H::Op1, &[op as i64, r(dst), r(a), at]);
             }
@@ -1105,8 +1135,49 @@ impl Gen<'_, '_> {
             Inst::Op2 { op: op @ (Op2::Get | Op2::HasKey), dst, a, b } => {
                 self.lookup(op, dst, a, b, at)
             }
+            Inst::Op2 {
+                op:
+                    op @ (Op2::With
+                    | Op2::Without
+                    | Op2::Union
+                    | Op2::Intersect
+                    | Op2::Diff
+                    | Op2::Subset
+                    | Op2::Push
+                    | Op2::Concat
+                    | Op2::Remove),
+                dst,
+                a,
+                b,
+            } => {
+                let (va, vb) = (self.reg(a), self.reg(b));
+                let h = match op {
+                    Op2::With => H::Op2With,
+                    Op2::Without => H::Op2Without,
+                    Op2::Union => H::Op2Union,
+                    Op2::Intersect => H::Op2Intersect,
+                    Op2::Diff => H::Op2Diff,
+                    Op2::Subset => H::Op2Subset,
+                    Op2::Push => H::Op2Push,
+                    Op2::Concat => H::Op2Concat,
+                    Op2::Remove => H::Op2Remove,
+                    _ => unreachable!(),
+                };
+                let w = self.call_vals(h, &[va, vb]);
+                self.set(dst, w);
+            }
             Inst::Op2 { op, dst, a, b } => {
                 self.fallible(H::Op2, &[op as i64, r(dst), r(a), r(b), at]);
+            }
+            Inst::Op3 { op: Op3::Put, dst, a, b, c } => {
+                let (va, vb, vc) = (self.reg(a), self.reg(b), self.reg(c));
+                let w = self.call_vals(H::Op3Put, &[va, vb, vc]);
+                self.set(dst, w);
+            }
+            Inst::Op3 { op: Op3::InMaps, dst, a, b, c } => {
+                let (va, vb, vc) = (self.reg(a), self.reg(b), self.reg(c));
+                let w = self.call_vals(H::Op3InMaps, &[va, vb, vc]);
+                self.set(dst, w);
             }
             Inst::Op3 { op, dst, a, b, c } => {
                 self.fallible(H::Op3, &[op as i64, r(dst), r(a), r(b), r(c), at]);
@@ -1129,7 +1200,9 @@ impl Gen<'_, '_> {
                 self.set(dst, w);
             }
             Inst::SetField { dst, src, index, value } => {
-                self.call(H::SetField, &[r(dst), r(src), index.into(), r(value)]);
+                let (vt, vi, vv) = (self.reg(src), self.imm(index), self.reg(value));
+                let w = self.call_vals(H::SetField, &[vt, vi, vv]);
+                self.set(dst, w);
             }
             Inst::Payload { dst, src, index } => {
                 // A constructor with a payload is a store entry: its `Ctor` word, then its
@@ -1566,6 +1639,21 @@ enum H {
     Text,
     Float,
     Rational,
+    BuildFast,
+    Op1Keys,
+    Op1Elements,
+    Op1UnionAll,
+    Op2With,
+    Op2Without,
+    Op2Union,
+    Op2Intersect,
+    Op2Diff,
+    Op2Subset,
+    Op2Push,
+    Op2Concat,
+    Op2Remove,
+    Op3Put,
+    Op3InMaps,
 }
 
 type Helper = (&'static str, *const u8, usize);
@@ -1592,7 +1680,7 @@ const HELPERS: &[Helper] = &[
     ("spock_op1", h_op1 as *const u8, 4),
     ("spock_op2", h_op2 as *const u8, 5),
     ("spock_op3", h_op3 as *const u8, 6),
-    ("spock_set_field", h_set_field as *const u8, 4),
+    ("spock_set_field", h_set_field as *const u8, 3),
     ("spock_payload", h_payload as *const u8, 3),
     ("spock_call_fn", h_call_fn as *const u8, 5),
     ("spock_ret_fn", h_ret_fn as *const u8, 1),
@@ -1602,6 +1690,21 @@ const HELPERS: &[Helper] = &[
     ("spock_text", h_text as *const u8, 1),
     ("spock_float", h_float as *const u8, 1),
     ("spock_rational", h_rational as *const u8, 1),
+    ("spock_build_fast", h_build_fast as *const u8, 2),
+    ("spock_op1_keys", h_op1_keys as *const u8, 1),
+    ("spock_op1_elements", h_op1_elements as *const u8, 1),
+    ("spock_op1_union_all", h_op1_union_all as *const u8, 1),
+    ("spock_op2_with", h_op2_with as *const u8, 2),
+    ("spock_op2_without", h_op2_without as *const u8, 2),
+    ("spock_op2_union", h_op2_union as *const u8, 2),
+    ("spock_op2_intersect", h_op2_intersect as *const u8, 2),
+    ("spock_op2_diff", h_op2_diff as *const u8, 2),
+    ("spock_op2_subset", h_op2_subset as *const u8, 2),
+    ("spock_op2_push", h_op2_push as *const u8, 2),
+    ("spock_op2_concat", h_op2_concat as *const u8, 2),
+    ("spock_op2_remove", h_op2_remove as *const u8, 2),
+    ("spock_op3_put", h_op3_put as *const u8, 3),
+    ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3),
 ];
 
 /// A run's state, as a helper sees it.
@@ -1642,7 +1745,8 @@ impl Run<'_> {
     }
 }
 
-/// Runs `f` on the run of `ctx`, catching a panic for the run to raise again.
+/// Runs `f` on the run of `ctx`, catching a panic for the run to raise again. Used for
+/// `h_emit` which invokes an external caller sink.
 fn helper(ctx: *mut Ctx, f: impl FnOnce(&mut Run) -> i64) -> i64 {
     // SAFETY: machine code passes the context of the run it is in, which lives until the
     // run returns, and the VM, heap and sink it points to are the run's.
@@ -1662,19 +1766,36 @@ fn helper(ctx: *mut Ctx, f: impl FnOnce(&mut Run) -> i64) -> i64 {
     }
 }
 
+/// Fast path for pure internal runtime helpers that never invoke user callbacks, avoiding
+/// per-call `__rust_try` / `catch_unwind` frame setup on hot instructions.
+#[inline(always)]
+fn helper_fast(ctx: *mut Ctx, f: impl FnOnce(&mut Run) -> i64) -> i64 {
+    // SAFETY: same lifetime invariant as [`helper`].
+    let ctx = unsafe { &mut *ctx };
+    let vm = unsafe { &mut *ctx.vm.cast::<Vm<'static, 'static>>() };
+    let heap = unsafe { &mut *ctx.heap.cast::<Heap<'static>>() };
+    f(&mut Run { ctx, vm, heap })
+}
+
+#[inline(always)]
+fn heap_of<'a>(ctx: *mut Ctx) -> &'a mut Heap<'static> {
+    // SAFETY: machine code passes the active run's Ctx whose heap outlives the call.
+    unsafe { &mut *(*ctx).heap.cast::<Heap<'static>>() }
+}
+
 fn src_of(src: i64) -> Src {
     if src == Src::Cur as i64 { Src::Cur } else { Src::Next }
 }
 
 extern "C" fn h_fresh(ctx: *mut Ctx) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         r.vm.fresh();
         0
     })
 }
 
 extern "C" fn h_get_slot(ctx: *mut Ctx, dst: i64, src: i64, field: i64, key: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let key = r.reg(key);
         let cur = r.cur();
         let w = r.vm.get_slot(r.heap, cur, src_of(src), field as u32, key);
@@ -1683,7 +1804,7 @@ extern "C" fn h_get_slot(ctx: *mut Ctx, dst: i64, src: i64, field: i64, key: i64
 }
 
 extern "C" fn h_has_slot(ctx: *mut Ctx, dst: i64, src: i64, field: i64, key: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let key = r.reg(key);
         let cur = r.cur();
         let has = r.vm.has_slot(r.heap, cur, src_of(src), field as u32, key);
@@ -1693,7 +1814,7 @@ extern "C" fn h_has_slot(ctx: *mut Ctx, dst: i64, src: i64, field: i64, key: i64
 }
 
 extern "C" fn h_put_slot(ctx: *mut Ctx, field: i64, key: i64, src: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let (key, v) = (r.reg(key), r.reg(src));
         r.vm.put_slot(r.heap, field as u32, key, v);
         0
@@ -1701,7 +1822,7 @@ extern "C" fn h_put_slot(ctx: *mut Ctx, field: i64, key: i64, src: i64) -> i64 {
 }
 
 extern "C" fn h_load_field(ctx: *mut Ctx, dst: i64, src: i64, field: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let cur = r.cur();
         let w = r.vm.load_field(r.heap, cur, src_of(src), field as u32);
         r.set(dst, w);
@@ -1710,7 +1831,7 @@ extern "C" fn h_load_field(ctx: *mut Ctx, dst: i64, src: i64, field: i64) -> i64
 }
 
 extern "C" fn h_store_field(ctx: *mut Ctx, field: i64, src: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let map = r.reg(src);
         r.vm.store_field(r.heap, field as u32, map);
         0
@@ -1718,7 +1839,7 @@ extern "C" fn h_store_field(ctx: *mut Ctx, field: i64, src: i64) -> i64 {
 }
 
 extern "C" fn h_store_map_at(ctx: *mut Ctx, field: i64, keys: i64, vals: i64, idx: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let (keys, vals, idx) = (r.reg(keys), r.reg(vals), r.reg(idx));
         r.vm.store_map_at(r.heap, field as u32, keys, vals, idx);
         0
@@ -1726,7 +1847,7 @@ extern "C" fn h_store_map_at(ctx: *mut Ctx, field: i64, keys: i64, vals: i64, id
 }
 
 extern "C" fn h_push(ctx: *mut Ctx, ret: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         r.vm.stack.push(ret as u32);
         0
     })
@@ -1734,7 +1855,7 @@ extern "C" fn h_push(ctx: *mut Ctx, ret: i64) -> i64 {
 
 /// The number to return to, or -1 when the run returns.
 extern "C" fn h_ret(ctx: *mut Ctx) -> i64 {
-    helper(ctx, |r| r.vm.ret(r.ctx.base).map_or(-1, i64::from))
+    helper_fast(ctx, |r| r.vm.ret(r.ctx.base).map_or(-1, i64::from))
 }
 
 /// 0 to go on, `STOPPED` if the sink or the split stopped the run. Machine code has copied
@@ -1753,7 +1874,7 @@ extern "C" fn h_emit(ctx: *mut Ctx, site: i64, at: i64) -> i64 {
 
 /// 0 to run the iteration, 1 to skip it, 2 to stop.
 extern "C" fn h_split(ctx: *mut Ctx, it: i64, nested: i64) -> i64 {
-    helper(ctx, |r| match r.vm.split(it as u32, nested != 0) {
+    helper_fast(ctx, |r| match r.vm.split(it as u32, nested != 0) {
         Enter::Run => 0,
         Enter::Skip => 1,
         Enter::Stop => 2,
@@ -1761,14 +1882,14 @@ extern "C" fn h_split(ctx: *mut Ctx, it: i64, nested: i64) -> i64 {
 }
 
 extern "C" fn h_unsplit(ctx: *mut Ctx) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         r.vm.unsplit();
         0
     })
 }
 
 extern "C" fn h_fail(ctx: *mut Ctx, message: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let e = r.vm.fail(message as u32);
         r.fail(e, at)
     })
@@ -1782,7 +1903,7 @@ extern "C" fn h_iter_range(
     inclusive: i64,
     at: i64,
 ) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let (lo, hi) = (r.reg(lo), r.reg(hi));
         match r.vm.iter_range(r.heap, it as u32, lo, hi, inclusive != 0) {
             Ok(()) => 0,
@@ -1792,7 +1913,7 @@ extern "C" fn h_iter_range(
 }
 
 extern "C" fn h_iter_maps(ctx: *mut Ctx, it: i64, keys: i64, vals: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let (keys, vals) = (r.reg(keys), r.reg(vals));
         match r.vm.iter_maps(r.heap, it as u32, keys, vals) {
             Ok(()) => 0,
@@ -1802,7 +1923,7 @@ extern "C" fn h_iter_maps(ctx: *mut Ctx, it: i64, keys: i64, vals: i64, at: i64)
 }
 
 extern "C" fn h_iter_subsets(ctx: *mut Ctx, it: i64, src: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let src = r.reg(src);
         match r.vm.iter_subsets(r.heap, it as u32, src) {
             Ok(()) => 0,
@@ -1813,7 +1934,7 @@ extern "C" fn h_iter_subsets(ctx: *mut Ctx, it: i64, src: i64, at: i64) -> i64 {
 
 /// Machine code calls this only for a builder that is full.
 extern "C" fn h_build_push(ctx: *mut Ctx, b: i64, src: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let w = r.reg(src);
         match r.vm.build_push(r.heap, b as u32, w) {
             Ok(()) => 0,
@@ -1826,9 +1947,17 @@ const BUILDS: [Build; 6] =
     [Build::Set, Build::Seq, Build::Map, Build::SortedMap, Build::Tuple, Build::Data];
 
 extern "C" fn h_build_finish(ctx: *mut Ctx, b: i64, dst: i64, kind: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let w = r.vm.build_finish(r.heap, b as u32, BUILDS[kind as usize]);
         r.tri(w, dst, at)
+    })
+}
+
+extern "C" fn h_build_fast(ctx: *mut Ctx, b: i64, kind: i64) -> i64 {
+    helper_fast(ctx, |r| {
+        let w = super::build(r.heap, BUILDS[kind as usize], &mut r.vm.builders[b as usize], false)
+            .expect("infallible build");
+        w.raw() as i64
     })
 }
 
@@ -1851,10 +1980,22 @@ const OP1S: [Op1; 15] = [
 ];
 
 extern "C" fn h_op1(ctx: *mut Ctx, op: i64, dst: i64, a: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let w = op1(r.heap, OP1S[op as usize], r.reg(a));
         r.tri(w, dst, at)
     })
+}
+
+extern "C" fn h_op1_keys(ctx: *mut Ctx, a: i64) -> i64 {
+    heap_of(ctx).keys(Word::from_bits(a as u64)).raw() as i64
+}
+
+extern "C" fn h_op1_elements(ctx: *mut Ctx, a: i64) -> i64 {
+    heap_of(ctx).elements(Word::from_bits(a as u64)).raw() as i64
+}
+
+extern "C" fn h_op1_union_all(ctx: *mut Ctx, a: i64) -> i64 {
+    heap_of(ctx).union_all(Word::from_bits(a as u64)).raw() as i64
 }
 
 const OP2S: [Op2; 33] = [
@@ -1894,14 +2035,57 @@ const OP2S: [Op2; 33] = [
 ];
 
 extern "C" fn h_op2(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let w = op2(r.heap, OP2S[op as usize], r.reg(a), r.reg(b));
         r.tri(w, dst, at)
     })
 }
 
+extern "C" fn h_op2_with(ctx: *mut Ctx, s: i64, x: i64) -> i64 {
+    heap_of(ctx).with_element(Word::from_bits(s as u64), Word::from_bits(x as u64)).raw() as i64
+}
+
+extern "C" fn h_op2_without(ctx: *mut Ctx, s: i64, x: i64) -> i64 {
+    heap_of(ctx).without_element(Word::from_bits(s as u64), Word::from_bits(x as u64)).raw() as i64
+}
+
+extern "C" fn h_op2_union(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    heap_of(ctx)
+        .set_op(crate::rt::SetOp::Union, Word::from_bits(a as u64), Word::from_bits(b as u64))
+        .raw() as i64
+}
+
+extern "C" fn h_op2_intersect(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    heap_of(ctx)
+        .set_op(crate::rt::SetOp::Intersect, Word::from_bits(a as u64), Word::from_bits(b as u64))
+        .raw() as i64
+}
+
+extern "C" fn h_op2_diff(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    heap_of(ctx)
+        .set_op(crate::rt::SetOp::Diff, Word::from_bits(a as u64), Word::from_bits(b as u64))
+        .raw() as i64
+}
+
+extern "C" fn h_op2_subset(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    Word::bool(heap_of(ctx).subset(Word::from_bits(a as u64), Word::from_bits(b as u64))).raw()
+        as i64
+}
+
+extern "C" fn h_op2_push(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    heap_of(ctx).push(Word::from_bits(a as u64), Word::from_bits(b as u64)).raw() as i64
+}
+
+extern "C" fn h_op2_concat(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    heap_of(ctx).concat(Word::from_bits(a as u64), Word::from_bits(b as u64)).raw() as i64
+}
+
+extern "C" fn h_op2_remove(ctx: *mut Ctx, a: i64, b: i64) -> i64 {
+    heap_of(ctx).remove(Word::from_bits(a as u64), Word::from_bits(b as u64)).raw() as i64
+}
+
 extern "C" fn h_bitvec(ctx: *mut Ctx, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         // The PC identifies the instruction in the same Code used by the VM,
         // including any type embedded in a checked cast.
         let Inst::BitVec { op, dst, a, b } = r.vm.code.insts[at as usize] else {
@@ -1914,7 +2098,7 @@ extern "C" fn h_bitvec(ctx: *mut Ctx, at: i64) -> i64 {
 }
 
 extern "C" fn h_text(ctx: *mut Ctx, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let Inst::Text { op, dst, a, b, c, option_ty } = r.vm.code.insts[at as usize] else {
             unreachable!("the text helper is called only for a text instruction");
         };
@@ -1927,7 +2111,7 @@ extern "C" fn h_text(ctx: *mut Ctx, at: i64) -> i64 {
 }
 
 extern "C" fn h_float(ctx: *mut Ctx, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let Inst::Float { op, dst, a, b } = r.vm.code.insts[at as usize] else {
             unreachable!("the float helper is called only for a float instruction");
         };
@@ -1939,7 +2123,7 @@ extern "C" fn h_float(ctx: *mut Ctx, at: i64) -> i64 {
 }
 
 extern "C" fn h_rational(ctx: *mut Ctx, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let Inst::Rational { op, dst, a, b } = r.vm.code.insts[at as usize] else {
             unreachable!("the rational helper is called only for a rational instruction");
         };
@@ -1953,24 +2137,36 @@ extern "C" fn h_rational(ctx: *mut Ctx, at: i64) -> i64 {
 const OP3S: [Op3; 5] = [Op3::Put, Op3::SetIndex, Op3::Slice, Op3::MapAt, Op3::InMaps];
 
 extern "C" fn h_op3(ctx: *mut Ctx, op: i64, dst: i64, a: i64, b: i64, c: i64, at: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let (a, b, c) = (r.reg(a), r.reg(b), r.reg(c));
         let w = op3(r.heap, OP3S[op as usize], a, b, c);
         r.tri(w, dst, at)
     })
 }
 
-extern "C" fn h_set_field(ctx: *mut Ctx, dst: i64, src: i64, index: i64, value: i64) -> i64 {
-    helper(ctx, |r| {
-        let (t, v) = (r.reg(src), r.reg(value));
-        let w = r.heap.set_field(t, index as u32, v);
-        r.set(dst, w);
-        0
-    })
+extern "C" fn h_op3_put(ctx: *mut Ctx, m: i64, k: i64, v: i64) -> i64 {
+    heap_of(ctx)
+        .put(Word::from_bits(m as u64), Word::from_bits(k as u64), Word::from_bits(v as u64))
+        .raw() as i64
+}
+
+extern "C" fn h_op3_in_maps(ctx: *mut Ctx, m: i64, k: i64, v: i64) -> i64 {
+    Word::bool(heap_of(ctx).in_maps(
+        Word::from_bits(m as u64),
+        Word::from_bits(k as u64),
+        Word::from_bits(v as u64),
+    ))
+    .raw() as i64
+}
+
+extern "C" fn h_set_field(ctx: *mut Ctx, t: i64, index: i64, value: i64) -> i64 {
+    heap_of(ctx)
+        .set_field(Word::from_bits(t as u64), index as u32, Word::from_bits(value as u64))
+        .raw() as i64
 }
 
 extern "C" fn h_payload(ctx: *mut Ctx, dst: i64, src: i64, index: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let w = r.heap.payload(r.reg(src), index as u32);
         r.set(dst, w);
         0
@@ -1980,7 +2176,7 @@ extern "C" fn h_payload(ctx: *mut Ctx, dst: i64, src: i64, index: i64) -> i64 {
 /// Enters the function, as [`Vm::enter`] says; machine code then jumps to the body. The
 /// frame returns to the dispatch number `ret`.
 extern "C" fn h_call_fn(ctx: *mut Ctx, func: i64, args: i64, dst: i64, ret: i64, at: i64) -> i64 {
-    helper(ctx, |r| match r.vm.call_fn(func as u32, args as u32, dst as Reg, ret as usize) {
+    helper_fast(ctx, |r| match r.vm.call_fn(func as u32, args as u32, dst as Reg, ret as usize) {
         Ok(_) => 0,
         Err(e) => r.fail(e, at),
     })
@@ -1988,11 +2184,11 @@ extern "C" fn h_call_fn(ctx: *mut Ctx, func: i64, args: i64, dst: i64, ret: i64,
 
 /// Leaves the function, as [`Vm::leave`] says, and returns the dispatch number to go to.
 extern "C" fn h_ret_fn(ctx: *mut Ctx, src: i64) -> i64 {
-    helper(ctx, |r| r.vm.leave(src as Reg) as i64)
+    helper_fast(ctx, |r| r.vm.leave(src as Reg) as i64)
 }
 
 extern "C" fn h_stack_mark(ctx: *mut Ctx, dst: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let w = r.vm.stack_mark();
         r.set(dst, w);
         0
@@ -2000,7 +2196,7 @@ extern "C" fn h_stack_mark(ctx: *mut Ctx, dst: i64) -> i64 {
 }
 
 extern "C" fn h_stack_reset(ctx: *mut Ctx, src: i64) -> i64 {
-    helper(ctx, |r| {
+    helper_fast(ctx, |r| {
         let depth = r.reg(src);
         r.vm.stack_reset(depth);
         0
@@ -2021,6 +2217,7 @@ mod tests {
         assert_eq!(HELPERS[H::Text as usize], ("spock_text", h_text as *const u8, 1));
         assert_eq!(HELPERS[H::Float as usize], ("spock_float", h_float as *const u8, 1));
         assert_eq!(HELPERS[H::Rational as usize], ("spock_rational", h_rational as *const u8, 1));
-        assert_eq!(HELPERS.len(), H::Rational as usize + 1);
+        assert_eq!(HELPERS[H::Op3InMaps as usize], ("spock_op3_in_maps", h_op3_in_maps as *const u8, 3));
+        assert_eq!(HELPERS.len(), H::Op3InMaps as usize + 1);
     }
 }
