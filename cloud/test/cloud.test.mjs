@@ -1713,6 +1713,63 @@ new file mode 100644
         }),
       }).then((r) => r.json());
       assert.equal(okRes.verified, true, `expected codeload-wrapped repo to verify: ${JSON.stringify(okRes)}`);
+      const {
+        parseGitBundle,
+        buildReceivePackBody,
+        buildAuthenticatedCloneUrl,
+        buildAgentReproPrompt,
+        findingArtifactRepoName,
+      } = await import("../src/artifacts_git.ts");
+      const bundleBytes = Buffer.from(okRes.bundle_base64, "base64");
+      const parsedBundle = parseGitBundle(bundleBytes);
+      assert.equal(parsedBundle.prerequisites.length, 0, "bundle must be self-contained for empty Artifacts repo");
+      const refNames = parsedBundle.refs.map((r) => r.ref);
+      assert.ok(refNames.includes("refs/heads/main"), `expected refs/heads/main in ${refNames}`);
+      assert.ok(refNames.includes("refs/heads/repro"), `expected refs/heads/repro in ${refNames}`);
+      assert.ok(refNames.includes("refs/heads/base"), `expected refs/heads/base in ${refNames}`);
+      const pushBody = buildReceivePackBody(
+        parsedBundle.refs.map((r) => ({ oldSha: "0".repeat(40), newSha: r.sha, ref: r.ref })),
+        parsedBundle.packBytes,
+      );
+      assert.ok(Buffer.from(pushBody).includes(Buffer.from("PACK")));
+      assert.equal(
+        buildAuthenticatedCloneUrl(
+          "https://acc123.artifacts.cloudflare.net/git/spock-findings/demo.git",
+          "art_v2_x_deadbeef?expires=1893456000",
+        ),
+        "https://x:art_v2_x_deadbeef@acc123.artifacts.cloudflare.net/git/spock-findings/demo.git",
+      );
+      assert.equal(
+        findingArtifactRepoName({ id: "7a762d91-acfc-4184", bugSlug: "chunk_ext_nul" }),
+        "chunk-ext-nul-7a762d91",
+      );
+      const prompt = buildAgentReproPrompt({
+        finding: {
+          id: "7a762d91-acfc-4184",
+          repo: "python-hyper/h11",
+          baseSha: "62c5068c97",
+          bugSlug: "chunk-ext-nul",
+          title: "Chunk extension NUL",
+          severity: "high",
+          ecosystem: "python",
+          visibility: "public",
+          status: "verified",
+          dedupKey: "k",
+          reproCmd: "pytest -q",
+          reproFiles: ["tests/test_repro.py"],
+          fixFiles: ["h11/_readers.py"],
+          r2Prefix: "findings/7a",
+          hasBundle: true,
+          user: "leo",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        cloneUrl: "https://x:art_v2_x_abc@acc.artifacts.cloudflare.net/git/spock-findings/chunk-ext-nul-7a762d91.git",
+        expiresAt: "2026-12-15T00:00:00.000Z",
+      });
+      assert.ok(prompt.includes("P1 (high)"));
+      assert.ok(prompt.includes("git -c credential.helper= clone"));
+      assert.ok(prompt.includes("git checkout origin/repro"));
 
       // 2. Adversarial Gate-1-to-Gate-2 cheat: Commit 1 test tries to drop marker files in
       //    both repo working tree AND $TMPDIR/$HOME during Gate 1 so Gate 2 passes with a no-op fix!

@@ -21,6 +21,7 @@ import {
   MoonIcon,
   PlayIcon,
   ShieldCheckIcon,
+  SidebarSimpleIcon,
   SlidersHorizontalIcon,
   SunIcon,
   TerminalWindowIcon,
@@ -309,6 +310,45 @@ export function App() {
     initialRoute.tab === "findings" ? initialRoute.itemId : null,
   );
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem("spock_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("spock_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "[" || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      toggleSidebarCollapsed();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleSidebarCollapsed]);
   const [mode, setMode] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.mode === "dark" ? "dark" : "light",
   );
@@ -720,127 +760,190 @@ export function App() {
     selectNav(next);
   };
 
-  const navItemClass = (active: boolean) =>
-    `w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
+  const navItemClass = (active: boolean, collapsed: boolean) =>
+    `w-full flex items-center ${
+      collapsed ? "justify-center px-0" : "justify-between px-2.5"
+    } gap-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
       active
         ? "bg-[var(--spock-surface)] text-[var(--spock-ink)] font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.04)] border border-[var(--spock-hair)]"
         : "border border-transparent text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
     }`;
 
-  const sidebarContent = (
+  const renderSidebar = (collapsed: boolean) => (
     <div className="flex flex-col h-full bg-[var(--spock-sidebar)] border-r border-[var(--spock-hair)] select-none">
       {/* Exact spock.leostera.dev wordmark */}
-      <div className="h-11 px-3.5 flex items-center justify-between border-b border-[var(--spock-hair)] shrink-0">
+      <div
+        className={`h-11 ${
+          collapsed ? "px-2 justify-center" : "px-3 justify-between"
+        } flex items-center border-b border-[var(--spock-hair)] shrink-0`}
+      >
         <button
           type="button"
-          onClick={() => selectNav("findings")}
+          onClick={() => (collapsed ? toggleSidebarCollapsed() : selectNav("findings"))}
+          title={collapsed ? "Expand sidebar ([)" : "Spock"}
           className="spock-wordmark hover:opacity-85 transition-opacity"
         >
-          <img className="spock-mark" src="/spock.svg" width={28} height={28} alt="" />
-          <span>spock</span>
+          <img className="spock-mark" src="/spock.svg" width={28} height={28} alt="spock" />
+          {!collapsed && <span>spock</span>}
         </button>
 
-        <div className="flex items-center gap-1.5">
-          {overview && (
-            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-              v{overview.version}
-            </span>
-          )}
-          <span
-            title={wsStatus === "connected" ? "Live" : wsStatus}
-            className={`size-2 rounded-full ${
-              wsStatus === "connected" ? "bg-emerald-500" : "bg-amber-500"
-            }`}
-          />
-          <button
-            type="button"
-            onClick={() => setSidebarOpen(false)}
-            aria-label="Close sidebar"
-            className="lg:hidden p-1 rounded text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)]"
-          >
-            <XIcon size={15} />
-          </button>
-        </div>
+        {!collapsed && (
+          <div className="flex items-center gap-1">
+            <span
+              title={wsStatus === "connected" ? "Live" : wsStatus}
+              className={`size-2 rounded-full mr-0.5 ${
+                wsStatus === "connected" ? "bg-emerald-500" : "bg-amber-500"
+              }`}
+            />
+            <button
+              type="button"
+              onClick={toggleSidebarCollapsed}
+              title="Collapse sidebar ([)"
+              aria-label="Collapse sidebar"
+              className="hidden lg:inline-flex p-1 rounded text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+            >
+              <SidebarSimpleIcon size={15} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Close sidebar"
+              className="lg:hidden p-1 rounded text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)]"
+            >
+              <XIcon size={15} />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Dense Navigation (real hrefs + pushState routing) */}
-      <nav className="flex-1 overflow-y-auto px-2 py-2.5 space-y-0.5">
-        <a href="/findings" onClick={(e) => handleNavClick(e, "findings")} className={navItemClass(tab === "findings")}>
+      <nav className={`flex-1 overflow-y-auto ${collapsed ? "px-1.5" : "px-2"} py-2.5 space-y-0.5`}>
+        <a
+          href="/findings"
+          title="Findings"
+          onClick={(e) => handleNavClick(e, "findings")}
+          className={navItemClass(tab === "findings", collapsed)}
+        >
           <span className="flex items-center gap-2 min-w-0">
             <BugIcon size={15} weight={tab === "findings" ? "fill" : "regular"} />
-            <span className="truncate">Findings</span>
+            {!collapsed && <span className="truncate">Findings</span>}
           </span>
-          <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-            {verifiedFindingsCount > 0 ? `${verifiedFindingsCount}/${findings.length}` : findings.length}
-          </span>
+          {!collapsed && (
+            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
+              {verifiedFindingsCount > 0 ? `${verifiedFindingsCount}/${findings.length}` : findings.length}
+            </span>
+          )}
         </a>
 
-        <a href="/jobs" onClick={(e) => handleNavClick(e, "jobs")} className={navItemClass(tab === "jobs")}>
+        <a
+          href="/jobs"
+          title="Jobs"
+          onClick={(e) => handleNavClick(e, "jobs")}
+          className={navItemClass(tab === "jobs", collapsed)}
+        >
           <span className="flex items-center gap-2 min-w-0">
             <TerminalWindowIcon size={15} weight={tab === "jobs" ? "fill" : "regular"} />
-            <span className="truncate">Jobs</span>
+            {!collapsed && <span className="truncate">Jobs</span>}
           </span>
-          <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
-            {runningCount > 0 ? `${runningCount}/${jobs.length}` : jobs.length}
-          </span>
+          {!collapsed && (
+            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
+              {runningCount > 0 ? `${runningCount}/${jobs.length}` : jobs.length}
+            </span>
+          )}
         </a>
 
-        <a href="/playground" onClick={(e) => handleNavClick(e, "run")} className={navItemClass(tab === "run")}>
+        <a
+          href="/playground"
+          title="Playground"
+          onClick={(e) => handleNavClick(e, "run")}
+          className={navItemClass(tab === "run", collapsed)}
+        >
           <span className="flex items-center gap-2 min-w-0">
             <CodeIcon size={15} weight={tab === "run" ? "fill" : "regular"} />
-            <span className="truncate">Playground</span>
+            {!collapsed && <span className="truncate">Playground</span>}
           </span>
         </a>
 
-        <a href="/snapshots" onClick={(e) => handleNavClick(e, "snapshots")} className={navItemClass(tab === "snapshots")}>
+        <a
+          href="/snapshots"
+          title="Snapshots"
+          onClick={(e) => handleNavClick(e, "snapshots")}
+          className={navItemClass(tab === "snapshots", collapsed)}
+        >
           <span className="flex items-center gap-2 min-w-0">
             <HardDrivesIcon size={15} weight={tab === "snapshots" ? "fill" : "regular"} />
-            <span className="truncate">Snapshots</span>
+            {!collapsed && <span className="truncate">Snapshots</span>}
           </span>
-          <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">{snapshots.length}</span>
+          {!collapsed && (
+            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">{snapshots.length}</span>
+          )}
         </a>
 
-        <a href="/settings" onClick={(e) => handleNavClick(e, "settings")} className={navItemClass(tab === "settings")}>
+        <a
+          href="/settings"
+          title="Settings"
+          onClick={(e) => handleNavClick(e, "settings")}
+          className={navItemClass(tab === "settings", collapsed)}
+        >
           <span className="flex items-center gap-2 min-w-0">
             <SlidersHorizontalIcon size={15} weight={tab === "settings" ? "fill" : "regular"} />
-            <span className="truncate">Settings</span>
+            {!collapsed && <span className="truncate">Settings</span>}
           </span>
         </a>
       </nav>
 
-      {/* Compact Metrics */}
-      <div className="px-3 py-2 border-t border-[var(--spock-hair)] space-y-1 text-[11px] font-mono shrink-0">
-        <div className="flex items-center justify-between text-[var(--spock-ink-3)]">
-          <span>Runners</span>
-          <span className="text-[var(--spock-ink)]">
-            {config ? `${config.maxInstances === null ? "∞" : config.maxInstances} · ${config.defaultInstanceType}` : "—"}
-          </span>
+      {/* Compact Metrics (expanded only) */}
+      {!collapsed && (
+        <div className="px-3 py-2 border-t border-[var(--spock-hair)] space-y-1 text-[11px] font-mono shrink-0">
+          <div className="flex items-center justify-between text-[var(--spock-ink-3)]">
+            <span>Runners</span>
+            <span className="text-[var(--spock-ink)]">
+              {config ? `${config.maxInstances === null ? "∞" : config.maxInstances} · ${config.defaultInstanceType}` : "—"}
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-[var(--spock-ink-3)]">
+            <span>Active</span>
+            <span className="text-[var(--spock-ink)]">{loading ? "—" : runningCount}</span>
+          </div>
+          <div className="flex items-center justify-between text-[var(--spock-ink-3)]">
+            <span>Cache</span>
+            <span className="text-[var(--spock-ink)]">
+              {overview?.storage.artifacts
+                ? `${overview.storage.artifacts.rows} · ${formatBytes(overview.storage.artifacts.liveBytes)}`
+                : "—"}
+            </span>
+          </div>
         </div>
-        <div className="flex items-center justify-between text-[var(--spock-ink-3)]">
-          <span>Active</span>
-          <span className="text-[var(--spock-ink)]">{loading ? "—" : runningCount}</span>
-        </div>
-        <div className="flex items-center justify-between text-[var(--spock-ink-3)]">
-          <span>Cache</span>
-          <span className="text-[var(--spock-ink)]">
-            {overview?.storage.artifacts
-              ? `${overview.storage.artifacts.rows} · ${formatBytes(overview.storage.artifacts.liveBytes)}`
-              : "—"}
-          </span>
-        </div>
-      </div>
+      )}
 
       {/* Compact User + Controls */}
-      <div className="px-2.5 py-2 border-t border-[var(--spock-hair)] flex items-center justify-between gap-1.5 shrink-0">
-        <span className="text-[11px] font-mono text-[var(--spock-ink-2)] truncate">
-          {overview?.user ?? "spock"}
-        </span>
-        <div className="flex items-center gap-0.5 shrink-0">
+      <div
+        className={`${
+          collapsed ? "px-1.5 py-2 flex-col items-center gap-1" : "px-2.5 py-2 items-center justify-between gap-1.5"
+        } border-t border-[var(--spock-hair)] flex shrink-0`}
+      >
+        {!collapsed ? (
+          <span className="text-[11px] font-mono text-[var(--spock-ink-2)] truncate">
+            {overview?.user ?? "spock"}
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={toggleSidebarCollapsed}
+            title="Expand sidebar ([)"
+            aria-label="Expand sidebar"
+            className="size-7 rounded flex items-center justify-center text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+          >
+            <SidebarSimpleIcon size={15} />
+          </button>
+        )}
+        <div className={`flex ${collapsed ? "flex-col" : ""} items-center gap-0.5 shrink-0`}>
           <RefreshButton onClick={() => void loadOverview()} aria-label="Refresh" />
           <button
             type="button"
             onClick={toggleMode}
             aria-label="Toggle color mode"
+            title={mode === "dark" ? "Switch to light mode" : "Switch to dark mode"}
             className="size-7 rounded flex items-center justify-center text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
           >
             {mode === "dark" ? <SunIcon size={14} /> : <MoonIcon size={14} />}
@@ -852,11 +955,17 @@ export function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-[var(--spock-paper)] text-[var(--spock-ink)]">
-      <aside className="hidden lg:block w-[212px] shrink-0 h-full">{sidebarContent}</aside>
+      <aside
+        className={`hidden lg:block shrink-0 h-full transition-[width] duration-150 ease-out ${
+          sidebarCollapsed ? "w-[52px]" : "w-[212px]"
+        }`}
+      >
+        {renderSidebar(sidebarCollapsed)}
+      </aside>
 
       {sidebarOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
-          <div className="w-[228px] max-w-[80vw] h-full shadow-2xl">{sidebarContent}</div>
+          <div className="w-[228px] max-w-[80vw] h-full shadow-2xl">{renderSidebar(false)}</div>
           <button
             type="button"
             aria-label="Close navigation"

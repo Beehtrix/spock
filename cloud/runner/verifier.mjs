@@ -708,14 +708,23 @@ async function handleVerify(req, signal) {
       }
     }
 
-    // 7. Create exact 2-commit git bundle rooted at base commit on refs/heads/<bug_slug>
+    // 7. Create self-contained 3-commit git bundle (base -> 01-repro -> 02-fix)
+    //    so the Worker can push directly into an empty Cloudflare Artifacts repo
+    //    (`spock-findings`) without needing external network access in this sandbox.
+    await git(["branch", "-f", "base", baseRev]);
+    await git(["branch", "-f", "repro", "HEAD~1"]);
+    await git(["branch", "-f", "main", "HEAD"]);
     const bundlePath = join(jobDir, "branch.bundle");
-    const bnd = await git(["bundle", "create", bundlePath, `^${baseRev}`, `refs/heads/${bug_slug}`]);
+    const bundleRefs = ["refs/heads/base", "refs/heads/repro", "refs/heads/main"];
+    if (!["base", "repro", "main"].includes(bug_slug)) {
+      bundleRefs.push(`refs/heads/${bug_slug}`);
+    }
+    const bnd = await git(["bundle", "create", bundlePath, ...bundleRefs]);
     if (bnd.exit_code !== 0 || !existsSync(bundlePath)) {
       throw new HttpError(500, `git bundle create failed: ${bnd.stderr || bnd.stdout}`);
     }
     const bundleBytes = readFileSync(bundlePath);
-    log(`=== BUNDLE: branch.bundle (${bundleBytes.length} bytes, refs/heads/${bug_slug}) ===`);
+    log(`=== BUNDLE: branch.bundle (${bundleBytes.length} bytes, refs: ${bundleRefs.join(", ")}) ===`);
 
     return {
       verified: true,

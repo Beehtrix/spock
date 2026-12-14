@@ -32,6 +32,12 @@ import {
   type R2ListableBucket,
   sweepExpiredR2Artifacts,
 } from "./coordinator.ts";
+import {
+  type ArtifactsBindingLike,
+  buildAgentReproPrompt,
+  mintFindingReadClone,
+  pushFindingBundleToArtifacts,
+} from "./artifacts_git.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
 import { handleMcpRequest, type McpFindingSubmitInput } from "./mcp.ts";
 import {
@@ -80,6 +86,7 @@ const MAX_SHARDS_PER_REQUEST = 64;
 export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
   SNAPSHOTS?: R2Bucket;
+  FINDING_REPOS?: ArtifactsBindingLike;
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
   VERIFIER_SANDBOX?: DurableObjectNamespace<VerifierSandbox>;
   JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
@@ -1352,7 +1359,14 @@ async function getFindingDetailService(
   env: Env,
   storage: SpockStorage,
   id: string,
-): Promise<Record<string, unknown> | null> {
+): Promise<{
+  finding: FindingRecord;
+  repro_patch: string;
+  fix_patch: string;
+  report_md: string;
+  verifier_log: string;
+  bundle_url: string | null;
+} | null> {
   const finding = await storage.getFinding(id);
   if (!finding) return null;
   let reproPatch = "";
@@ -1588,19 +1602,31 @@ async function verifyFindingService(
     verifier_log?: string;
     bundle_base64?: string;
   };
-  const verifierLog = out.verifier_log ?? "";
-  await env.SNAPSHOTS.put(`${existing.r2Prefix}/verifier.log`, verifierLog, {
-    httpMetadata: { contentType: "text/plain; charset=utf-8" },
-  });
-
+  let verifierLog = out.verifier_log ?? "";
   let hasBundle = false;
+  let artifactRepo = existing.artifactRepo;
+  let artifactRemote = existing.artifactRemote;
   if (out.verified && out.bundle_base64) {
     const bundleBytes = base64ToBytes(out.bundle_base64);
     await env.SNAPSHOTS.put(`${existing.r2Prefix}/branch.bundle`, bundleBytes, {
       httpMetadata: { contentType: "application/octet-stream" },
     });
     hasBundle = true;
+    if (env.FINDING_REPOS) {
+      try {
+        const pushed = await pushFindingBundleToArtifacts(env.FINDING_REPOS, existing, bundleBytes);
+        artifactRepo = pushed.repoName;
+        artifactRemote = pushed.remote;
+        verifierLog = `${verifierLog}\n\n=== ARTIFACTS: published spock-findings/${pushed.repoName} (${pushed.remote}) ===`.trim();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        verifierLog = `${verifierLog}\n\n=== ARTIFACTS WARNING: failed to publish repo: ${msg} ===`.trim();
+      }
+    }
   }
+  await env.SNAPSHOTS.put(`${existing.r2Prefix}/verifier.log`, verifierLog, {
+    httpMetadata: { contentType: "text/plain; charset=utf-8" },
+  });
 
   const updated = await storage.updateFinding(id, {
     status: out.verified ? "verified" : "rejected",
@@ -1609,6 +1635,8 @@ async function verifyFindingService(
     ...(out.repro_exit_code !== undefined ? { reproExitCode: out.repro_exit_code } : {}),
     ...(out.fix_exit_code !== undefined ? { fixExitCode: out.fix_exit_code } : {}),
     ...(out.suite_exit_code !== undefined ? { suiteExitCode: out.suite_exit_code } : {}),
+    ...(artifactRepo ? { artifactRepo } : {}),
+    ...(artifactRemote ? { artifactRemote } : {}),
     hasBundle,
     ...(out.verified ? { verifiedAt: Date.now() } : {}),
   });
@@ -1790,15 +1818,88 @@ async function handlePatchFinding(c: AppContext) {
   return c.json({ finding: updated });
 }
 
+async function handleReproPromptFinding(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const storage = c.get("storage");
+  const detail = await getFindingDetailService(c.env, storage, id);
+  if (!detail) return c.json({ error: "finding not found" }, 404);
+
+  let finding = detail.finding;
+  let cloneUrl: string | null = null;
+  let remote: string | null = finding.artifactRemote ?? null;
+  let repoName: string | null = finding.artifactRepo ?? null;
+  let expiresAt: string | null = null;
+  let source: "artifacts" | "github-fallback" = "github-fallback";
+  let warning: string | null = null;
+
+  if (c.env.FINDING_REPOS) {
+    // Lazily publish a self-contained bundle to `spock-findings` if not published yet.
+    if (!repoName && finding.hasBundle && c.env.SNAPSHOTS) {
+      try {
+        const obj = await c.env.SNAPSHOTS.get(`${finding.r2Prefix}/branch.bundle`);
+        if (obj) {
+          const bundleBytes = new Uint8Array(await obj.arrayBuffer());
+          const pushed = await pushFindingBundleToArtifacts(c.env.FINDING_REPOS, finding, bundleBytes);
+          repoName = pushed.repoName;
+          remote = pushed.remote;
+          const updated = await storage.updateFinding(id, {
+            artifactRepo: pushed.repoName,
+            artifactRemote: pushed.remote,
+          });
+          if (updated) {
+            finding = updated;
+            c.get("publish")({ type: "finding:updated", finding: updated });
+          }
+        }
+      } catch (err) {
+        warning = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (repoName) {
+      try {
+        const minted = await mintFindingReadClone(c.env.FINDING_REPOS, repoName, 24 * 3600);
+        cloneUrl = minted.cloneUrl;
+        remote = minted.remote;
+        expiresAt = minted.expiresAt;
+        source = "artifacts";
+      } catch (err) {
+        warning = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  const prompt = buildAgentReproPrompt({
+    finding,
+    cloneUrl,
+    remote,
+    expiresAt,
+    reproPatch: detail.repro_patch,
+    fixPatch: detail.fix_patch,
+  });
+
+  return c.json({
+    prompt,
+    clone_url: cloneUrl,
+    remote,
+    repo_name: repoName,
+    expires_at: expiresAt,
+    source,
+    ...(warning ? { warning } : {}),
+  });
+}
+
 app.get("/v1/findings", handleListFindings);
 app.post("/v1/findings", handleCreateFinding);
 app.get("/v1/findings/:id", handleGetFinding);
 app.post("/v1/findings/:id/verify", handleVerifyFinding);
+app.post("/v1/findings/:id/repro-prompt", handleReproPromptFinding);
 app.patch("/v1/findings/:id", handlePatchFinding);
 app.get("/api/findings", handleListFindings);
 app.post("/api/findings", handleCreateFinding);
 app.get("/api/findings/:id", handleGetFinding);
 app.post("/api/findings/:id/verify", handleVerifyFinding);
+app.post("/api/findings/:id/repro-prompt", handleReproPromptFinding);
 app.patch("/api/findings/:id", handlePatchFinding);
 
 // Remote Streamable HTTP MCP server.

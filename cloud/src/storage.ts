@@ -200,6 +200,8 @@ export interface FindingRecord {
   readonly reproExitCode?: number;
   readonly fixExitCode?: number;
   readonly suiteExitCode?: number;
+  readonly artifactRepo?: string;
+  readonly artifactRemote?: string;
   readonly reproFiles: readonly string[];
   readonly fixFiles: readonly string[];
   readonly r2Prefix: string;
@@ -952,6 +954,8 @@ export class SpockStorage {
         | "verifiedAt"
         | "repoArtifactHash"
         | "vendorArtifactHash"
+        | "artifactRepo"
+        | "artifactRemote"
       >
     >,
   ): Promise<FindingRecord | null> {

@@ -87,6 +87,8 @@ export interface FindingRecord {
   reproExitCode?: number;
   fixExitCode?: number;
   suiteExitCode?: number;
+  artifactRepo?: string;
+  artifactRemote?: string;
   reproFiles: string[];
   fixFiles: string[];
   r2Prefix: string;
