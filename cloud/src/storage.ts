@@ -143,6 +143,7 @@ export const VALID_INSTANCE_TYPES: ReadonlySet<InstanceTypeName> = new Set<Insta
 export type RepoVisibility = "public" | "private";
 export type CampaignStatus =
   | "active"
+  | "running"
   | "paused"
   | "completed"
   | "budget_exhausted"

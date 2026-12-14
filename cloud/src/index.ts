@@ -38,6 +38,13 @@ import {
   mintFindingReadClone,
   pushFindingBundleToArtifacts,
 } from "./artifacts_git.ts";
+import {
+  type AiBindingLike,
+  CampaignAgentCore,
+  type CampaignAgentState,
+  type CampaignLogEntry,
+  type CampaignStartInput,
+} from "./campaign_agent.ts";
 import { type CloudEvent, EventHub } from "./events.ts";
 import { handleMcpRequest, type McpFindingSubmitInput } from "./mcp.ts";
 import {
@@ -85,11 +92,13 @@ const MAX_SHARDS_PER_REQUEST = 64;
 
 export interface Env extends KeystoneServiceEnv, AuthEnv {
   ASSETS?: Fetcher;
+  AI?: AiBindingLike;
   SNAPSHOTS?: R2Bucket;
   FINDING_REPOS?: ArtifactsBindingLike;
   SPOCK_RUNNER: DurableObjectNamespace<SpockRunner>;
   VERIFIER_SANDBOX?: DurableObjectNamespace<VerifierSandbox>;
   JOB_COORDINATOR: DurableObjectNamespace<SpockJobCoordinator>;
+  CAMPAIGN_AGENT?: DurableObjectNamespace<CampaignAgent>;
   EVENT_HUB: DurableObjectNamespace<EventHub>;
   KEYSTONE_OUTBOX_DRAINER?: DurableObjectNamespace<KeystoneOutboxDrainerDO>;
   SPOCK_CLOUD_VERSION?: string;
@@ -390,7 +399,10 @@ export class VerifierSandbox extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname === "/internal/verify") {
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/internal/verify" || url.pathname === "/internal/explore")
+    ) {
       const rawBody = await request.text();
       const parsed = JSON.parse(rawBody) as {
         repo_artifact_hash?: string;
@@ -401,13 +413,208 @@ export class VerifierSandbox extends DurableObject<Env> {
       const hashes = [parsed.repo_artifact_hash ?? ""];
       if (parsed.vendor_artifact_hash) hashes.push(parsed.vendor_artifact_hash);
       await this.syncHashes(port, hashes);
-      return port.fetch("http://container/internal/verify", {
+      return port.fetch(`http://container${url.pathname}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: rawBody,
       });
     }
     return Response.json({ error: "not found" }, { status: 404 });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Autonomous DST Bug-Hunting `CampaignAgent` Durable Object
+// (Prompt-injection immune: AI binding only, ZERO GitHub/push credentials)
+// ---------------------------------------------------------------------------
+
+export class CampaignAgent extends DurableObject<Env> {
+  private readonly core: CampaignAgentCore;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const storage = openStorage(env, (p) => ctx.waitUntil(p));
+    const publish = makePublisher(env, (p) => ctx.waitUntil(p));
+    const aiBinding: AiBindingLike = env.AI ?? {
+      run: async () => {
+        throw new Error("Cloudflare AI binding (env.AI) is not configured");
+      },
+    };
+
+    this.core = new CampaignAgentCore(
+      {
+        put: (k, v) => ctx.storage.put(k, v),
+        get: <T>(k: string) => ctx.storage.get<T>(k),
+        delete: (k) => ctx.storage.delete(k),
+        setAlarm: (t) => ctx.storage.setAlarm(t),
+        deleteAlarm: () => ctx.storage.deleteAlarm(),
+      },
+      aiBinding,
+      {
+        explore: async (input) => {
+          if (!env.VERIFIER_SANDBOX) {
+            throw new Error("VERIFIER_SANDBOX binding not configured");
+          }
+          const stub = env.VERIFIER_SANDBOX.getByName(
+            `verifier-standard-2-${input.repoArtifactHash.slice(0, 8)}`,
+          );
+          const res = await stub.fetch("http://verifier/internal/explore", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            signal: AbortSignal.timeout(75_000),
+            body: JSON.stringify({
+              repo_artifact_hash: input.repoArtifactHash,
+              vendor_artifact_hash: input.vendorArtifactHash ?? null,
+              action: input.action,
+              subdir: input.subdir,
+              max_entries: input.max_entries,
+              path: input.path,
+              start_line: input.start_line,
+              end_line: input.end_line,
+              query: input.query,
+              path_prefix: input.path_prefix,
+              max_matches: input.max_matches,
+              cmd: input.cmd,
+              timeout_sec: input.timeout_sec,
+              instance_type: "standard-2",
+            }),
+          });
+          const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+          if (!res.ok) {
+            return { ok: false, error: json.error ?? `HTTP ${res.status}` };
+          }
+          return json;
+        },
+        runSpockCheck: async (input) => {
+          const started = Date.now();
+          const bytes = new TextEncoder().encode(input.specSource);
+          const stored = await storeArtifactBytes(env, storage, {
+            kind: "spec",
+            name: "campaign_model.spock",
+            bytes,
+          });
+          const out = await runCommandInContainer(
+            "check",
+            {
+              files: [{ path: "campaign_model.spock", hash: stored.sha256 }],
+              paths: ["campaign_model.spock"],
+              model: input.model,
+              json: true,
+            },
+            env,
+            storage,
+            { authMode: "local-dev", user: "campaign-agent" },
+            publish,
+          );
+          const resp = out.body as Partial<CommandRunResponse>;
+          return {
+            ok: resp.exit_code === 0,
+            exit_code: resp.exit_code ?? out.status,
+            stdout: (resp.stdout ?? "").slice(0, 12_000),
+            stderr: (resp.stderr ?? "").slice(0, 6_000),
+            duration_ms: Date.now() - started,
+          };
+        },
+        submitAndVerifyFinding: async (input) => {
+          const submitted = await submitFindingService(
+            env,
+            storage,
+            { authMode: "local-dev", user: "campaign-agent" },
+            publish,
+            {
+              repo: input.repo,
+              base_sha: input.baseSha,
+              bug_slug: input.bugSlug,
+              title: input.title,
+              severity: input.severity,
+              ecosystem: input.ecosystem,
+              visibility: input.visibility,
+              campaign_id: input.campaignId,
+              spock_seed: input.spockSeed,
+              spock_replay_cmd: input.spockReplayCmd,
+              repro_cmd: input.reproCmd,
+              suite_cmd: input.suiteCmd,
+              repo_artifact_hash: input.repoArtifactHash,
+              vendor_artifact_hash: input.vendorArtifactHash,
+              repro_patch: input.reproPatch,
+              fix_patch: input.fixPatch,
+              report_md: input.reportMd,
+              verify_now: true,
+            },
+          );
+          const f = submitted.finding;
+          const detail = await getFindingDetailService(env, storage, f.id);
+          const log = detail?.verifier_log ?? "";
+          return {
+            findingId: f.id,
+            verified: f.status === "verified",
+            status: f.status,
+            ...(f.rejectionReason ? { rejectionReason: f.rejectionReason } : {}),
+            ...(f.artifactRepo ? { artifactRepo: f.artifactRepo } : {}),
+            verifierLogTail: log.slice(-2000),
+          };
+        },
+        syncCampaignRecord: async (state) => {
+          const updated = await storage.updateCampaign(state.campaignId, {
+            status: state.status,
+            spentUsd: state.spentUsd,
+            ...(state.summary ? { notes: state.summary.slice(0, 1000) } : {}),
+          });
+          if (updated) publish({ type: "campaign:updated", campaign: updated });
+        },
+        publishLog: (campaignId, entry) => {
+          publish({ type: "campaign:log", campaignId, entry });
+        },
+      },
+    );
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/start") {
+      const input = (await request.json()) as CampaignStartInput;
+      const state = await this.core.start(input);
+      return Response.json({ state });
+    }
+    if (request.method === "POST" && url.pathname === "/pause") {
+      const state = await this.core.pause();
+      if (!state) return Response.json({ error: "campaign agent not started" }, { status: 404 });
+      return Response.json({ state });
+    }
+    if (request.method === "POST" && url.pathname === "/resume") {
+      const state = await this.core.resume();
+      if (!state) return Response.json({ error: "campaign agent not started" }, { status: 404 });
+      return Response.json({ state });
+    }
+    if (request.method === "POST" && url.pathname === "/stop") {
+      let reason = "Stopped by operator";
+      try {
+        const body = (await request.json()) as { reason?: string };
+        if (typeof body?.reason === "string" && body.reason.trim()) {
+          reason = body.reason.trim().slice(0, 300);
+        }
+      } catch {
+        // optional
+      }
+      const state = await this.core.stop(reason);
+      if (!state) return Response.json({ error: "campaign agent not started" }, { status: 404 });
+      return Response.json({ state });
+    }
+    if (request.method === "GET" && url.pathname === "/status") {
+      const state = await this.core.getState();
+      if (!state) return Response.json({ error: "campaign agent not started" }, { status: 404 });
+      return Response.json({ state });
+    }
+    if (request.method === "GET" && url.pathname === "/logs") {
+      const limit = Math.min(400, Math.max(1, Number(url.searchParams.get("limit") ?? "150") || 150));
+      const logs = await this.core.getLogs(limit);
+      return Response.json({ logs });
+    }
+    return Response.json({ error: "not found" }, { status: 404 });
+  }
+
+  override async alarm(): Promise<void> {
+    await this.core.step();
   }
 }
 
@@ -1660,6 +1867,12 @@ async function handleCreateCampaign(c: AppContext) {
     duration_ms?: number;
     budget_usd?: number;
     notes?: string;
+    start_now?: boolean;
+    model?: string;
+    gateway_id?: string;
+    max_iterations?: number;
+    repo_artifact_hash?: string;
+    vendor_artifact_hash?: string;
   };
   try {
     body = await c.req.json();
@@ -1671,7 +1884,9 @@ async function handleCreateCampaign(c: AppContext) {
   if (!repo || !baseSha) {
     return c.json({ error: "repo and base_sha are required" }, 400);
   }
-  const campaign = await c.get("storage").createCampaign({
+  const storage = c.get("storage");
+  const publish = c.get("publish");
+  const campaign = await storage.createCampaign({
     id: crypto.randomUUID(),
     repo,
     baseSha,
@@ -1682,7 +1897,24 @@ async function handleCreateCampaign(c: AppContext) {
     notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : undefined,
     user: c.get("identity").user,
   });
-  c.get("publish")({ type: "campaign:created", campaign });
+  publish({ type: "campaign:created", campaign });
+  if (body.start_now) {
+    try {
+      const started = await startCampaignService(c.env, storage, publish, campaign.id, {
+        model: body.model,
+        gatewayId: body.gateway_id,
+        maxIterations: body.max_iterations,
+        repoArtifactHash: body.repo_artifact_hash,
+        vendorArtifactHash: body.vendor_artifact_hash,
+      });
+      return c.json(started, 201);
+    } catch (err) {
+      return c.json(
+        { campaign, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  }
   return c.json({ campaign }, 201);
 }
 async function handleGetCampaign(c: AppContext) {
@@ -1709,14 +1941,236 @@ async function handlePatchCampaign(c: AppContext) {
   return c.json({ campaign: updated });
 }
 
+async function startCampaignService(
+  env: Env,
+  storage: SpockStorage,
+  publish: (event: CloudEvent) => void,
+  campaignId: string,
+  opts: {
+    model?: string;
+    gatewayId?: string;
+    repoArtifactHash?: string;
+    vendorArtifactHash?: string;
+    maxIterations?: number;
+  } = {},
+): Promise<{ campaign: Record<string, unknown>; state: CampaignAgentState }> {
+  if (!env.CAMPAIGN_AGENT) {
+    throw new Error("CAMPAIGN_AGENT Durable Object binding is not configured");
+  }
+  const campaign = await storage.getCampaign(campaignId);
+  if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
+
+  let repoHash = opts.repoArtifactHash?.trim() || "";
+  if (!repoHash) {
+    if (campaign.visibility === "public") {
+      repoHash = await stagePublicGithubRepo(env, storage, campaign.repo, campaign.baseSha);
+    } else {
+      throw new Error(
+        "private campaigns require repo_artifact_hash (upload source tarball via spock_cloud_artifact_upload first)",
+      );
+    }
+  }
+
+  const stub = env.CAMPAIGN_AGENT.getByName(campaignId);
+  const res = await stub.fetch("http://campaign/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      campaignId: campaign.id,
+      repo: campaign.repo,
+      baseSha: campaign.baseSha,
+      visibility: campaign.visibility,
+      ecosystem: campaign.ecosystem ?? "python",
+      repoArtifactHash: repoHash,
+      ...(opts.vendorArtifactHash ? { vendorArtifactHash: opts.vendorArtifactHash } : {}),
+      ...(opts.model ? { model: opts.model } : {}),
+      ...(opts.gatewayId ? { gatewayId: opts.gatewayId } : {}),
+      ...(campaign.budgetUsd !== undefined ? { budgetUsd: campaign.budgetUsd } : {}),
+      ...(campaign.durationMs !== undefined ? { durationMs: campaign.durationMs } : {}),
+      ...(opts.maxIterations !== undefined ? { maxIterations: opts.maxIterations } : {}),
+      ...(campaign.notes ? { notes: campaign.notes } : {}),
+    } satisfies CampaignStartInput),
+  });
+  const json = (await res.json()) as { state?: CampaignAgentState; error?: string };
+  if (!res.ok || !json.state) {
+    throw new Error(json.error ?? `CampaignAgent start failed (HTTP ${res.status})`);
+  }
+  const updated = (await storage.updateCampaign(campaignId, { status: "running" })) ?? campaign;
+  publish({ type: "campaign:updated", campaign: updated });
+  return { campaign: updated as unknown as Record<string, unknown>, state: json.state };
+}
+
+async function controlCampaignService(
+  env: Env,
+  storage: SpockStorage,
+  publish: (event: CloudEvent) => void,
+  campaignId: string,
+  action: "pause" | "resume" | "stop",
+  reason?: string,
+): Promise<{ campaign: Record<string, unknown> | null; state: CampaignAgentState | null }> {
+  const campaign = await storage.getCampaign(campaignId);
+  if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
+  if (!env.CAMPAIGN_AGENT) {
+    const nextStatus: CampaignStatus =
+      action === "pause" ? "paused" : action === "resume" ? "running" : "cancelled";
+    const updated = await storage.updateCampaign(campaignId, { status: nextStatus });
+    if (updated) publish({ type: "campaign:updated", campaign: updated });
+    return { campaign: updated as unknown as Record<string, unknown> | null, state: null };
+  }
+  const stub = env.CAMPAIGN_AGENT.getByName(campaignId);
+  const res = await stub.fetch(`http://campaign/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+  if (res.status === 404) {
+    const nextStatus: CampaignStatus =
+      action === "pause" ? "paused" : action === "resume" ? "running" : "cancelled";
+    const updated = await storage.updateCampaign(campaignId, { status: nextStatus });
+    if (updated) publish({ type: "campaign:updated", campaign: updated });
+    return { campaign: updated as unknown as Record<string, unknown> | null, state: null };
+  }
+  const json = (await res.json()) as { state?: CampaignAgentState; error?: string };
+  if (!res.ok) throw new Error(json.error ?? `CampaignAgent ${action} failed (HTTP ${res.status})`);
+  const updated = json.state
+    ? await storage.updateCampaign(campaignId, {
+        status: json.state.status,
+        spentUsd: json.state.spentUsd,
+      })
+    : campaign;
+  if (updated) publish({ type: "campaign:updated", campaign: updated });
+  return {
+    campaign: (updated ?? campaign) as unknown as Record<string, unknown>,
+    state: json.state ?? null,
+  };
+}
+
+async function getCampaignStatusService(
+  env: Env,
+  storage: SpockStorage,
+  campaignId: string,
+): Promise<{ campaign: Record<string, unknown>; state: CampaignAgentState | null; findings: FindingRecord[] } | null> {
+  const campaign = await storage.getCampaign(campaignId);
+  if (!campaign) return null;
+  const findings = await storage.listFindings({ campaignId, limit: 100 });
+  let state: CampaignAgentState | null = null;
+  if (env.CAMPAIGN_AGENT) {
+    const res = await env.CAMPAIGN_AGENT.getByName(campaignId).fetch("http://campaign/status");
+    if (res.ok) {
+      const json = (await res.json()) as { state?: CampaignAgentState };
+      state = json.state ?? null;
+    }
+  }
+  return { campaign: campaign as unknown as Record<string, unknown>, state, findings };
+}
+
+async function getCampaignLogsService(
+  env: Env,
+  campaignId: string,
+  limit = 150,
+): Promise<{ logs: CampaignLogEntry[] }> {
+  if (!env.CAMPAIGN_AGENT) return { logs: [] };
+  const res = await env.CAMPAIGN_AGENT.getByName(campaignId).fetch(
+    `http://campaign/logs?limit=${Math.min(400, Math.max(1, limit))}`,
+  );
+  if (!res.ok) return { logs: [] };
+  return (await res.json()) as { logs: CampaignLogEntry[] };
+}
+
+async function handleStartCampaign(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  let body: {
+    model?: string;
+    gateway_id?: string;
+    repo_artifact_hash?: string;
+    vendor_artifact_hash?: string;
+    max_iterations?: number;
+  } = {};
+  try {
+    const txt = await c.req.text();
+    if (txt.trim()) body = JSON.parse(txt);
+  } catch {
+    return c.json({ error: "invalid JSON body" }, 400);
+  }
+  try {
+    const out = await startCampaignService(c.env, c.get("storage"), c.get("publish"), id, {
+      model: body.model,
+      gatewayId: body.gateway_id,
+      repoArtifactHash: body.repo_artifact_hash,
+      vendorArtifactHash: body.vendor_artifact_hash,
+      maxIterations: body.max_iterations,
+    });
+    return c.json(out);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg }, msg.startsWith("campaign not found") ? 404 : 400);
+  }
+}
+
+function makeCampaignControlHandler(action: "pause" | "resume" | "stop") {
+  return async (c: AppContext) => {
+    const id = c.req.param("id") ?? "";
+    let reason: string | undefined;
+    try {
+      const txt = await c.req.text();
+      if (txt.trim()) {
+        const parsed = JSON.parse(txt) as { reason?: string };
+        if (typeof parsed.reason === "string") reason = parsed.reason;
+      }
+    } catch {
+      // optional
+    }
+    try {
+      const out = await controlCampaignService(
+        c.env,
+        c.get("storage"),
+        c.get("publish"),
+        id,
+        action,
+        reason,
+      );
+      return c.json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return c.json({ error: msg }, msg.startsWith("campaign not found") ? 404 : 400);
+    }
+  };
+}
+
+async function handleGetCampaignStatus(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const out = await getCampaignStatusService(c.env, c.get("storage"), id);
+  if (!out) return c.json({ error: "campaign not found" }, 404);
+  return c.json(out);
+}
+
+async function handleGetCampaignLogs(c: AppContext) {
+  const id = c.req.param("id") ?? "";
+  const limit = Math.min(400, Math.max(1, Number(c.req.query("limit") ?? "150") || 150));
+  const out = await getCampaignLogsService(c.env, id, limit);
+  return c.json(out);
+}
+
 app.get("/v1/campaigns", handleListCampaigns);
 app.post("/v1/campaigns", handleCreateCampaign);
 app.get("/v1/campaigns/:id", handleGetCampaign);
 app.patch("/v1/campaigns/:id", handlePatchCampaign);
+app.post("/v1/campaigns/:id/start", handleStartCampaign);
+app.post("/v1/campaigns/:id/pause", makeCampaignControlHandler("pause"));
+app.post("/v1/campaigns/:id/resume", makeCampaignControlHandler("resume"));
+app.post("/v1/campaigns/:id/stop", makeCampaignControlHandler("stop"));
+app.get("/v1/campaigns/:id/status", handleGetCampaignStatus);
+app.get("/v1/campaigns/:id/logs", handleGetCampaignLogs);
 app.get("/api/campaigns", handleListCampaigns);
 app.post("/api/campaigns", handleCreateCampaign);
 app.get("/api/campaigns/:id", handleGetCampaign);
 app.patch("/api/campaigns/:id", handlePatchCampaign);
+app.post("/api/campaigns/:id/start", handleStartCampaign);
+app.post("/api/campaigns/:id/pause", makeCampaignControlHandler("pause"));
+app.post("/api/campaigns/:id/resume", makeCampaignControlHandler("resume"));
+app.post("/api/campaigns/:id/stop", makeCampaignControlHandler("stop"));
+app.get("/api/campaigns/:id/status", handleGetCampaignStatus);
+app.get("/api/campaigns/:id/logs", handleGetCampaignLogs);
 
 // Findings REST routes (`/v1/findings*` + `/api/findings*`)
 async function handleListFindings(c: AppContext) {
@@ -1927,6 +2381,11 @@ app.all("/mcp", async (c) => {
       if (updated) publish({ type: "finding:updated", finding: updated });
       return updated;
     },
+    startCampaign: (id, opts) => startCampaignService(c.env, storage, publish, id, opts ?? {}),
+    controlCampaign: (id, action, reason) =>
+      controlCampaignService(c.env, storage, publish, id, action, reason),
+    getCampaignStatus: (id) => getCampaignStatusService(c.env, storage, id),
+    getCampaignLogs: (id, limit) => getCampaignLogsService(c.env, id, limit),
     runInlineCommand: async (kind, input) => {
       const reqBody =
         kind === "check"

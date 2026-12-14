@@ -3,6 +3,7 @@
 // directly to connected React clients over WebSockets (no polling).
 
 import { DurableObject } from "cloudflare:workers";
+import type { CampaignLogEntry } from "./campaign_agent.ts";
 import type {
   CampaignRecord,
   FindingRecord,
@@ -21,6 +22,7 @@ export type CloudEvent =
   | { type: "snapshot:created"; snapshot: SnapshotRecord }
   | { type: "campaign:created"; campaign: CampaignRecord }
   | { type: "campaign:updated"; campaign: CampaignRecord }
+  | { type: "campaign:log"; campaignId: string; entry: CampaignLogEntry }
   | { type: "finding:created"; finding: FindingRecord }
   | { type: "finding:updated"; finding: FindingRecord };
 

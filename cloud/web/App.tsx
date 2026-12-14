@@ -20,6 +20,7 @@ import {
   MagicWandIcon,
   MoonIcon,
   PlayIcon,
+  RobotIcon,
   ShieldCheckIcon,
   SidebarSimpleIcon,
   SlidersHorizontalIcon,
@@ -30,10 +31,14 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { CampaignsTab } from "./CampaignsTab.tsx";
 import { FindingsTab } from "./FindingsTab.tsx";
 import { JobDetail } from "./JobDetail.tsx";
 import { SpockEditor } from "./SpockEditor.tsx";
+import { SpockMark } from "./SpockMark.tsx";
 import type {
+  CampaignLogEntry,
+  CampaignRecord,
   CloudEvent,
   FindingRecord,
   JobLogEntry,
@@ -50,7 +55,7 @@ import {
   type WasmValidateReport,
 } from "./useSpockWasm.ts";
 
-type NavSection = "findings" | "jobs" | "run" | "snapshots" | "settings";
+type NavSection = "findings" | "campaigns" | "jobs" | "run" | "snapshots" | "settings";
 
 interface SpecPreset {
   id: string;
@@ -258,6 +263,7 @@ function StatusIcon({ status }: { status: JobRecord["status"] }) {
 
 const SECTION_TITLE: Record<NavSection, string> = {
   findings: "Findings",
+  campaigns: "Campaigns",
   jobs: "Jobs",
   run: "Playground",
   snapshots: "Snapshots",
@@ -266,6 +272,7 @@ const SECTION_TITLE: Record<NavSection, string> = {
 
 const SECTION_PATH: Record<NavSection, string> = {
   findings: "/findings",
+  campaigns: "/campaigns",
   jobs: "/jobs",
   run: "/playground",
   snapshots: "/snapshots",
@@ -277,6 +284,8 @@ function parseRoute(pathname: string): { tab: NavSection; itemId: string | null 
   const head = (segs[0] ?? "").toLowerCase();
   const id = segs[1] ? decodeURIComponent(segs[1]) : null;
   switch (head) {
+    case "campaigns":
+      return { tab: "campaigns", itemId: id };
     case "jobs":
       return { tab: "jobs", itemId: id };
     case "playground":
@@ -294,7 +303,7 @@ function parseRoute(pathname: string): { tab: NavSection; itemId: string | null 
 
 function buildRoutePath(tab: NavSection, itemId?: string | null): string {
   const base = SECTION_PATH[tab];
-  if (itemId && (tab === "findings" || tab === "jobs")) {
+  if (itemId && (tab === "findings" || tab === "campaigns" || tab === "jobs")) {
     return `${base}/${encodeURIComponent(itemId)}`;
   }
   return base;
@@ -309,6 +318,11 @@ export function App() {
   const [selectedFindingId, setSelectedFindingId] = useState<string | null>(
     initialRoute.tab === "findings" ? initialRoute.itemId : null,
   );
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(
+    initialRoute.tab === "campaigns" ? initialRoute.itemId : null,
+  );
+  const [campaigns, setCampaigns] = useState<CampaignRecord[]>([]);
+  const [logsByCampaign, setLogsByCampaign] = useState<Record<string, CampaignLogEntry[]>>({});
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -369,6 +383,7 @@ export function App() {
     (nextTab: NavSection, itemId?: string | null, replace = false) => {
       setTab(nextTab);
       if (nextTab === "findings" && itemId !== undefined) setSelectedFindingId(itemId);
+      if (nextTab === "campaigns" && itemId !== undefined) setSelectedCampaignId(itemId);
       if (nextTab === "jobs" && itemId !== undefined) setSelectedJobId(itemId);
       const nextPath = buildRoutePath(
         nextTab,
@@ -376,9 +391,11 @@ export function App() {
           ? itemId
           : nextTab === "findings"
             ? selectedFindingId
-            : nextTab === "jobs"
-              ? selectedJobId
-              : null,
+            : nextTab === "campaigns"
+              ? selectedCampaignId
+              : nextTab === "jobs"
+                ? selectedJobId
+                : null,
       );
       if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
         if (replace) {
@@ -388,7 +405,7 @@ export function App() {
         }
       }
     },
-    [selectedFindingId, selectedJobId],
+    [selectedFindingId, selectedCampaignId, selectedJobId],
   );
 
   useEffect(() => {
@@ -400,6 +417,7 @@ export function App() {
       const r = parseRoute(window.location.pathname);
       setTab(r.tab);
       if (r.tab === "findings") setSelectedFindingId(r.itemId);
+      if (r.tab === "campaigns") setSelectedCampaignId(r.itemId);
       if (r.tab === "jobs") setSelectedJobId(r.itemId);
     };
     window.addEventListener("popstate", onPop);
@@ -462,6 +480,7 @@ export function App() {
       setJobs(merged);
       setSnapshots(data.snapshots ?? []);
       setFindings(data.findings ?? []);
+      setCampaigns(data.campaigns ?? []);
       syncConfigForm(data.config);
       setSelectedJobId((prev) => prev ?? merged[0]?.id ?? null);
     } catch (err) {
@@ -516,6 +535,24 @@ export function App() {
           event.snapshot,
           ...prev.filter((s) => s.id !== event.snapshot.id),
         ]);
+      } else if (event.type === "campaign:created") {
+        setCampaigns((prev) => [
+          event.campaign,
+          ...prev.filter((c) => c.id !== event.campaign.id),
+        ]);
+      } else if (event.type === "campaign:updated") {
+        setCampaigns((prev) => {
+          const exists = prev.some((c) => c.id === event.campaign.id);
+          return exists
+            ? prev.map((c) => (c.id === event.campaign.id ? event.campaign : c))
+            : [event.campaign, ...prev];
+        });
+      } else if (event.type === "campaign:log") {
+        setLogsByCampaign((prev) => {
+          const list = prev[event.campaignId] ?? [];
+          if (list.some((e) => e.seq === event.entry.seq)) return prev;
+          return { ...prev, [event.campaignId]: [...list, event.entry] };
+        });
       } else if (event.type === "finding:created") {
         setFindings((prev) => [event.finding, ...prev.filter((f) => f.id !== event.finding.id)]);
       } else if (event.type === "finding:updated") {
@@ -783,7 +820,7 @@ export function App() {
           title={collapsed ? "Expand sidebar ([)" : "Spock"}
           className="spock-wordmark hover:opacity-85 transition-opacity"
         >
-          <img className="spock-mark" src="/spock.svg" width={28} height={28} alt="spock" />
+          <SpockMark mode={mode} size={28} />
           {!collapsed && <span>spock</span>}
         </button>
 
@@ -831,6 +868,25 @@ export function App() {
           {!collapsed && (
             <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
               {verifiedFindingsCount > 0 ? `${verifiedFindingsCount}/${findings.length}` : findings.length}
+            </span>
+          )}
+        </a>
+
+        <a
+          href="/campaigns"
+          title="Campaigns"
+          onClick={(e) => handleNavClick(e, "campaigns")}
+          className={navItemClass(tab === "campaigns", collapsed)}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <RobotIcon size={15} weight={tab === "campaigns" ? "fill" : "regular"} />
+            {!collapsed && <span className="truncate">Campaigns</span>}
+          </span>
+          {!collapsed && (
+            <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
+              {campaigns.filter((c) => c.status === "running").length > 0
+                ? `${campaigns.filter((c) => c.status === "running").length}/${campaigns.length}`
+                : campaigns.length}
             </span>
           )}
         </a>
@@ -995,6 +1051,11 @@ export function App() {
                 {findings.length} total · {verifiedFindingsCount} verified
               </span>
             )}
+            {tab === "campaigns" && (
+              <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
+                {campaigns.filter((c) => c.status === "running").length} running · {campaigns.length} total
+              </span>
+            )}
             {tab === "jobs" && (
               <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
                 {runningCount} running · {failedCount} failed · {jobs.length} total
@@ -1114,6 +1175,25 @@ export function App() {
                   : [updated, ...prev],
               )
             }
+          />
+        )}
+
+        {/* CAMPAIGNS */}
+        {tab === "campaigns" && (
+          <CampaignsTab
+            campaigns={campaigns}
+            findings={findings}
+            logsByCampaign={logsByCampaign}
+            selectedId={selectedCampaignId}
+            onSelectId={(id) => navigate("campaigns", id)}
+            onCampaignUpdated={(updated) =>
+              setCampaigns((prev) =>
+                prev.some((c) => c.id === updated.id)
+                  ? prev.map((c) => (c.id === updated.id ? updated : c))
+                  : [updated, ...prev],
+              )
+            }
+            onOpenFinding={(findingId) => navigate("findings", findingId)}
           />
         )}
 

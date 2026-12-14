@@ -63,6 +63,7 @@ export default defineConfig(({ mode }) => {
       env: {
         ASSETS: bindings.assets(),
         SPOCK_CLOUD_VERSION: bindings.text("0.17.0"),
+        AI: bindings.ai(),
         SNAPSHOTS: bindings.r2({ name: "spock-cloud-snapshots" }),
         FINDING_REPOS: bindings.artifacts({ namespace: "spock-findings" }),
         SPOCK_RUNNER: bindings.durableObject({
@@ -76,6 +77,10 @@ export default defineConfig(({ mode }) => {
         JOB_COORDINATOR: bindings.durableObject({
           worker: WORKER_NAME,
           exportName: "SpockJobCoordinator",
+        }),
+        CAMPAIGN_AGENT: bindings.durableObject({
+          worker: WORKER_NAME,
+          exportName: "CampaignAgent",
         }),
         EVENT_HUB: bindings.durableObject({
           worker: WORKER_NAME,
@@ -104,6 +109,7 @@ export default defineConfig(({ mode }) => {
           container: spockVerifierContainer,
         }),
         SpockJobCoordinator: exports.durableObject({ storage: "sqlite" }),
+        CampaignAgent: exports.durableObject({ storage: "sqlite" }),
         EventHub: exports.durableObject({ storage: "sqlite" }),
         KeystoneShardDO: exports.durableObject({ storage: "sqlite" }),
         KeystoneRouterDO: exports.durableObject({ storage: "sqlite" }),

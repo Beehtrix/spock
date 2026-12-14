@@ -8,7 +8,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -743,6 +745,199 @@ async function handleVerify(req, signal) {
   }
 }
 
+function ensureReadOnlyExploreTree(repoHash) {
+  const cacheRoot = join(WORK_DIR, "explore-cache");
+  const targetDir = join(cacheRoot, repoHash);
+  const doneMarker = join(targetDir, ".spock-extracted");
+  if (existsSync(doneMarker)) {
+    return targetDir;
+  }
+  mkdirSync(cacheRoot, { recursive: true });
+  const stageDir = join(cacheRoot, `${repoHash}.tmp-${randomBytes(4).toString("hex")}`);
+  mkdirSync(stageDir, { recursive: true });
+  try {
+    extractArchiveSafe(artifactPath(repoHash), stageDir, { stripSingleTopDir: true });
+    writeFileSync(join(stageDir, ".spock-extracted"), "1\n");
+    try {
+      renameSync(stageDir, targetDir);
+    } catch {
+      if (!existsSync(doneMarker)) throw new HttpError(500, "failed to populate explore cache");
+      rmSync(stageDir, { recursive: true, force: true });
+    }
+    return targetDir;
+  } catch (err) {
+    rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+const EXPLORE_IGNORE_DIRS = new Set([".git", "node_modules", "target", "__pycache__", ".venv", "venv"]);
+
+function walkRepoFiles(baseDir, currentDir, out, maxEntries) {
+  if (out.length >= maxEntries) return;
+  let entries;
+  try {
+    entries = readdirSync(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of entries) {
+    if (out.length >= maxEntries) break;
+    if (ent.name === ".spock-extracted") continue;
+    if (ent.isDirectory()) {
+      if (EXPLORE_IGNORE_DIRS.has(ent.name)) continue;
+      walkRepoFiles(baseDir, join(currentDir, ent.name), out, maxEntries);
+    } else if (ent.isFile()) {
+      out.push(relative(baseDir, join(currentDir, ent.name)).split(sep).join("/"));
+    }
+  }
+}
+
+async function handleExplore(req, signal) {
+  const started = Date.now();
+  const body = await readJson(req);
+  const repoHash = body.repo_artifact_hash;
+  if (typeof repoHash !== "string" || !HEX_SHA256.test(repoHash)) {
+    throw new HttpError(400, "repo_artifact_hash must be 64-char hex sha256");
+  }
+  if (!hasArtifact(repoHash)) {
+    throw new HttpError(409, `missing repo artifact ${repoHash}`);
+  }
+  const vendorHash = body.vendor_artifact_hash ?? null;
+  if (vendorHash !== null) {
+    if (typeof vendorHash !== "string" || !HEX_SHA256.test(vendorHash)) {
+      throw new HttpError(400, "vendor_artifact_hash must be 64-char hex sha256");
+    }
+    if (!hasArtifact(vendorHash)) {
+      throw new HttpError(409, `missing vendor artifact ${vendorHash}`);
+    }
+  }
+
+  const action = body.action;
+  if (action === "list_files") {
+    const repoDir = ensureReadOnlyExploreTree(repoHash);
+    const subdir = typeof body.subdir === "string" ? body.subdir.trim().replace(/^\/+/, "") : "";
+    const startDir = subdir ? resolve(repoDir, subdir) : repoDir;
+    if (startDir !== repoDir && !startDir.startsWith(repoDir + sep)) {
+      throw new HttpError(400, "subdir escapes repository root");
+    }
+    const maxEntries = Math.min(500, Math.max(1, Number(body.max_entries ?? 200) || 200));
+    const files = [];
+    if (existsSync(startDir)) {
+      walkRepoFiles(repoDir, startDir, files, maxEntries);
+    }
+    return { ok: true, action, files, truncated: files.length >= maxEntries, duration_ms: Date.now() - started };
+  }
+
+  if (action === "read_file") {
+    const repoDir = ensureReadOnlyExploreTree(repoHash);
+    const relPath = typeof body.path === "string" ? body.path.trim().replace(/^\/+/, "") : "";
+    if (!relPath) throw new HttpError(400, "path is required");
+    const target = resolve(repoDir, relPath);
+    if (!target.startsWith(repoDir + sep)) {
+      throw new HttpError(400, "path escapes repository root");
+    }
+    if (!existsSync(target) || !lstatSync(target).isFile()) {
+      throw new HttpError(404, `file not found: ${relPath}`);
+    }
+    const raw = readFileSync(target);
+    if (raw.includes(0)) {
+      throw new HttpError(400, `binary file cannot be read as text: ${relPath}`);
+    }
+    const allLines = raw.toString("utf8").split("\n");
+    const startLine = Math.max(1, Number(body.start_line ?? 1) || 1);
+    const requestedEnd = Number(body.end_line ?? startLine + 249) || startLine + 249;
+    const endLine = Math.min(allLines.length, Math.max(startLine, Math.min(requestedEnd, startLine + 399)));
+    const slice = allLines
+      .slice(startLine - 1, endLine)
+      .map((line, i) => `${startLine + i}: ${line}`)
+      .join("\n")
+      .slice(0, 32 * 1024);
+    return {
+      ok: true,
+      action,
+      path: relPath,
+      start_line: startLine,
+      end_line: endLine,
+      total_lines: allLines.length,
+      content: slice,
+      duration_ms: Date.now() - started,
+    };
+  }
+
+  if (action === "grep") {
+    const repoDir = ensureReadOnlyExploreTree(repoHash);
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+    if (!query || query.length > 200) throw new HttpError(400, "query must be 1..200 chars");
+    const pathPrefix = typeof body.path_prefix === "string" ? body.path_prefix.trim().replace(/^\/+/, "") : "";
+    const startDir = pathPrefix ? resolve(repoDir, pathPrefix) : repoDir;
+    if (startDir !== repoDir && !startDir.startsWith(repoDir + sep)) {
+      throw new HttpError(400, "path_prefix escapes repository root");
+    }
+    const maxMatches = Math.min(100, Math.max(1, Number(body.max_matches ?? 40) || 40));
+    const files = [];
+    if (existsSync(startDir)) walkRepoFiles(repoDir, startDir, files, 2000);
+    const needle = query.toLowerCase();
+    const matches = [];
+    for (const f of files) {
+      if (matches.length >= maxMatches) break;
+      const full = join(repoDir, f);
+      try {
+        const st = statSync(full);
+        if (st.size > 512 * 1024) continue;
+        const buf = readFileSync(full);
+        if (buf.includes(0)) continue;
+        const lines = buf.toString("utf8").split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].toLowerCase().includes(needle)) {
+            matches.push({ path: f, line: i + 1, text: lines[i].slice(0, 220) });
+            if (matches.length >= maxMatches) break;
+          }
+        }
+      } catch {
+        // skip unreadable file
+      }
+    }
+    return { ok: true, action, query, matches, truncated: matches.length >= maxMatches, duration_ms: Date.now() - started };
+  }
+
+  if (action === "run_cmd") {
+    const cmd = typeof body.cmd === "string" ? body.cmd.trim() : "";
+    if (!cmd || cmd.length > 4000) throw new HttpError(400, "cmd must be 1..4000 chars");
+    const timeoutMs = Math.min(60_000, Math.max(5_000, (Number(body.timeout_sec ?? 45) || 45) * 1000));
+    const jobDir = join(WORK_DIR, `explore-${Date.now()}-${randomBytes(4).toString("hex")}`);
+    const repoDir = join(jobDir, "repo");
+    const vendorDir = join(jobDir, "vendor");
+    mkdirSync(repoDir, { recursive: true });
+    const timed = withTimeoutSignal(signal, timeoutMs);
+    try {
+      extractArchiveSafe(artifactPath(repoHash), repoDir, { stripSingleTopDir: true });
+      let hasVendor = false;
+      if (vendorHash) {
+        mkdirSync(vendorDir, { recursive: true });
+        extractArchiveSafe(artifactPath(vendorHash), vendorDir);
+        hasVendor = true;
+      }
+      const env = makeSanitizedEnv(jobDir, hasVendor ? vendorDir : null, "explore");
+      const out = await runSubprocess("/bin/sh", ["-c", cmd], repoDir, timed.signal, env);
+      return {
+        ok: out.exit_code === 0,
+        action,
+        exit_code: out.exit_code,
+        stdout: out.stdout.slice(0, 24 * 1024),
+        stderr: out.stderr.slice(0, 12 * 1024),
+        duration_ms: Date.now() - started,
+      };
+    } finally {
+      timed.cleanup();
+      rmSync(jobDir, { recursive: true, force: true });
+    }
+  }
+
+  throw new HttpError(400, `unknown explore action '${String(action)}'`);
+}
+
 export function createVerifierServer() {
   return createServer(async (req, res) => {
     const ac = new AbortController();
@@ -782,6 +977,10 @@ export function createVerifierServer() {
       }
       if (method === "POST" && pathname === "/internal/verify") {
         const out = await handleVerify(req, ac.signal);
+        return sendJson(res, 200, out);
+      }
+      if (method === "POST" && pathname === "/internal/explore") {
+        const out = await handleExplore(req, ac.signal);
         return sendJson(res, 200, out);
       }
       return sendJson(res, 404, { error: `not found: ${method} ${pathname}` });

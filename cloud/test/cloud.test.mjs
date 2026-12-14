@@ -1817,6 +1817,50 @@ new file mode 100644
         `Gate 1 marker-file cheat must be rejected! got ${JSON.stringify(cheatRes)}`,
       );
       assert.match(cheatRes.rejection_reason, /Gate 2 failed/);
+
+      // 3. Phase 2 /internal/explore: list_files, read_file, grep, run_cmd, and path traversal block
+      const lsRes = await fetch(`${url}/internal/explore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo_artifact_hash: repoHash, action: "list_files" }),
+      }).then((r) => r.json());
+      assert.equal(lsRes.ok, true);
+      assert.ok(lsRes.files.includes("app.py"));
+
+      const rdRes = await fetch(`${url}/internal/explore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo_artifact_hash: repoHash, action: "read_file", path: "app.py" }),
+      }).then((r) => r.json());
+      assert.equal(rdRes.ok, true);
+      assert.match(rdRes.content, /add_clamped/);
+
+      const travRes = await fetch(`${url}/internal/explore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo_artifact_hash: repoHash, action: "read_file", path: "../../etc/passwd" }),
+      });
+      assert.equal(travRes.status, 400);
+
+      const grepRes = await fetch(`${url}/internal/explore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo_artifact_hash: repoHash, action: "grep", query: "add_clamped" }),
+      }).then((r) => r.json());
+      assert.equal(grepRes.ok, true);
+      assert.equal(grepRes.matches.length, 1);
+
+      const cmdRes = await fetch(`${url}/internal/explore`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo_artifact_hash: repoHash,
+          action: "run_cmd",
+          cmd: "python3 -c 'import app; print(app.add_clamped(2, 3))'",
+        }),
+      }).then((r) => r.json());
+      assert.equal(cmdRes.ok, true);
+      assert.equal(cmdRes.stdout.trim(), "5");
     } finally {
       srv.closeAllConnections?.();
       await new Promise((r) => srv.close(r));
@@ -1826,5 +1870,258 @@ new file mode 100644
       else process.env.SPOCK_WORK_DIR = prevWork;
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budget/time caps", () => {
+  function makeAgentStorage() {
+    const kv = new Map();
+    let alarmAt = null;
+    return {
+      get alarmAt() {
+        return alarmAt;
+      },
+      async get(k) {
+        return kv.get(k);
+      },
+      async put(k, v) {
+        kv.set(k, v);
+      },
+      async delete(k) {
+        return kv.delete(k);
+      },
+      async setAlarm(t) {
+        alarmAt = t;
+      },
+      async deleteAlarm() {
+        alarmAt = null;
+      },
+    };
+  }
+
+  it("runs tool loop via AI binding, submits verified finding, and finishes cleanly", async () => {
+    const { CampaignAgentCore } = await import("../src/campaign_agent.ts");
+    const store = makeAgentStorage();
+    let fakeNow = 1_700_000_000_000;
+    const synced = [];
+    const seenGateways = [];
+    let turn = 0;
+
+    const fakeAi = {
+      async run(_model, _input, opts) {
+        seenGateways.push(opts?.gateway?.id);
+        turn++;
+        if (turn === 1) {
+          return {
+            choices: [
+              {
+                message: {
+                  content: "Listing files",
+                  tool_calls: [
+                    { id: "c1", type: "function", function: { name: "list_files", arguments: "{}" } },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 500, completion_tokens: 60 },
+          };
+        }
+        if (turn === 2) {
+          return {
+            choices: [
+              {
+                message: {
+                  content: "Found bug, submitting",
+                  tool_calls: [
+                    {
+                      id: "c2",
+                      type: "function",
+                      function: {
+                        name: "submit_finding",
+                        arguments: JSON.stringify({
+                          bug_slug: "clamp-overflow",
+                          title: "Clamp overflow",
+                          severity: "high",
+                          repro_cmd: "pytest",
+                          repro_patch: "diff --git a/t.py b/t.py",
+                          fix_patch: "diff --git a/a.py b/a.py",
+                          report_md: "# Bug",
+                        }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 800, completion_tokens: 150 },
+          };
+        }
+        return {
+          choices: [
+            {
+              message: {
+                content: "All done",
+                tool_calls: [
+                  {
+                    id: "c3",
+                    type: "function",
+                    function: {
+                      name: "finish_campaign",
+                      arguments: JSON.stringify({ summary: "Verified 1 bug" }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 600, completion_tokens: 40 },
+        };
+      },
+    };
+
+    const core = new CampaignAgentCore(
+      store,
+      fakeAi,
+      {
+        explore: async () => ({ ok: true, files: ["app.py"] }),
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 10 }),
+        submitAndVerifyFinding: async () => ({
+          findingId: "f-1",
+          verified: true,
+          status: "verified",
+          artifactRepo: "clamp-overflow-f1",
+          verifierLogTail: "PASS",
+        }),
+        syncCampaignRecord: async (st) => {
+          synced.push(st);
+        },
+      },
+      () => (fakeNow += 500),
+    );
+
+    await core.start({
+      campaignId: "camp-1",
+      repo: "demo/repo",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "python",
+      repoArtifactHash: "b".repeat(64),
+      budgetUsd: 1.0,
+      durationMs: 600_000,
+    });
+    assert.ok(store.alarmAt !== null);
+
+    await core.step();
+    await core.step();
+    const final = await core.step();
+    assert.equal(final.status, "completed");
+    assert.equal(final.findingsSubmitted, 1);
+    assert.equal(final.findingsVerified, 1);
+    assert.equal(store.alarmAt, null);
+    assert.deepEqual(seenGateways, ["default", "default", "default"]);
+    assert.ok(final.spentUsd > 0);
+    assert.ok(synced.length >= 3);
+  });
+
+  it("enforces hard budgetUsd and durationMs caps and supports pause/resume/stop", async () => {
+    const { CampaignAgentCore } = await import("../src/campaign_agent.ts");
+    const store = makeAgentStorage();
+    let fakeNow = 1_700_000_000_000;
+    let calls = 0;
+
+    const expensiveAi = {
+      async run() {
+        calls++;
+        return {
+          choices: [
+            {
+              message: {
+                content: "Exploring",
+                tool_calls: [
+                  { id: "t1", type: "function", function: { name: "list_files", arguments: "{}" } },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 40_000, completion_tokens: 4_000 },
+        };
+      },
+    };
+
+    const core = new CampaignAgentCore(
+      store,
+      expensiveAi,
+      {
+        explore: async () => ({ ok: true, files: [] }),
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({
+          findingId: "f",
+          verified: false,
+          status: "rejected",
+          verifierLogTail: "",
+        }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => fakeNow,
+    );
+
+    await core.start({
+      campaignId: "camp-budget",
+      repo: "demo/repo",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "rust",
+      repoArtifactHash: "c".repeat(64),
+      budgetUsd: 0.05,
+      durationMs: 600_000,
+    });
+
+    // Pause -> step is a no-op -> resume
+    const paused = await core.pause();
+    assert.equal(paused.status, "paused");
+    assert.equal(store.alarmAt, null);
+    await core.step();
+    assert.equal(calls, 0);
+    const resumed = await core.resume();
+    assert.equal(resumed.status, "running");
+
+    // First turn spends > $0.05 and immediately halts with budget_exhausted
+    const afterBudget = await core.step();
+    assert.equal(calls, 1);
+    assert.equal(afterBudget.status, "budget_exhausted");
+    assert.equal(store.alarmAt, null);
+
+    // Wall-clock expiry test
+    const store2 = makeAgentStorage();
+    const core2 = new CampaignAgentCore(
+      store2,
+      expensiveAi,
+      {
+        explore: async () => ({ ok: true, files: [] }),
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({
+          findingId: "f",
+          verified: false,
+          status: "rejected",
+          verifierLogTail: "",
+        }),
+        syncCampaignRecord: async () => undefined,
+      },
+      () => fakeNow,
+    );
+    await core2.start({
+      campaignId: "camp-time",
+      repo: "demo/repo",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "go",
+      repoArtifactHash: "d".repeat(64),
+      budgetUsd: 10.0,
+      durationMs: 60_000,
+    });
+    fakeNow += 61_000;
+    const expired = await core2.step();
+    assert.equal(expired.status, "time_expired");
+    assert.equal(calls, 1, "expired campaign must NOT call AI");
   });
 });

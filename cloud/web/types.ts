@@ -125,6 +125,40 @@ export interface CampaignRecord {
   updatedAt: number;
 }
 
+export interface CampaignLogEntry {
+  seq: number;
+  ts: number;
+  level: "info" | "warn" | "error" | "tool" | "finding";
+  message: string;
+}
+
+export interface CampaignAgentState {
+  campaignId: string;
+  repo: string;
+  baseSha: string;
+  visibility: "public" | "private";
+  ecosystem: string;
+  repoArtifactHash: string;
+  model: string;
+  gatewayId: string;
+  status: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  durationMs: number;
+  budgetUsd: number;
+  spentUsd: number;
+  maxIterations: number;
+  iteration: number;
+  inputTokens: number;
+  outputTokens: number;
+  containerMs: number;
+  findingsSubmitted: number;
+  findingsVerified: number;
+  lastError?: string;
+  summary?: string;
+}
+
 export interface OverviewResponse {
   service: string;
   version: string;
@@ -157,5 +191,6 @@ export type CloudEvent =
   | { type: "snapshot:created"; snapshot: SnapshotRecord }
   | { type: "campaign:created"; campaign: CampaignRecord }
   | { type: "campaign:updated"; campaign: CampaignRecord }
+  | { type: "campaign:log"; campaignId: string; entry: CampaignLogEntry }
   | { type: "finding:created"; finding: FindingRecord }
   | { type: "finding:updated"; finding: FindingRecord };

@@ -62,6 +62,26 @@ export interface McpHandlerDeps {
     id: string,
     patch: { status?: FindingStatus; summary?: string; prUrl?: string },
   ) => Promise<FindingRecord | null>;
+  readonly startCampaign?: (
+    campaignId: string,
+    opts?: {
+      model?: string;
+      gatewayId?: string;
+      repoArtifactHash?: string;
+      vendorArtifactHash?: string;
+      maxIterations?: number;
+    },
+  ) => Promise<Record<string, unknown>>;
+  readonly controlCampaign?: (
+    campaignId: string,
+    action: "pause" | "resume" | "stop",
+    reason?: string,
+  ) => Promise<Record<string, unknown>>;
+  readonly getCampaignStatus?: (campaignId: string) => Promise<Record<string, unknown> | null>;
+  readonly getCampaignLogs?: (
+    campaignId: string,
+    limit?: number,
+  ) => Promise<Record<string, unknown>>;
 }
 
 interface JsonRpcRequest {
@@ -200,6 +220,66 @@ export const MCP_TOOLS = [
       properties: {
         limit: { type: "integer", minimum: 1, maximum: 100, default: 25 },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_campaign_start",
+    description:
+      "Start autonomous Phase 2 CampaignAgent bug-hunting on a campaign (auto-stages public GitHub tarball into R2 if needed; uses Cloudflare AI binding).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        campaign_id: { type: "string", description: "Existing campaign ID to start" },
+        model: {
+          type: "string",
+          description: "Model catalog ID (default anthropic/claude-sonnet-4-5)",
+        },
+        gateway_id: { type: "string", description: "Cloudflare AI Gateway ID (default 'default')" },
+        repo_artifact_hash: { type: "string", description: "Optional staged repo tarball sha256" },
+        vendor_artifact_hash: { type: "string", description: "Optional staged vendor tarball sha256" },
+        max_iterations: { type: "integer", minimum: 1, maximum: 200, default: 40 },
+      },
+      required: ["campaign_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_campaign_stop",
+    description: "Pause, resume, or stop a running autonomous DST campaign.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        campaign_id: { type: "string" },
+        action: { type: "string", enum: ["stop", "pause", "resume"], default: "stop" },
+        reason: { type: "string" },
+      },
+      required: ["campaign_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_campaign_status",
+    description: "Get live CampaignAgent DO telemetry (spentUsd, tokens, iteration, status, findings).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        campaign_id: { type: "string" },
+      },
+      required: ["campaign_id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spock_cloud_campaign_logs",
+    description: "Fetch recent structured autonomous CampaignAgent logs (tool calls, reasoning, verifications).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        campaign_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 400, default: 100 },
+      },
+      required: ["campaign_id"],
       additionalProperties: false,
     },
   },
@@ -529,6 +609,63 @@ export async function handleMcpRequest(request: Request, deps: McpHandlerDeps): 
         const limit = Math.min(100, Math.max(1, Number(args.limit ?? 25) || 25));
         const campaigns = await deps.storage.listCampaigns(limit);
         return rpcOk(id, toolText({ count: campaigns.length, campaigns }));
+      }
+
+      if (toolName === "spock_cloud_campaign_start") {
+        if (!deps.startCampaign) {
+          return rpcOk(id, toolText({ error: "CampaignAgent is not configured" }, true));
+        }
+        const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
+        if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        const out = await deps.startCampaign(campaignId, {
+          model: typeof args.model === "string" ? args.model : undefined,
+          gatewayId: typeof args.gateway_id === "string" ? args.gateway_id : undefined,
+          repoArtifactHash:
+            typeof args.repo_artifact_hash === "string" ? args.repo_artifact_hash : undefined,
+          vendorArtifactHash:
+            typeof args.vendor_artifact_hash === "string" ? args.vendor_artifact_hash : undefined,
+          maxIterations:
+            typeof args.max_iterations === "number" ? args.max_iterations : undefined,
+        });
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_cloud_campaign_stop") {
+        if (!deps.controlCampaign) {
+          return rpcOk(id, toolText({ error: "CampaignAgent is not configured" }, true));
+        }
+        const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
+        if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        const action =
+          args.action === "pause" || args.action === "resume" ? args.action : "stop";
+        const out = await deps.controlCampaign(
+          campaignId,
+          action,
+          typeof args.reason === "string" ? args.reason : undefined,
+        );
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_cloud_campaign_status") {
+        if (!deps.getCampaignStatus) {
+          return rpcOk(id, toolText({ error: "CampaignAgent is not configured" }, true));
+        }
+        const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
+        if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        const out = await deps.getCampaignStatus(campaignId);
+        if (!out) return rpcOk(id, toolText({ error: `campaign '${campaignId}' not found` }, true));
+        return rpcOk(id, toolText(out));
+      }
+
+      if (toolName === "spock_cloud_campaign_logs") {
+        if (!deps.getCampaignLogs) {
+          return rpcOk(id, toolText({ error: "CampaignAgent is not configured" }, true));
+        }
+        const campaignId = typeof args.campaign_id === "string" ? args.campaign_id.trim() : "";
+        if (!campaignId) return rpcOk(id, toolText({ error: "campaign_id is required" }, true));
+        const limit = Math.min(400, Math.max(1, Number(args.limit ?? 100) || 100));
+        const out = await deps.getCampaignLogs(campaignId, limit);
+        return rpcOk(id, toolText(out));
       }
 
       if (toolName === "spock_cloud_finding_submit") {
