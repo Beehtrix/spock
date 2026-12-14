@@ -221,9 +221,9 @@ function renderArenaTable(openSlug?: string): string {
           <tr>
             <th>Benchmark</th>
             <th>Correctness</th>
-            <th class="is-num">States / Scope</th>
-            <th>Speedup (auto / v0.18)</th>
-            <th>1-Worker / Delta</th>
+            <th class="is-num">Scope</th>
+            <th>Auto (12w) vs ttla</th>
+            <th>1-Worker vs ttla</th>
           </tr>
         </thead>
         <tbody>${rows}</tbody>

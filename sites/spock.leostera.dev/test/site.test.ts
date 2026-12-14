@@ -279,6 +279,7 @@ describe('spock.leostera.dev worker', () => {
     expect(html).toContain('umatrix-cell-na');
     expect(html).toContain('Live RSS across exploration');
     expect(html).not.toContain('2080 Ti');
+    expect(html).not.toContain('v0.17');
     expect(html).not.toContain('Back to spock');
     expect(html).toContain('umatrix-row');
     expect(html).toContain('158 Real-Specs Arena');

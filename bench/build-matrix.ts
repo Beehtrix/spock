@@ -299,12 +299,10 @@ interface LangModJson {
 }
 
 const arena = readJson<ArenaJson>('v0.18-arena.json');
-const v18 = readJson<V18VsV17Json>('v0.17-vs-v0.18.json');
 const checkers = readJson<CheckersJson>('2026-12-10-checkers.json');
 const proofs = readJson<ProofsJson>('proofs.json');
 const numbers = readJson<NumbersJson>('numbers.json');
-const gpuNums = readJson<GpuNumbersJson>('v0.17-gpu-numbers.json');
-const langMod = readJson<LangModJson>('lang-modernization.json');
+const gpuNums = readJson<GpuNumbersJson>('gpu-numbers.json');
 
 // 1. Landing Hero Tabs
 const heroSpec = (
@@ -338,47 +336,23 @@ const heroTabs: HeroTab[] = [
   heroSpec('tokenring', 'TokenRing', 'EWD426 Token Ring (7 nodes)', 'ewd426_7'),
 ];
 
-// 2. Arena & v0.18 1-worker rows
-const CORE_META: Record<string, { slug: string; name: string; summary: string }> = {
-  'btree.spock': {
-    slug: 'btree-1w',
-    name: 'B-Tree',
-    summary:
-      'Nested map/sequence B-tree operations stress value-passing helpers and small-state hashing. Wyhash 4-lane folding and direct infallible JIT helpers cut single-worker runtime by 35% vs v0.17.',
-  },
-  'allocator_implementation.spock': {
-    slug: 'allocator-impl-1w',
-    name: 'AllocatorImpl',
-    summary:
-      'Resource allocator refinement spec with quantified sets and schedules. Hybrid synchronous Tier-1 JIT promotion eliminates cold-start lag.',
-  },
-  'paxos_commit.spock': {
-    slug: 'paxos-commit-1w',
-    name: 'PaxosCommit',
-    summary:
-      '1.32M-state Paxos Commit protocol. Cache-line-aligned SmallL1 deduplication and direct JIT helpers accelerate single-core exploration vs v0.17.',
-  },
-  'paxos.spock': {
-    slug: 'paxos-1w',
-    name: 'Paxos',
-    summary:
-      'Heavy quorum/message-set comprehension transitions in single-decree Paxos. Direct helper calls and fast set/map layout cut runtime vs v0.17.',
-  },
-  'readers_writers.spock': {
-    slug: 'readers-writers-1w',
-    name: 'ReadersWriters',
-    summary: 'Readers-writers lock with queue fairness and liveness properties.',
-  },
-  'lamport_mutex.spock': {
-    slug: 'lamport-mutex-1w',
-    name: 'LamportMutex',
-    summary: 'Lamport distributed mutual exclusion across 3 processes (724K distinct states).',
-  },
-};
-
+// 2. 158 Real-Specs Arena (current Spock v0.18 vs ttla 0.12.0 — zero historical v0.17 rows)
 const arenaAutoRatio = arena.totals_s.ttla_012_auto / arena.totals_s.spock_v018_exact_auto;
 const arena1wRatio = arena.totals_s.ttla_012_1w / arena.totals_s.spock_v018_exact_1w;
 const arenaMultiScale = arena.totals_s.spock_v018_exact_1w / arena.totals_s.spock_v018_exact_auto;
+
+// Compute real aggregate worker-scaling curve (1w -> 4w -> 8w -> 12w) from live telemetry.json
+const workerCounts = [1, 4, 8, 12] as const;
+const aggByWorkers = workerCounts.map((w) => {
+  let sumMs = 0;
+  for (const entry of Object.values(telemetry.entries)) {
+    const pt = entry.scaling.find((s) => s.workers === w);
+    if (pt) sumMs += pt.ms;
+  }
+  return sumMs;
+});
+const aggBase = aggByWorkers[0] || 1;
+const scalingPoints = aggByWorkers.map((ms) => Number((aggBase / Math.max(ms, 1)).toFixed(2)));
 
 const arenaRows: ArenaRow[] = [
   {
@@ -399,7 +373,7 @@ const arenaRows: ArenaRow[] = [
       after: `${arena.totals_s.spock_v018_exact_1w.toFixed(2)} s`,
     },
     summary:
-      'Complete 158-model TLA+ Leaderboard Real-Specs suite migrated via spock migrate and checked with --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Spock v0.18 ranks #1 in both multi-core auto and single-worker modes.',
+      'Complete 158-model TLA+ Leaderboard Real-Specs suite migrated via spock migrate and checked with --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Spock v0.18 ranks #1 in both multi-core auto and single-worker modes against ttla 0.12.0.',
     specPath: 'bench/results/v0.18-arena.json',
     specLabel: 'v0.18-arena.json',
     reproduceCmd: 'python3 redteam/migrate/leaderboard.py --spock target/release/spock --examples ~/tlaplus-examples',
@@ -408,7 +382,7 @@ const arenaRows: ArenaRow[] = [
         { label: 'Corpus', value: '158 real specs · 0 timeouts' },
         { label: 'TLC Parity', value: '158 / 158 exact', good: true },
         { label: 'Multi-core scaling', value: `${fmtSpeedup(arenaMultiScale)} (1w → 12w)`, good: true },
-        { label: 'v0.18 vs v0.17 (1w)', value: `${v18.geomeanSpeedup.toFixed(2)}× geomean`, good: true },
+        { label: 'Mode', value: '--exact --no-cache' },
       ],
       barsTitle: 'Auto (12w) vs 1-worker totals (matched modes)',
       barsCaption: 'Both checkers run back-to-back on identical Apple M4 Pro (--exact --no-cache)',
@@ -420,55 +394,17 @@ const arenaRows: ArenaRow[] = [
         { label: 'ttla 0.12.0 (1w)', secs: arena.totals_s.ttla_012_1w, ratioLabel: fmtSpeedup(arena1wRatio) },
       ],
       memoryPlot: {
-        title: 'v0.18 vs v0.17 speedup across core specs',
+        title: 'Multi-core speedup curve (1w → 12w)',
         unit: '×',
-        peak: Math.max(...v18.cases.map((c) => c.speedup)),
-        points: [...v18.cases].sort((a, b) => a.speedup - b.speedup).map((c) => c.speedup),
-        xStart: 'cf1s (1.03×)',
-        xMid: 'readers (1.36×)',
-        xEnd: 'btree (1.53×)',
-        caption: `0 regressions across all ${v18.cases.length} protocol specs · ${v18.geomeanSpeedup.toFixed(2)}× geomean`,
+        peak: Math.max(...scalingPoints, 1),
+        points: scalingPoints,
+        xStart: '1 worker',
+        xMid: '4–8 workers',
+        xEnd: '12 workers',
+        caption: `Measured aggregate CPU scaling across protocol suite (${scalingPoints[0]}× → ${scalingPoints[scalingPoints.length - 1]}× on 12 cores)`,
       },
     },
   },
-  ...v18.cases
-    .filter((c) => CORE_META[c.label])
-    .sort((a, b) => b.speedup - a.speedup)
-    .map((c): ArenaRow => {
-      const meta = CORE_META[c.label]!;
-      const pctDrop = ((c.v017Ms - c.v018Ms) / c.v017Ms) * 100;
-      return {
-        slug: meta.slug,
-        kind: 'core',
-        name: meta.name,
-        detail: `specs/${c.label} (1w CPU)`,
-        states: fmtInt(c.distinct),
-        parity: 'Exact',
-        metric1: {
-          headline: fmtSpeedup(c.speedup),
-          before: fmtMs(c.v017Ms),
-          after: fmtMs(c.v018Ms),
-        },
-        metric2: {
-          headline: `−${pctDrop.toFixed(1)}%`,
-          before: `${Math.round(c.v017Ms).toLocaleString('en-US')} ms`,
-          after: `${Math.round(c.v018Ms).toLocaleString('en-US')} ms`,
-        },
-        summary: meta.summary,
-        specPath: `specs/${c.label}`,
-        specLabel: c.label,
-        reproduceCmd: `spock check specs/${c.label} --workers 1 --no-cache`,
-        telemetry: buildTelemetryForSlug(meta.slug, {
-          statesLabel: fmtInt(c.distinct),
-          spockSecs: c.v018Ms / 1000,
-          barsTitle: 'Spock v0.18 vs v0.17 (1w CPU)',
-          bars: [
-            { label: 'Spock 0.18 (1w)', secs: Number((c.v018Ms / 1000).toFixed(3)), ours: true, ratioLabel: 'best' },
-            { label: 'Spock 0.17 (1w)', secs: Number((c.v017Ms / 1000).toFixed(3)), ratioLabel: fmtSpeedup(c.speedup) },
-          ],
-        }),
-      };
-    }),
 ];
 
 // 3. Multi-checker finite & mega-state matrix
@@ -739,7 +675,6 @@ const proofRows: CheckerMatrixRow[] = proofs.proofs.map((p) => {
 });
 
 // 5. Numeric & GPU
-const reach = langMod.cases.find((c) => c.name === 'reachability_test')!;
 const numericRows: NumericBenchRow[] = [
   ...numbers.track1.map((t): NumericBenchRow => ({
     slug: `num-${t.id}`,
@@ -845,7 +780,7 @@ const numericRows: NumericBenchRow[] = [
       baselineName: 'CPU 1w',
       speedup: fmtSpeedup(g.speedupVs1w),
       summary: `Exact bit-packed numeric search on Apple Silicon Metal GPU (${fmtInt(g.distinct)} states) — ${fmtSpeedup(g.speedupVs1w)} faster than 1-worker CPU.`,
-      sourcePath: 'bench/results/v0.17-gpu-numbers.json',
+      sourcePath: 'bench/results/gpu-numbers.json',
       reproduceCmd: 'spock check --gpu --no-cache',
       telemetry: {
         facts: [
@@ -865,39 +800,12 @@ const numericRows: NumericBenchRow[] = [
       },
     };
   }),
-  {
-    slug: 'relational-reachable',
-    group: 'Relational Graph Fast Path — built-in bitset .reachable()',
-    name: 'Reachability Test',
-    detail: 'built-in bitset .reachable()',
-    scale: 'relational',
-    spockVal: fmtMs(reach.afterMs),
-    baselineVal: fmtMs(reach.beforeMs),
-    baselineName: 'manual fixpoint',
-    speedup: fmtSpeedup(reach.beforeMs / reach.afterMs),
-    summary: `Built-in bitset transitive reachability replaces hand-written fixpoint loops with a ${fmtSpeedup(reach.beforeMs / reach.afterMs)} speedup.`,
-    sourcePath: 'bench/results/lang-modernization.json',
-    reproduceCmd: 'bun bench/lang/run.ts',
-    telemetry: {
-      facts: [
-        { label: 'Built-in .reachable()', value: fmtMs(reach.afterMs), good: true },
-        { label: 'Manual fixpoint', value: fmtMs(reach.beforeMs) },
-        { label: 'Speedup', value: fmtSpeedup(reach.beforeMs / reach.afterMs), good: true },
-        { label: 'Algorithm', value: '64-bit word bitset Warshall/BFS' },
-      ],
-      barsTitle: 'Bitset .reachable() vs manual fixpoint',
-      bars: [
-        { label: 'Built-in .reachable()', secs: Number((reach.afterMs / 1000).toFixed(4)), ours: true, ratioLabel: fmtSpeedup(reach.beforeMs / reach.afterMs) },
-        { label: 'Manual fixpoint', secs: Number((reach.beforeMs / 1000).toFixed(4)), ratioLabel: '1.0×' },
-      ],
-    },
-  },
 ];
 
 const matrix: BenchmarkMatrix = {
   schema: 1,
   version: '0.18.0',
-  date: v18.date,
+  date: arena.date,
   machine: arena.machine,
   heroTabs,
   arenaRows,
