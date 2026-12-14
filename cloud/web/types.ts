@@ -145,6 +145,7 @@ export interface CampaignDefaults {
   maxTokensTotal: number | null;
   durationMs: number;
   maxIterations: number;
+  maxConcurrentCampaigns?: number;
   updatedAt: number;
   updatedBy?: string;
 }

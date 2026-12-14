@@ -340,6 +340,7 @@ export function App() {
   const [defMaxTokensTotal, setDefMaxTokensTotal] = useState("500000");
   const [defDurationMin, setDefDurationMin] = useState("30");
   const [defMaxIter, setDefMaxIter] = useState("40");
+  const [defMaxConcurrent, setDefMaxConcurrent] = useState("2");
   const [defSaving, setDefSaving] = useState(false);
   const [defNotice, setDefNotice] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -494,6 +495,7 @@ export function App() {
     setDefMaxTokensTotal(d.maxTokensTotal != null ? String(d.maxTokensTotal) : "");
     setDefDurationMin(String(Math.max(1, Math.round(d.durationMs / 60_000))));
     setDefMaxIter(String(d.maxIterations));
+    setDefMaxConcurrent(String(d.maxConcurrentCampaigns ?? 2));
   }, []);
 
   const loadOverview = useCallback(async () => {
@@ -851,6 +853,7 @@ export function App() {
         maxTokensTotal: tokenVal !== null && Number.isFinite(tokenVal) ? tokenVal : null,
         durationMs: Math.max(1, Math.floor(Number(defDurationMin) || 30)) * 60_000,
         maxIterations: Math.max(1, Math.floor(Number(defMaxIter) || 40)),
+        maxConcurrentCampaigns: Math.min(20, Math.max(1, Math.floor(Number(defMaxConcurrent) || 2))),
       };
       const res = await fetch("/api/campaign-defaults", {
         method: "PUT",
@@ -1633,6 +1636,14 @@ export function App() {
                       max={200}
                       value={defMaxIter}
                       onChange={(e) => setDefMaxIter(e.target.value)}
+                    />
+                    <Input
+                      label="Max concurrent campaigns"
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={defMaxConcurrent}
+                      onChange={(e) => setDefMaxConcurrent(e.target.value)}
                     />
                   </div>
 

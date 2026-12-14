@@ -290,7 +290,9 @@ export class VerifierSandbox extends DurableObject<Env> {
         : cfg.defaultInstanceType,
       VALID_INSTANCE_TYPES,
     );
-    this.starting ??= this.startAndWaitForPort(requestedType, cfg.inactivityTimeoutMs).finally(
+    // Keep VerifierSandbox idle timeout short (<= 60s) so containers sleep promptly during AI backoff.
+    const verifierIdleMs = Math.min(60_000, Math.max(15_000, cfg.inactivityTimeoutMs));
+    this.starting ??= this.startAndWaitForPort(requestedType, verifierIdleMs).finally(
       () => {
         this.starting = undefined;
       },
@@ -567,6 +569,13 @@ export class CampaignAgent extends DurableObject<Env> {
         },
         publishLog: (campaignId, entry) => {
           publish({ type: "campaign:log", campaignId, entry });
+        },
+        getInferenceCooldown: async () => {
+          const pacing = await storage.getAiPacing();
+          return pacing.cooldownUntilMs;
+        },
+        recordInferenceCooldown: async (untilMs, reason) => {
+          await storage.recordAiCooldown(untilMs, reason);
         },
       },
     );
@@ -2041,11 +2050,27 @@ async function startCampaignService(
   if (!env.CAMPAIGN_AGENT) {
     throw new Error("CAMPAIGN_AGENT Durable Object binding is not configured");
   }
-  const [campaign, defaults] = await Promise.all([
+  const [campaign, defaults, existingCampaigns, pacing] = await Promise.all([
     storage.getCampaign(campaignId),
     storage.getCampaignDefaults(),
+    storage.listCampaigns(50),
+    storage.getAiPacing(),
   ]);
   if (!campaign) throw new Error(`campaign not found: ${campaignId}`);
+
+  // Prevent starting more concurrent campaigns than the inference window can sustain
+  // (avoids 3021 rate-limit storms and wasted idle container time).
+  const activeOthers = existingCampaigns.filter(
+    (c) => c.status === "running" && c.id !== campaignId,
+  );
+  if (activeOthers.length >= defaults.maxConcurrentCampaigns) {
+    throw new Error(
+      `rate_limit: max concurrent campaigns reached (${activeOthers.length}/${defaults.maxConcurrentCampaigns} running). Pause or stop an active campaign before starting another.`,
+    );
+  }
+  const now = Date.now();
+  const initialDelayMs =
+    pacing.cooldownUntilMs > now ? Math.min(180_000, pacing.cooldownUntilMs - now + 1_000) : 200;
 
   const effectiveDurationMs = opts.durationMs ?? campaign.durationMs ?? defaults.durationMs;
   const effectiveBudgetUsd =
@@ -2093,6 +2118,7 @@ async function startCampaignService(
       maxTokensTotal: effectiveMaxTokensTotal,
       durationMs: effectiveDurationMs,
       maxIterations: opts.maxIterations ?? defaults.maxIterations,
+      initialDelayMs,
       ...(campaign.notes ? { notes: campaign.notes } : {}),
     } satisfies CampaignStartInput),
   });
@@ -2227,7 +2253,12 @@ async function handleStartCampaign(c: AppContext) {
     return c.json(out);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return c.json({ error: msg }, msg.startsWith("campaign not found") ? 404 : 400);
+    const status = msg.startsWith("campaign not found")
+      ? 404
+      : msg.startsWith("rate_limit:")
+        ? 429
+        : 400;
+    return c.json({ error: msg }, status);
   }
 }
 

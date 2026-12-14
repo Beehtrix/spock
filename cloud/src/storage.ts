@@ -153,8 +153,15 @@ export interface CampaignDefaults {
   readonly maxTokensTotal: number | null;
   readonly durationMs: number;
   readonly maxIterations: number;
+  readonly maxConcurrentCampaigns: number;
   readonly updatedAt: number;
   readonly updatedBy?: string;
+}
+
+export interface AiPacingState {
+  readonly cooldownUntilMs: number;
+  readonly reason?: string;
+  readonly updatedAt: number;
 }
 
 export const DEFAULT_CAMPAIGN_DEFAULTS: CampaignDefaults = {
@@ -168,6 +175,7 @@ export const DEFAULT_CAMPAIGN_DEFAULTS: CampaignDefaults = {
   maxTokensTotal: 500_000,
   durationMs: 30 * 60 * 1000,
   maxIterations: 40,
+  maxConcurrentCampaigns: 2,
   updatedAt: 0,
 };
 
@@ -912,6 +920,12 @@ export class SpockStorage {
         raw.maxIterations >= 1
           ? raw.maxIterations
           : DEFAULT_CAMPAIGN_DEFAULTS.maxIterations,
+      maxConcurrentCampaigns:
+        typeof raw.maxConcurrentCampaigns === "number" &&
+        Number.isInteger(raw.maxConcurrentCampaigns) &&
+        raw.maxConcurrentCampaigns >= 1
+          ? Math.min(20, raw.maxConcurrentCampaigns)
+          : DEFAULT_CAMPAIGN_DEFAULTS.maxConcurrentCampaigns,
       updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
       ...(typeof raw.updatedBy === "string" ? { updatedBy: raw.updatedBy } : {}),
     };
@@ -929,6 +943,7 @@ export class SpockStorage {
       maxTokensTotal?: number | null;
       durationMs?: number;
       maxIterations?: number;
+      maxConcurrentCampaigns?: number;
     },
     updatedBy?: string,
   ): Promise<CampaignDefaults> {
@@ -1055,6 +1070,18 @@ export class SpockStorage {
       }
       maxIterations = patch.maxIterations;
     }
+    let maxConcurrentCampaigns = cur.maxConcurrentCampaigns;
+    if (patch.maxConcurrentCampaigns !== undefined) {
+      if (
+        typeof patch.maxConcurrentCampaigns !== "number" ||
+        !Number.isInteger(patch.maxConcurrentCampaigns) ||
+        patch.maxConcurrentCampaigns < 1 ||
+        patch.maxConcurrentCampaigns > 20
+      ) {
+        throw new Error("maxConcurrentCampaigns must be an integer between 1 and 20");
+      }
+      maxConcurrentCampaigns = patch.maxConcurrentCampaigns;
+    }
     const next: CampaignDefaults = {
       model,
       gatewayId,
@@ -1066,10 +1093,34 @@ export class SpockStorage {
       maxTokensTotal,
       durationMs,
       maxIterations,
+      maxConcurrentCampaigns,
       updatedAt: Date.now(),
       ...(updatedBy ? { updatedBy } : {}),
     };
-    await this.config.put(["campaign_defaults"], stripUndefined({ ...next }) as unknown as JsonValue);
+    await this.config.put(["campaign_defaults"], sanitizeKeystoneJson(next));
+    return next;
+  }
+
+  async getAiPacing(): Promise<AiPacingState> {
+    const res = await this.config.get(["ai_pacing"]);
+    const obj = res.found ? asRecord(res.value) : null;
+    if (!obj) return { cooldownUntilMs: 0, updatedAt: 0 };
+    return {
+      cooldownUntilMs: typeof obj.cooldownUntilMs === "number" ? obj.cooldownUntilMs : 0,
+      ...(typeof obj.reason === "string" ? { reason: obj.reason } : {}),
+      updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : 0,
+    };
+  }
+
+  async recordAiCooldown(untilMs: number, reason: string): Promise<AiPacingState> {
+    const cur = await this.getAiPacing();
+    const effectiveUntil = Math.max(cur.cooldownUntilMs, Math.floor(untilMs));
+    const next: AiPacingState = {
+      cooldownUntilMs: effectiveUntil,
+      reason: reason.slice(0, 240),
+      updatedAt: Date.now(),
+    };
+    await this.config.put(["ai_pacing"], sanitizeKeystoneJson(next));
     return next;
   }
 

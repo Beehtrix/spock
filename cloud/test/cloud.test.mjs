@@ -2366,4 +2366,91 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
     assert.match(iter5LastMsg.content, /PHASE 2 REQUIRED/);
     assert.match(iter5LastMsg.content, /src\/mod1\.py/);
   });
+
+  it("handles 3021 rate limits gracefully with exponential backoff, shared cooldown, and zero container/token waste", async () => {
+    const { CampaignAgentCore } = await import("../src/campaign_agent.ts");
+    const store = makeAgentStorage();
+    let now = 1_700_000_000_000;
+    let aiCalls = 0;
+    let containerCalls = 0;
+    let sharedCooldown = 0;
+
+    const ai = {
+      async run() {
+        aiCalls++;
+        if (aiCalls <= 2) {
+          throw new Error("3021: Rate limit exceeded for this model");
+        }
+        return {
+          choices: [{
+            message: {
+              content: "Recovered cleanly.",
+              tool_calls: [{ id: "c_done", type: "function", function: { name: "finish_campaign", arguments: JSON.stringify({ summary: "ok after 3021" }) } }],
+            },
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        };
+      },
+    };
+
+    const core = new CampaignAgentCore(
+      store,
+      ai,
+      {
+        explore: async () => {
+          containerCalls++;
+          return { ok: true };
+        },
+        runSpockCheck: async () => ({ ok: true, exit_code: 0, stdout: "", stderr: "", duration_ms: 1 }),
+        submitAndVerifyFinding: async () => ({ findingId: "f", verified: false, status: "rejected", verifierLogTail: "" }),
+        syncCampaignRecord: async () => undefined,
+        getInferenceCooldown: async () => sharedCooldown,
+        recordInferenceCooldown: async (untilMs) => {
+          sharedCooldown = Math.max(sharedCooldown, untilMs);
+        },
+      },
+      () => now,
+    );
+
+    await core.start({
+      campaignId: "camp-3021",
+      repo: "demo/repo",
+      baseSha: "a".repeat(40),
+      visibility: "public",
+      ecosystem: "python",
+      repoArtifactHash: "c".repeat(64),
+      budgetUsd: 1.0,
+      durationMs: 30 * 60_000,
+    });
+
+    // Attempt 1 hits 3021 -> stays running, schedules >= 15s backoff, sets shared cooldown, ZERO iterations/containers burned.
+    const s1 = await core.step();
+    assert.equal(s1.status, "running");
+    assert.equal(s1.iteration, 0);
+    assert.equal(containerCalls, 0);
+    assert.ok(sharedCooldown >= now + 15_000);
+    assert.match(s1.lastError ?? "", /Rate limited/);
+
+    // Calling step() during active shared cooldown skips AI call completely!
+    now += 2_000;
+    const sCool = await core.step();
+    assert.equal(sCool.status, "running");
+    assert.equal(aiCalls, 1, "must NOT call AI while shared cooldown is active");
+    assert.equal(containerCalls, 0);
+
+    // Advance past cooldown -> attempt 2 hits 3021 -> backs off >= 30s (exponential).
+    now = sharedCooldown + 1_000;
+    const prevCool = sharedCooldown;
+    const s2 = await core.step();
+    assert.equal(s2.status, "running");
+    assert.equal(aiCalls, 2);
+    assert.ok(sharedCooldown - prevCool >= 30_000, "second backoff should be >= 30s");
+
+    // Advance past second cooldown -> recovers, clears lastError, completes!
+    now = sharedCooldown + 1_000;
+    const s3 = await core.step();
+    assert.equal(s3.status, "completed");
+    assert.equal(s3.iteration, 1);
+    assert.equal(s3.lastError, undefined);
+  });
 });

@@ -118,6 +118,7 @@ export interface CampaignStartInput {
   readonly maxTokensTotal?: number | null;
   readonly durationMs?: number;
   readonly maxIterations?: number;
+  readonly initialDelayMs?: number;
   readonly notes?: string;
 }
 
@@ -169,6 +170,8 @@ export interface CampaignToolExecutor {
   }>;
   syncCampaignRecord(state: CampaignAgentState): Promise<void>;
   publishLog?(campaignId: string, entry: CampaignLogEntry): void;
+  getInferenceCooldown?(): Promise<number>;
+  recordInferenceCooldown?(untilMs: number, reason: string): Promise<void>;
 }
 
 export interface CampaignAlarmStorage {
@@ -188,8 +191,40 @@ export const DEFAULT_DURATION_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_ITERATIONS = 40;
 const MAX_STORED_LOGS = 400;
 const MAX_HISTORY_MESSAGES = 36;
-const STEP_ALARM_DELAY_MS = 500;
+const STEP_ALARM_DELAY_MS = 2_500;
+const RATE_LIMIT_BASE_DELAY_MS = 15_000;
+const RATE_LIMIT_MAX_DELAY_MS = 180_000;
+const RATE_LIMIT_MAX_CONSECUTIVE = 8;
 const CONTAINER_USD_PER_SEC = 0.00004; // Conservative standard-2 compute estimate
+
+/** Match Cloudflare Workers AI 3021 / HTTP 429 / transient gateway overload errors. */
+export function isRateLimitOrTransientAiError(message: string): boolean {
+  return /\b(3021|429|502|503|529)\b|rate.?limit|too many requests|overloaded|temporarily unavailable|capacity/i.test(
+    message,
+  );
+}
+
+/** Exponential backoff with small deterministic jitter; honors Retry-After hints when present. */
+export function computeRateLimitBackoffMs(
+  attempt: number,
+  errorMsg: string,
+  campaignId: string,
+): number {
+  const retryMatch = /retry[- ]after[:\s]+(\d+)/i.exec(errorMsg);
+  const exp = Math.min(
+    RATE_LIMIT_MAX_DELAY_MS,
+    RATE_LIMIT_BASE_DELAY_MS * Math.pow(2, Math.max(0, attempt - 1)),
+  );
+  const base = retryMatch
+    ? Math.min(RATE_LIMIT_MAX_DELAY_MS, Math.max(5_000, Number(retryMatch[1]) * 1000))
+    : exp;
+  let h = attempt * 2654435761;
+  for (let i = 0; i < campaignId.length; i++) {
+    h = (Math.imul(h, 31) + campaignId.charCodeAt(i)) | 0;
+  }
+  const jitterMs = Math.abs(h) % 4_000;
+  return base + jitterMs;
+}
 
 const RECOMMENDED_WORKERS_AI_ORDER: readonly string[] = [
   "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
@@ -811,6 +846,7 @@ export class CampaignAgentCore {
       probesRun: 0,
       commandsRun: [],
     } satisfies CampaignWorkingMemory);
+    await this.storage.put("rateLimitCount", 0);
     const limitDesc = [
       state.budgetUsd !== null ? `budget=$${state.budgetUsd.toFixed(2)}` : null,
       state.maxTokensTotal !== null ? `max_tokens_total=${state.maxTokensTotal.toLocaleString()}` : null,
@@ -818,13 +854,14 @@ export class CampaignAgentCore {
     ]
       .filter(Boolean)
       .join(" · ");
+    const startDelay = Math.max(200, Math.min(RATE_LIMIT_MAX_DELAY_MS, input.initialDelayMs ?? 200));
     await this.appendLog(
       state.campaignId,
       "info",
-      `Campaign started: ${state.repo}@${state.baseSha.slice(0, 10)} · model=${state.model} · thinking=${state.reasoningEffort} · max_tokens=${state.maxTokens} · gateway=${state.gatewayId} · ${limitDesc}`,
+      `Campaign started: ${state.repo}@${state.baseSha.slice(0, 10)} · model=${state.model} · thinking=${state.reasoningEffort} · max_tokens=${state.maxTokens} · gateway=${state.gatewayId} · ${limitDesc}${startDelay > 1000 ? ` · pacing start by ${Math.round(startDelay / 1000)}s` : ""}`,
     );
     await this.saveState(state);
-    await this.storage.setAlarm(now + 200);
+    await this.storage.setAlarm(now + startDelay);
     return state;
   }
 
@@ -922,6 +959,41 @@ export class CampaignAgentCore {
       return this.saveState(state);
     }
 
+    // 1b. Respect shared account-wide inference cooldown BEFORE calling AI or waking any container.
+    if (this.tools.getInferenceCooldown) {
+      const cooldownUntil = await this.tools.getInferenceCooldown().catch(() => 0);
+      if (cooldownUntil > now) {
+        const waitMs = Math.min(RATE_LIMIT_MAX_DELAY_MS, cooldownUntil - now + 1_000);
+        const deadline = state.startedAt + state.durationMs;
+        if (now + waitMs >= deadline) {
+          await this.storage.deleteAlarm();
+          state = {
+            ...state,
+            status: "time_expired",
+            updatedAt: now,
+            finishedAt: now,
+            summary: `Wall-clock cap reached during inference cooldown (${Math.round(state.durationMs / 60_000)}m).`,
+          };
+          await this.appendLog(state.campaignId, "warn", state.summary!);
+          return this.saveState(state);
+        }
+        const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+        await this.appendLog(
+          state.campaignId,
+          "warn",
+          `Inference cooldown active — waiting ${waitSec}s before next turn (containers stay idle).`,
+        );
+        state = {
+          ...state,
+          updatedAt: now,
+          lastError: `Inference cooldown — retrying in ${waitSec}s`,
+        };
+        await this.saveState(state);
+        await this.storage.setAlarm(now + waitMs);
+        return state;
+      }
+    }
+
     const memory: CampaignWorkingMemory = (await this.storage.get<CampaignWorkingMemory>(
       "memory",
     )) ?? { filesRead: [], probesRun: 0, commandsRun: [] };
@@ -978,8 +1050,46 @@ export class CampaignAgentCore {
         },
       });
       turn = normalizeAiResponse(rawResp);
+      await this.storage.put("rateLimitCount", 0);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (isRateLimitOrTransientAiError(msg)) {
+        const prevCount = (await this.storage.get<number>("rateLimitCount")) ?? 0;
+        const attempt = prevCount + 1;
+        await this.storage.put("rateLimitCount", attempt);
+        if (attempt <= RATE_LIMIT_MAX_CONSECUTIVE) {
+          const backoffMs = computeRateLimitBackoffMs(attempt, msg, state.campaignId);
+          const untilMs = this.now() + backoffMs;
+          await this.tools.recordInferenceCooldown?.(untilMs, msg).catch(() => undefined);
+          const deadline = state.startedAt + state.durationMs;
+          if (untilMs >= deadline) {
+            await this.storage.deleteAlarm();
+            state = {
+              ...state,
+              status: "time_expired",
+              updatedAt: this.now(),
+              finishedAt: this.now(),
+              summary: `Wall-clock cap reached after rate limit (${msg.slice(0, 120)}).`,
+            };
+            await this.appendLog(state.campaignId, "warn", state.summary!);
+            return this.saveState(state);
+          }
+          const waitSec = Math.max(1, Math.ceil(backoffMs / 1000));
+          await this.appendLog(
+            state.campaignId,
+            "warn",
+            `Inference rate limited (${msg.slice(0, 140)}) — backing off ${waitSec}s (attempt ${attempt}/${RATE_LIMIT_MAX_CONSECUTIVE}, containers stay idle).`,
+          );
+          state = {
+            ...state,
+            updatedAt: this.now(),
+            lastError: `Rate limited — retrying in ${waitSec}s (${attempt}/${RATE_LIMIT_MAX_CONSECUTIVE})`,
+          };
+          await this.saveState(state);
+          await this.storage.setAlarm(untilMs);
+          return state;
+        }
+      }
       await this.appendLog(state.campaignId, "error", `AI binding call failed: ${msg}`);
       await this.storage.deleteAlarm();
       state = {
@@ -1004,6 +1114,7 @@ export class CampaignAgentCore {
       outputTokens: state.outputTokens + outTok,
       spentUsd: Number((state.spentUsd + llmDeltaUsd).toFixed(6)),
       updatedAt: this.now(),
+      lastError: undefined,
     };
 
     if (turn.content && turn.content.trim()) {
