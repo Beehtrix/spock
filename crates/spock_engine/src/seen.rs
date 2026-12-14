@@ -102,6 +102,8 @@ pub struct Writer<'s> {
     worker: usize,
     len: usize,
     single_thread: bool,
+    cur_chunk: usize,
+    cur_base: *mut u32,
 }
 
 impl Writer<'_> {
@@ -133,6 +135,7 @@ impl Writer<'_> {
         let mut copied = false;
         let mut probes = 0;
         if self.single_thread {
+            let key_at = set.key_at;
             loop {
                 let slot = slots[i].load(Ordering::Relaxed);
                 if slot == 0 {
@@ -145,7 +148,13 @@ impl Writer<'_> {
                 }
                 if slot >> TAG_SHIFT == tag {
                     let id = StateId(slot & ((1 << TAG_SHIFT) - 1));
-                    if eq_u32(&set.published(id)[set.key_at..], &state[set.key_at..]) {
+                    let stored = set.published(id);
+                    let same = if key_at == 0 {
+                        eq_u32(stored, state)
+                    } else {
+                        eq_u32(&stored[key_at..], &state[key_at..])
+                    };
+                    if same {
                         return Inserted::Seen(id);
                     }
                 }
@@ -189,19 +198,26 @@ impl Writer<'_> {
     }
 
     /// Writes `state` and its mark where the next state goes, unpublished.
-    fn append(&self, state: &[u32], mark: u64) {
+    fn append(&mut self, state: &[u32], mark: u64) {
         let set = self.set;
         let (chunk, offset) = (self.len / CHUNK, self.len % CHUNK);
-        let arena = &set.arenas[self.worker];
-        let cell = &arena.chunks[chunk];
-        let mut base = cell.load(Ordering::Acquire);
-        if base.is_null() {
-            // u64s, so every mark is 8-aligned: the stride is even.
-            let words = vec![0u64; CHUNK * set.stride / 2].into_boxed_slice();
-            base = Box::into_raw(words).cast::<u32>();
-            cell.store(base, Ordering::Release);
-            arena.made.store(chunk + 1, Ordering::Release);
-        }
+        let base = if !self.cur_base.is_null() && self.cur_chunk == chunk {
+            self.cur_base
+        } else {
+            let arena = &set.arenas[self.worker];
+            let cell = &arena.chunks[chunk];
+            let mut b = cell.load(Ordering::Acquire);
+            if b.is_null() {
+                // u64s, so every mark is 8-aligned: the stride is even.
+                let words = vec![0u64; CHUNK * set.stride / 2].into_boxed_slice();
+                b = Box::into_raw(words).cast::<u32>();
+                cell.store(b, Ordering::Release);
+                arena.made.store(chunk + 1, Ordering::Release);
+            }
+            self.cur_chunk = chunk;
+            self.cur_base = b;
+            b
+        };
         // SAFETY: only this writer writes its arena, and nothing published names this entry
         // yet, so no one reads it.
         unsafe {
@@ -300,6 +316,8 @@ impl SeenSet {
             worker,
             len: 0,
             single_thread: self.single_thread.load(Ordering::Acquire),
+            cur_chunk: usize::MAX,
+            cur_base: std::ptr::null_mut(),
         }
     }
 
@@ -381,6 +399,9 @@ impl SeenSet {
             // SAFETY: a prefetch reads nothing and can't fault.
             unsafe {
                 std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+                if self.width > 32 {
+                    std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr.add(32), options(nostack, preserves_flags, readonly));
+                }
             }
             #[cfg(not(target_arch = "aarch64"))]
             let _ = ptr;

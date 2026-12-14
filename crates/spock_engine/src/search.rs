@@ -1372,7 +1372,8 @@ fn run(
         // Re-run without POR once a violation is found so BFS produces the shortest trace
         // and exact TLC counts, while passing models keep the full POR speedup.
         let exact = Options { por: false, ..*options };
-        let (mut exact_report, exact_live, exact_cov) = run(lowered, &exact, backend, cover, None);
+        let (mut exact_report, exact_live, exact_cov) =
+            run(lowered, &exact, backend, cover, None, tiered);
         exact_report.elapsed = started.elapsed();
         return (exact_report, exact_live, exact_cov);
     }

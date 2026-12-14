@@ -99,15 +99,15 @@ pub(crate) const LEN_MASK: u64 = (1 << 32) - 1;
 /// Per-writer direct-mapped L1 cache for small (len <= 6) compound values (records, messages,
 /// tuples, short sets/seqs/maps): 256 * 64B = 16 KiB (one cache line per entry), avoiding
 /// global `Store` table probes, atomics, and `Store::entry` pointer chasing on hits.
-const SMALL_L1_SIZE: usize = 1024;
+const SMALL_L1_SIZE: usize = 512;
 const SMALL_L1_MASK: usize = SMALL_L1_SIZE - 1;
 const SMALL_L1_HASH_MASK: u64 = (1u64 << 56) - 1;
-const SMALL_L1_MAX_LEN: usize = 4;
+const SMALL_L1_MAX_LEN: usize = 6;
 
 #[derive(Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(64))]
 struct SmallL1 {
-    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (2..=5).
+    /// Bits 0..56: low 56 bits of hash; bits 56..60: `Kind`; bits 60..64: `len + 1` (2..=7).
     /// Zero means empty (valid entries are always non-zero).
     meta: u64,
     word: Word,
@@ -506,7 +506,7 @@ pub struct StoreWriter<'s> {
     single_thread: bool,
     /// Per-writer cache of empty compound values (`words.is_empty()`), indexed by `Kind`.
     empty_words: [Word; 10],
-    /// Per-writer 48 KiB direct-mapped L1 cache for `1 <= words.len() <= 4` values.
+    /// Per-writer 32 KiB cache-line-aligned L1 cache for `1 <= words.len() <= 6` values.
     small_l1: Box<[SmallL1; SMALL_L1_SIZE]>,
 }
 
@@ -584,11 +584,26 @@ impl<'s> StoreWriter<'s> {
                             && cached.w[1] == words[1]
                             && cached.w[2] == words[2]
                     }
+                    4 => {
+                        cached.w[0] == words[0]
+                            && cached.w[1] == words[1]
+                            && cached.w[2] == words[2]
+                            && cached.w[3] == words[3]
+                    }
+                    5 => {
+                        cached.w[0] == words[0]
+                            && cached.w[1] == words[1]
+                            && cached.w[2] == words[2]
+                            && cached.w[3] == words[3]
+                            && cached.w[4] == words[4]
+                    }
                     _ => {
                         cached.w[0] == words[0]
                             && cached.w[1] == words[1]
                             && cached.w[2] == words[2]
                             && cached.w[3] == words[3]
+                            && cached.w[4] == words[4]
+                            && cached.w[5] == words[5]
                     }
                 };
                 if hit {

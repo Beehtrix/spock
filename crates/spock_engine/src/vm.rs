@@ -242,6 +242,8 @@ pub(crate) struct Vm<'c, 's> {
     saved_regs: Vec<Word>,
     saved_iters: Vec<Iter<'s>>,
     saved_builders: Vec<Builder>,
+    /// Pool of pre-allocated builders recycled across recursive `CallFn` frames (zero malloc/free).
+    free_builders: Vec<Builder>,
     /// How many of the frames are calls to each function.
     running: Vec<u32>,
     args: Vec<Word>,
@@ -275,6 +277,7 @@ impl<'c, 's> Vm<'c, 's> {
             saved_regs: Vec::new(),
             saved_iters: Vec::new(),
             saved_builders: Vec::new(),
+            free_builders: Vec::new(),
             running: vec![0; code.functions.len()],
             args: Vec::new(),
             next: vec![Word::FALSE; vars],
@@ -341,9 +344,17 @@ impl<'c, 's> Vm<'c, 's> {
     pub(crate) fn enter(&mut self, func: u32, args: u32, dst: Reg, ret: usize) -> usize {
         let code = self.code;
         let f = &code.functions[func as usize];
-        self.args.clear();
-        for i in 0..f.params.len() {
-            self.args.push(self.regs[code.args[args as usize + i] as usize]);
+        let nparams = f.params.len();
+        let mut stack_args = [Word::FALSE; 8];
+        if nparams <= 8 {
+            for (i, dst_a) in stack_args[..nparams].iter_mut().enumerate() {
+                *dst_a = self.regs[code.args[args as usize + i] as usize];
+            }
+        } else {
+            self.args.clear();
+            for i in 0..nparams {
+                self.args.push(self.regs[code.args[args as usize + i] as usize]);
+            }
         }
         let saved = (self.running[func as usize] > 0).then(|| {
             let (r, i, b) = (f.regs, f.iters, f.builders);
@@ -355,14 +366,23 @@ impl<'c, 's> Vm<'c, 's> {
                 self.saved_iters.push(std::mem::replace(&mut self.iters[k as usize], Iter::empty()));
             }
             for k in b.0..b.1 {
-                self.saved_builders.push(std::mem::take(&mut self.builders[k as usize]));
+                let mut fresh = self.free_builders.pop().unwrap_or_default();
+                fresh.len = 0;
+                fresh.cap = fresh.buf.capacity();
+                self.saved_builders.push(std::mem::replace(&mut self.builders[k as usize], fresh));
             }
             (rs, is, bs)
         });
         self.running[func as usize] += 1;
         self.frames.push(Frame { func, ret, dst, saved });
-        for (p, v) in f.params.iter().zip(&self.args) {
-            self.regs[*p as usize] = *v;
+        if nparams <= 8 {
+            for (p, &v) in f.params.iter().zip(&stack_args[..nparams]) {
+                self.regs[*p as usize] = v;
+            }
+        } else {
+            for (p, &v) in f.params.iter().zip(&self.args) {
+                self.regs[*p as usize] = v;
+            }
         }
         code.pos(f.at)
     }
@@ -557,7 +577,11 @@ impl<'c, 's> Vm<'c, 's> {
                 self.iters[k as usize] = iter;
             }
             for (k, builder) in (b.0..b.1).zip(self.saved_builders.drain(bs..)) {
-                self.builders[k as usize] = builder;
+                let mut old = std::mem::replace(&mut self.builders[k as usize], builder);
+                if old.buf.capacity() > 0 && self.free_builders.len() < 64 {
+                    old.len = 0;
+                    self.free_builders.push(old);
+                }
             }
         }
         self.regs[frame.dst as usize] = v;
@@ -989,7 +1013,7 @@ fn build(heap: &mut Heap, kind: Build, builder: &mut Builder, limited: bool) -> 
         }
         Build::SortedMap => heap.map_sorted(words),
         Build::Tuple => heap.tuple(words),
-        Build::Data => heap.data(words[0], &words[1..]),
+        Build::Data => heap.data_words(words),
     })
 }
 

@@ -811,9 +811,50 @@ impl<'s> Heap<'s> {
     /// The map of `pairs`, which this sorts by key. A key given twice is an error.
     pub fn map(&mut self, pairs: &mut [(Word, Word)]) -> Result<Word> {
         let store = self.store;
+        let n = pairs.len();
+        if n == 0 {
+            return Ok(self.writer.intern(Kind::Map, &[]));
+        }
+        if n == 1 {
+            return Ok(self.writer.intern(Kind::Map, &[pairs[0].0, pairs[0].1]));
+        }
+        if n == 2 {
+            let (mut a, mut b) = (pairs[0], pairs[1]);
+            if a.0 == b.0 {
+                return err("a map literal with a key twice");
+            }
+            if cmp(store, a.0, b.0) == Ordering::Greater {
+                std::mem::swap(&mut a, &mut b);
+            }
+            return Ok(self.writer.intern(Kind::Map, &[a.0, a.1, b.0, b.1]));
+        }
+        if n == 3 {
+            let (mut a, mut b, mut c) = (pairs[0], pairs[1], pairs[2]);
+            if cmp(store, a.0, b.0) == Ordering::Greater {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if cmp(store, b.0, c.0) == Ordering::Greater {
+                std::mem::swap(&mut b, &mut c);
+                if cmp(store, a.0, b.0) == Ordering::Greater {
+                    std::mem::swap(&mut a, &mut b);
+                }
+            }
+            if a.0 == b.0 || b.0 == c.0 {
+                return err("a map literal with a key twice");
+            }
+            return Ok(self.writer.intern(Kind::Map, &[a.0, a.1, b.0, b.1, c.0, c.1]));
+        }
         pairs.sort_unstable_by(|a, b| cmp(store, a.0, b.0));
         if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
             return err("a map literal with a key twice");
+        }
+        if n <= 8 {
+            let mut buf = [Word::FALSE; 16];
+            for (i, &(k, v)) in pairs.iter().enumerate() {
+                buf[2 * i] = k;
+                buf[2 * i + 1] = v;
+            }
+            return Ok(self.writer.intern(Kind::Map, &buf[..2 * n]));
         }
         let mut out = self.take_scratch();
         out.extend(pairs.iter().flat_map(|(k, v)| [*k, *v]));
@@ -1085,6 +1126,12 @@ impl<'s> Heap<'s> {
         out.extend_from_slice(words);
         out[i as usize] = v;
         self.intern_scratch(Kind::Tuple, out)
+    }
+
+    /// Interns a constructor whose `ctor` and payload fields are already contiguous in `words`.
+    #[inline]
+    pub fn data_words(&mut self, words: &[Word]) -> Word {
+        self.writer.intern(Kind::Data, words)
     }
 
     /// The constructor `ctor` (a `Ctor` word) with a payload.

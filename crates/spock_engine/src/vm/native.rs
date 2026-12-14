@@ -1002,7 +1002,15 @@ impl Gen<'_, '_> {
             }
             Inst::BuildFinish { b, dst, kind } => {
                 if kind != Build::Map && self.code.limited[b as usize].is_none() {
-                    let w = self.call(H::BuildFast, &[b.into(), kind as i64]);
+                    let h = match kind {
+                        Build::Tuple => H::BuildTuple,
+                        Build::Data => H::BuildData,
+                        Build::Seq => H::BuildSeq,
+                        Build::SortedMap => H::BuildSortedMap,
+                        Build::Set => H::BuildSet,
+                        Build::Map => unreachable!(),
+                    };
+                    let w = self.call(h, &[b.into()]);
                     self.set(dst, w);
                 } else {
                     self.fallible(H::BuildFinish, &[b.into(), r(dst), kind as i64, at]);
@@ -1692,7 +1700,11 @@ enum H {
     Text,
     Float,
     Rational,
-    BuildFast,
+    BuildTuple,
+    BuildData,
+    BuildSeq,
+    BuildSortedMap,
+    BuildSet,
     Op1Keys,
     Op1Elements,
     Op1UnionAll,
@@ -1743,7 +1755,11 @@ const HELPERS: &[Helper] = &[
     ("spock_text", h_text as *const u8, 1),
     ("spock_float", h_float as *const u8, 1),
     ("spock_rational", h_rational as *const u8, 1),
-    ("spock_build_fast", h_build_fast as *const u8, 2),
+    ("spock_build_tuple", h_build_tuple as *const u8, 1),
+    ("spock_build_data", h_build_data as *const u8, 1),
+    ("spock_build_seq", h_build_seq as *const u8, 1),
+    ("spock_build_sorted_map", h_build_sorted_map as *const u8, 1),
+    ("spock_build_set", h_build_set as *const u8, 1),
     ("spock_op1_keys", h_op1_keys as *const u8, 1),
     ("spock_op1_elements", h_op1_elements as *const u8, 1),
     ("spock_op1_union_all", h_op1_union_all as *const u8, 1),
@@ -2006,11 +2022,25 @@ extern "C" fn h_build_finish(ctx: *mut Ctx, b: i64, dst: i64, kind: i64, at: i64
     })
 }
 
-extern "C" fn h_build_fast(ctx: *mut Ctx, b: i64, kind: i64) -> i64 {
+extern "C" fn h_build_tuple(ctx: *mut Ctx, b: i64) -> i64 {
+    helper_fast(ctx, |r| r.heap.tuple(r.vm.builders[b as usize].words()).raw() as i64)
+}
+
+extern "C" fn h_build_data(ctx: *mut Ctx, b: i64) -> i64 {
+    helper_fast(ctx, |r| r.heap.data_words(r.vm.builders[b as usize].words()).raw() as i64)
+}
+
+extern "C" fn h_build_seq(ctx: *mut Ctx, b: i64) -> i64 {
+    helper_fast(ctx, |r| r.heap.seq(r.vm.builders[b as usize].words()).raw() as i64)
+}
+
+extern "C" fn h_build_sorted_map(ctx: *mut Ctx, b: i64) -> i64 {
+    helper_fast(ctx, |r| r.heap.map_sorted(r.vm.builders[b as usize].words()).raw() as i64)
+}
+
+extern "C" fn h_build_set(ctx: *mut Ctx, b: i64) -> i64 {
     helper_fast(ctx, |r| {
-        let w = super::build(r.heap, BUILDS[kind as usize], &mut r.vm.builders[b as usize], false)
-            .expect("infallible build");
-        w.raw() as i64
+        r.vm.builders[b as usize].with_words(|words| r.heap.set(words)).raw() as i64
     })
 }
 
