@@ -46,6 +46,9 @@ export function detectLanguage(raw?: string | null): LangMeta | null {
   if (v === "c" || v === "cpp" || v === "c++" || v.endsWith(".c") || v.endsWith(".cpp")) {
     return { id: "c", label: v.includes("++") || v.includes("pp") ? "C++" : "C" };
   }
+  if (v === "zig" || v.endsWith(".zig")) {
+    return { id: "zig", label: "Zig" };
+  }
   if (v === "spock" || v.endsWith(".spock")) {
     return { id: "spock", label: "Spock" };
   }
@@ -208,6 +211,19 @@ export function LangIcon({
             <path
               d="M14.7 14.3a3.6 3.6 0 1 1 0-4.6l1.7-1a5.5 5.5 0 1 0 0 6.6l-1.7-1Z"
               fill="#ffffff"
+            />
+          </svg>
+        </span>
+      );
+
+    case "zig":
+      return (
+        <span className={wrapClass} title={meta.label} aria-label={meta.label}>
+          <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="4" fill="#F7A41D" />
+            <path
+              d="M6.2 7.4h11.6l-6.6 6.8h6.6v2.4H6.2l6.6-6.8H6.2V7.4Z"
+              fill="#111111"
             />
           </svg>
         </span>

@@ -165,11 +165,18 @@ function extractArchiveSafe(
     const entryName = paxPath ?? (rawPrefix ? `${rawPrefix}/${rawName}` : rawName);
     paxPath = null;
 
+    // Safely skip symlinks ('2' = 50) and hardlinks ('1' = 49) in upstream repository archives
+    // (e.g. docs/_static/favicon.ico in python-websockets/websockets) without creating any link
+    // on disk; still reject devices/FIFOs and still strictly forbid symlinks in 01-repro/02-fix patches.
+    if (typeFlag === 49 || typeFlag === 50) {
+      continue;
+    }
+
     if (typeFlag !== 0 && typeFlag !== 48 && typeFlag !== 53) {
       const label = typeFlag >= 32 && typeFlag < 127 ? String.fromCharCode(typeFlag) : String(typeFlag);
       throw new HttpError(
         400,
-        `tar entry '${entryName}' has disallowed type '${label}' (symlinks/hardlinks/devices are forbidden)`,
+        `tar entry '${entryName}' has disallowed type '${label}' (devices/special files are forbidden)`,
       );
     }
 
@@ -339,7 +346,7 @@ function makeSanitizedEnv(jobDir, vendorDir, phase = "base") {
   mkdirSync(homeDir, { recursive: true });
   mkdirSync(tmpDir, { recursive: true });
   const env = {
-    PATH: process.env.PATH ?? "/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    PATH: process.env.PATH ?? "/opt/zig:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     HOME: homeDir,
     TMPDIR: tmpDir,
     LANG: "C.UTF-8",

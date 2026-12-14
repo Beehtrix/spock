@@ -433,22 +433,61 @@ pub fn detect_capabilities(extra_tags: &[String]) -> NodeCapabilities {
     }
 }
 
+fn extra_tool_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+        dirs.push(home.join(".pi/agent/bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+fn enriched_tool_path() -> std::ffi::OsString {
+    let mut paths: Vec<PathBuf> = extra_tool_search_dirs();
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    std::env::join_paths(paths).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
+}
+
 fn detect_tool_version(bin: &str) -> Option<String> {
-    let candidate = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(bin)))
-        .filter(|p| p.is_file());
+    let candidate = extra_tool_search_dirs()
+        .into_iter()
+        .map(|d| d.join(bin))
+        .find(|p| p.is_file());
     let mut cmd = match candidate {
-        Some(p) => Command::new(p),
+        Some(ref p) => Command::new(p),
         None => Command::new(bin),
     };
+    cmd.env("PATH", enriched_tool_path());
     let out = cmd.arg("--version").output().ok()?;
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let trimmed = text.lines().next().unwrap_or("").trim();
-    if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+    let stdout_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_owned());
+    if let Some(v) = stdout_line {
+        return Some(v);
+    }
+    let stderr_line = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_owned());
+    Some(stderr_line.unwrap_or_else(|| "installed".to_owned()))
 }
 
 fn detect_gpu() -> bool {
@@ -1952,6 +1991,7 @@ fn run_spock_subprocess(
     }
     let mut cmd = Command::new(&state.opts.spock_bin);
     cmd.args(args)
+        .env("PATH", enriched_tool_path())
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
