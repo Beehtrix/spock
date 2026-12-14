@@ -2,18 +2,120 @@
 @import "@cloudflare/kumo/styles";
 @source "../node_modules/@cloudflare/kumo/dist/**/*.{js,jsx,ts,tsx}";
 
+@font-face {
+  font-family: "Bricolage";
+  src: url("/fonts/bricolage.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+
+:root,
+[data-mode="light"] {
+  color-scheme: light;
+  --spock-paper: #f6f9fa;
+  --spock-surface: #ffffff;
+  --spock-sidebar: #edf4f6;
+  --spock-sidebar-hover: #e1edf0;
+  --spock-sidebar-active: #d6eaef;
+  --spock-ink: #0f1a1d;
+  --spock-ink-2: #44575d;
+  --spock-ink-3: #64777d;
+  --spock-hair: #d8e3e6;
+  --spock-hair-strong: #bfcfd4;
+  --spock-teal: #167282;
+  --spock-teal-deep: #0f5a67;
+  --spock-teal-soft: #e2f2f5;
+  --spock-accent: #c85818;
+  --spock-accent-soft: #faeae0;
+  --spock-term-bg: #0c242c;
+  --spock-term-head: #091c23;
+  --spock-term-border: #1b3a44;
+  --spock-term-ink: #e4f1f3;
+  --spock-term-dim: #7ea0a8;
+  --spock-term-info: #7be0f0;
+  --spock-term-pass: #86e3ad;
+  --spock-term-warn: #f2c66d;
+  --spock-term-err: #ff9e8c;
+  --spock-code-bg: #101b1f;
+  --spock-code-ink: #e4f1f3;
+  --font-display: "Bricolage", ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Align Kumo semantic tokens to Spock's brand identity */
+  --color-kumo-brand: #167282;
+  --color-kumo-canvas: #f6f9fa;
+  --color-kumo-base: #ffffff;
+  --color-kumo-elevated: #edf4f6;
+  --color-kumo-hairline: #d8e3e6;
+  --color-kumo-default: #0f1a1d;
+  --color-kumo-subtle: #4c6268;
+}
+
+[data-mode="dark"] {
+  color-scheme: dark;
+  --spock-paper: #0a171b;
+  --spock-surface: #0f2126;
+  --spock-sidebar: #0c1b20;
+  --spock-sidebar-hover: #132830;
+  --spock-sidebar-active: #16343d;
+  --spock-ink: #e8f1f3;
+  --spock-ink-2: #a5bbc1;
+  --spock-ink-3: #7c969d;
+  --spock-hair: #1d3339;
+  --spock-hair-strong: #2b4750;
+  --spock-teal: #38b2c4;
+  --spock-teal-deep: #6fd0de;
+  --spock-teal-soft: #12333b;
+  --spock-accent: #f39962;
+  --spock-accent-soft: #2e1e16;
+  --spock-term-bg: #08181e;
+  --spock-term-head: #061318;
+  --spock-term-border: #162e36;
+  --spock-term-ink: #e4f1f3;
+  --spock-term-dim: #799ba3;
+  --spock-term-info: #7be0f0;
+  --spock-term-pass: #86e3ad;
+  --spock-term-warn: #f2c66d;
+  --spock-term-err: #ff9e8c;
+  --spock-code-bg: #081317;
+  --spock-code-ink: #e4f1f3;
+
+  --color-kumo-brand: #38b2c4;
+  --color-kumo-canvas: #0a171b;
+  --color-kumo-base: #0f2126;
+  --color-kumo-elevated: #13282f;
+  --color-kumo-hairline: #1d3339;
+  --color-kumo-default: #e8f1f3;
+  --color-kumo-subtle: #96afb6;
+}
+
 @layer base {
   html,
   body,
   #root {
-    min-height: 100%;
+    height: 100%;
+    margin: 0;
   }
 
-  [data-mode="dark"] {
-    color-scheme: dark;
+  .spock-body {
+    background: var(--spock-paper);
+    color: var(--spock-ink);
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
   }
 
-  [data-mode="light"] {
-    color-scheme: light;
+  .font-display {
+    font-family: var(--font-display);
   }
+}
+
+.spock-term {
+  background: var(--spock-term-bg);
+  color: var(--spock-term-ink);
+  border-color: var(--spock-term-border);
+}
+
+.spock-term-head {
+  background: var(--spock-term-head);
+  border-color: var(--spock-term-border);
+  color: var(--spock-term-dim);
 }

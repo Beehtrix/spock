@@ -8,15 +8,11 @@ import {
   Loader,
   Meter,
   RefreshButton,
-  Surface,
   Switch,
-  Tabs,
-  Text,
 } from "@cloudflare/kumo";
 import {
-  BroadcastIcon,
+  BugIcon,
   CheckCircleIcon,
-  CloudIcon,
   CodeIcon,
   CpuIcon,
   CubeIcon,
@@ -24,17 +20,21 @@ import {
   FloppyDiskIcon,
   HardDrivesIcon,
   LightningIcon,
+  ListIcon,
   MagicWandIcon,
   MoonIcon,
   PlayIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
+  StopCircleIcon,
   SunIcon,
   TerminalWindowIcon,
   WarningCircleIcon,
   XCircleIcon,
+  XIcon,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FindingsTab } from "./FindingsTab.tsx";
 import type {
   CloudEvent,
   FindingRecord,
@@ -44,7 +44,6 @@ import type {
   RunnerConfig,
   SnapshotRecord,
 } from "./types.ts";
-import { FindingsTab } from "./FindingsTab.tsx";
 import { useCloudSocket } from "./useCloudSocket.ts";
 import {
   useSpockWasm,
@@ -52,6 +51,8 @@ import {
   type WasmLintReport,
   type WasmValidateReport,
 } from "./useSpockWasm.ts";
+
+type NavSection = "findings" | "jobs" | "run" | "snapshots" | "settings";
 
 interface SpecPreset {
   id: string;
@@ -215,7 +216,9 @@ model die_hard {
   },
 ];
 
-async function readJsonSafe<T>(res: Response): Promise<{ ok: boolean; status: number; data: T | null; rawText: string }> {
+async function readJsonSafe<T>(
+  res: Response,
+): Promise<{ ok: boolean; status: number; data: T | null; rawText: string }> {
   const rawText = await res.text();
   try {
     return { ok: res.ok, status: res.status, data: JSON.parse(rawText) as T, rawText };
@@ -265,16 +268,40 @@ function StatusIcon({ status }: { status: JobRecord["status"] }) {
     case "running":
       return <Loader size="sm" />;
     case "passed":
-      return <CheckCircleIcon size={15} weight="fill" className="text-kumo-success shrink-0" />;
+      return <CheckCircleIcon size={15} weight="fill" className="text-emerald-500 shrink-0" />;
     case "failed":
-      return <XCircleIcon size={15} weight="fill" className="text-kumo-danger shrink-0" />;
+      return <XCircleIcon size={15} weight="fill" className="text-rose-500 shrink-0" />;
     case "error":
-      return <WarningCircleIcon size={15} weight="fill" className="text-kumo-warning shrink-0" />;
+      return <WarningCircleIcon size={15} weight="fill" className="text-amber-500 shrink-0" />;
   }
 }
 
+const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
+  findings: {
+    title: "Findings",
+    subtitle: "Hermetic 2-commit verified DST bug reports and patch bundles",
+  },
+  jobs: {
+    title: "Jobs",
+    subtitle: "Real-time model checks, SMT proofs, and sharded DST executions",
+  },
+  run: {
+    title: "Playground",
+    subtitle: "Validate, lint, and check locally with spock.wasm or dispatch to containers",
+  },
+  snapshots: {
+    title: "Snapshots",
+    subtitle: "R2-backed precompiled .cwasm binaries and WASI memory+clock checkpoints",
+  },
+  settings: {
+    title: "Settings & CLI",
+    subtitle: "Live KeystoneDB runner pool controls and CLI / MCP connection details",
+  },
+};
+
 export function App() {
-  const [tab, setTab] = useState("jobs");
+  const [tab, setTab] = useState<NavSection>("findings");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [mode, setMode] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.mode === "dark" ? "dark" : "light",
   );
@@ -290,6 +317,7 @@ export function App() {
   const [jobFilter, setJobFilter] = useState<"all" | "running" | "failed">("all");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [logsByJob, setLogsByJob] = useState<Record<string, JobLogEntry[]>>({});
+  const [cancellingJob, setCancellingJob] = useState(false);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   // Playground + spock.wasm browser state
@@ -357,7 +385,6 @@ export function App() {
     void loadOverview();
   }, [loadOverview]);
 
-  // Fetch initial log history when selecting a job (live updates arrive via WebSocket).
   useEffect(() => {
     if (!selectedJobId) return;
     let cancelled = false;
@@ -374,7 +401,6 @@ export function App() {
     };
   }, [selectedJobId]);
 
-  // Real-time WebSocket event reducer (zero polling!).
   const handleEvent = useCallback(
     (event: CloudEvent) => {
       if (event.type === "job:created") {
@@ -433,9 +459,10 @@ export function App() {
     }
   };
 
-  const runningCount = useMemo(
-    () => jobs.filter((j) => j.status === "running").length,
-    [jobs],
+  const runningCount = useMemo(() => jobs.filter((j) => j.status === "running").length, [jobs]);
+  const verifiedFindingsCount = useMemo(
+    () => findings.filter((f) => f.status === "verified" || f.status === "review").length,
+    [findings],
   );
   const filteredJobs = useMemo(() => {
     if (jobFilter === "running") return jobs.filter((j) => j.status === "running");
@@ -449,7 +476,6 @@ export function App() {
     [jobs, selectedJobId],
   );
 
-  // Live debounced validation in browser via spock.wasm
   useEffect(() => {
     if (wasm.status !== "ready") return;
     if (!playSource.trim()) {
@@ -471,9 +497,7 @@ export function App() {
             setPlayModel(result.models[0]);
           }
         })
-        .catch(() => {
-          // ignore cancelled calls
-        })
+        .catch(() => {})
         .finally(() => {
           if (!cancelled) setValidating(false);
         });
@@ -491,7 +515,7 @@ export function App() {
     try {
       const { result, ms } = await wasm.format(playSource);
       setPlaySource(result);
-      setPlayNotice(`Formatted in browser with spock.wasm (${ms.toFixed(1)}ms).`);
+      setPlayNotice(`Formatted in browser (${ms.toFixed(1)}ms).`);
     } catch (err) {
       setPlayError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -547,7 +571,6 @@ export function App() {
     setPlayError(null);
     setPlayNotice(null);
     try {
-      // Pre-flight validation in browser with spock.wasm before dispatching to a container.
       if (wasm.status === "ready") {
         const { result: checkVal } = await wasm.validate(playSource, {
           path: playFilename || "spec.spock",
@@ -558,8 +581,8 @@ export function App() {
           const first = checkVal.diagnostics[0];
           throw new Error(
             first
-              ? `Fix spec error before running in container (${first.path}:${first.line}:${first.column}): ${first.message}`
-              : "Spec failed browser validation — fix diagnostics before dispatching.",
+              ? `Fix spec error before running (${first.path}:${first.line}:${first.column}): ${first.message}`
+              : "Spec failed browser validation — fix diagnostics first.",
           );
         }
       }
@@ -592,6 +615,20 @@ export function App() {
       setPlayError(err instanceof Error ? err.message : String(err));
     } finally {
       setPlayRunning(false);
+    }
+  }
+
+  async function cancelSelectedJob() {
+    if (!selectedJob || selectedJob.status !== "running") return;
+    setCancellingJob(true);
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(selectedJob.id)}/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "cancelled from web UI" }),
+      });
+    } finally {
+      setCancellingJob(false);
     }
   }
 
@@ -630,155 +667,306 @@ export function App() {
   }
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const sectionMeta = SECTION_META[tab];
+
+  const selectNav = (next: NavSection) => {
+    setTab(next);
+    setSidebarOpen(false);
+  };
+
+  const navItemClass = (active: boolean) =>
+    `w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+      active
+        ? "bg-[var(--spock-sidebar-active)] text-[var(--spock-teal-deep)] font-semibold"
+        : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+    }`;
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full bg-[var(--spock-sidebar)] border-r border-[var(--spock-hair)] select-none">
+      {/* Spock Brand Header */}
+      <div className="h-14 px-4 flex items-center justify-between gap-2 border-b border-[var(--spock-hair)] shrink-0">
+        <button
+          type="button"
+          onClick={() => selectNav("findings")}
+          className="flex items-center gap-2.5 min-w-0 text-left group"
+        >
+          <div className="size-8 rounded-lg bg-[var(--spock-teal-soft)] border border-[var(--spock-teal)]/25 flex items-center justify-center shrink-0">
+            <img src="/spock.svg" alt="Spock" className="size-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="font-display font-bold text-base tracking-tight text-[var(--spock-ink)]">
+                spock
+              </span>
+              <span className="text-[10px] font-mono font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--spock-teal)]/15 text-[var(--spock-teal)]">
+                cloud
+              </span>
+            </div>
+            <div className="text-[10px] font-mono text-[var(--spock-ink-3)] leading-none mt-0.5">
+              {overview ? `v${overview.version}` : "connecting…"}
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(false)}
+          aria-label="Close sidebar"
+          className="lg:hidden p-1.5 rounded-md text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)]"
+        >
+          <XIcon size={16} />
+        </button>
+      </div>
+
+      {/* Live status pill */}
+      <div className="px-3.5 pt-3 pb-2 shrink-0">
+        <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[var(--spock-surface)] border border-[var(--spock-hair)] text-[11px] font-mono">
+          <span className="inline-flex items-center gap-1.5 text-[var(--spock-ink-2)]">
+            <span
+              className={`size-2 rounded-full ${
+                wsStatus === "connected" ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+              }`}
+            />
+            {wsStatus === "connected" ? "Live stream" : wsStatus}
+          </span>
+          <span className="text-[var(--spock-ink-3)]">
+            {runningCount > 0 ? `${runningCount} active` : "idle"}
+          </span>
+        </div>
+      </div>
+
+      {/* Navigation */}
+      <nav className="flex-1 overflow-y-auto px-3 py-2 space-y-5">
+        <div>
+          <div className="px-3 mb-1.5 text-[10px] font-mono font-semibold uppercase tracking-widest text-[var(--spock-ink-3)]">
+            Workspace
+          </div>
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => selectNav("findings")}
+              className={navItemClass(tab === "findings")}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <BugIcon size={16} weight={tab === "findings" ? "fill" : "regular"} />
+                <span className="truncate">Findings</span>
+              </span>
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--spock-surface)] border border-[var(--spock-hair)] text-[var(--spock-ink-2)]">
+                {verifiedFindingsCount > 0 ? `${verifiedFindingsCount}/${findings.length}` : findings.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectNav("jobs")}
+              className={navItemClass(tab === "jobs")}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <TerminalWindowIcon size={16} weight={tab === "jobs" ? "fill" : "regular"} />
+                <span className="truncate">Jobs</span>
+              </span>
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--spock-surface)] border border-[var(--spock-hair)] text-[var(--spock-ink-2)]">
+                {jobs.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectNav("run")}
+              className={navItemClass(tab === "run")}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <CodeIcon size={16} weight={tab === "run" ? "fill" : "regular"} />
+                <span className="truncate">Playground</span>
+              </span>
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--spock-teal-soft)] text-[var(--spock-teal)]">
+                wasm
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div className="px-3 mb-1.5 text-[10px] font-mono font-semibold uppercase tracking-widest text-[var(--spock-ink-3)]">
+            Infrastructure
+          </div>
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => selectNav("snapshots")}
+              className={navItemClass(tab === "snapshots")}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <HardDrivesIcon size={16} weight={tab === "snapshots" ? "fill" : "regular"} />
+                <span className="truncate">Snapshots</span>
+              </span>
+              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded-md bg-[var(--spock-surface)] border border-[var(--spock-hair)] text-[var(--spock-ink-2)]">
+                {snapshots.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectNav("settings")}
+              className={navItemClass(tab === "settings")}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <SlidersHorizontalIcon size={16} weight={tab === "settings" ? "fill" : "regular"} />
+                <span className="truncate">Settings &amp; CLI</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      {/* Compact Infra Telemetry in Sidebar Footer */}
+      <div className="px-3.5 py-3 border-t border-[var(--spock-hair)] space-y-2 text-[11px] font-mono shrink-0">
+        <div className="flex items-center justify-between text-[var(--spock-ink-2)]">
+          <span className="inline-flex items-center gap-1.5">
+            <CubeIcon size={13} className="text-[var(--spock-teal)]" />
+            Pool
+          </span>
+          <span className="text-[var(--spock-ink)]">
+            {config
+              ? `${config.maxInstances === null ? "∞" : config.maxInstances} · ${config.defaultInstanceType}`
+              : "–"}
+          </span>
+        </div>
+        <div className="flex items-center justify-between text-[var(--spock-ink-2)]">
+          <span className="inline-flex items-center gap-1.5">
+            <DatabaseIcon size={13} className="text-[var(--spock-teal)]" />
+            KeystoneDB
+          </span>
+          <span className="text-[var(--spock-ink)]">
+            {overview?.storage.artifacts
+              ? `${overview.storage.artifacts.rows} · ${formatBytes(overview.storage.artifacts.liveBytes)}`
+              : loading
+                ? "…"
+                : "ready"}
+          </span>
+        </div>
+        <div className="flex items-center justify-between text-[var(--spock-ink-2)]">
+          <span className="inline-flex items-center gap-1.5">
+            <CpuIcon size={13} className="text-[var(--spock-teal)]" />
+            Running
+          </span>
+          <span className="text-[var(--spock-ink)]">{loading ? "–" : runningCount}</span>
+        </div>
+      </div>
+
+      {/* User + Theme/Refresh Controls */}
+      <div className="px-3 py-2.5 border-t border-[var(--spock-hair)] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="size-7 rounded-full bg-[var(--spock-teal)] text-white text-xs font-display font-bold flex items-center justify-center shrink-0">
+            {(overview?.user?.[0] ?? "S").toUpperCase()}
+          </div>
+          <span className="text-xs font-mono text-[var(--spock-ink-2)] truncate">
+            {overview?.user ?? "spock"}
+          </span>
+        </div>
+        <div className="flex items-center gap-1 shrink-0">
+          <RefreshButton onClick={() => void loadOverview()} aria-label="Refresh overview" />
+          <button
+            type="button"
+            onClick={toggleMode}
+            aria-label="Toggle color mode"
+            className="size-7 rounded-md flex items-center justify-center text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)] transition-colors"
+          >
+            {mode === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 
   return (
-    <div className="min-h-screen bg-kumo-canvas text-kumo-default flex flex-col">
-      {/* Top navigation bar */}
-      <header className="sticky top-0 z-20 border-b border-kumo-hairline bg-kumo-base/90 backdrop-blur-md">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+    <div className="h-screen w-screen overflow-hidden flex bg-[var(--spock-paper)] text-[var(--spock-ink)]">
+      {/* Desktop persistent left sidebar */}
+      <aside className="hidden lg:block w-[252px] shrink-0 h-full">{sidebarContent}</aside>
+
+      {/* Mobile slide-over sidebar */}
+      {sidebarOpen && (
+        <div className="fixed inset-0 z-40 lg:hidden flex">
+          <div className="w-[264px] max-w-[82vw] h-full shadow-2xl">{sidebarContent}</div>
+          <button
+            type="button"
+            aria-label="Dismiss navigation"
+            onClick={() => setSidebarOpen(false)}
+            className="flex-1 bg-black/45 backdrop-blur-[1px]"
+          />
+        </div>
+      )}
+
+      {/* Main full-height workspace */}
+      <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+        {/* Contextual Workspace Header */}
+        <header className="h-14 px-4 sm:px-6 border-b border-[var(--spock-hair)] bg-[var(--spock-surface)] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="size-8 rounded-lg bg-kumo-brand/15 border border-kumo-brand/30 flex items-center justify-center shrink-0">
-              <CloudIcon size={18} weight="duotone" className="text-kumo-brand" />
-            </div>
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="font-semibold tracking-tight text-sm sm:text-base truncate">
-                spock cloud
-              </span>
-              {overview && (
-                <Badge variant="outline">v{overview.version}</Badge>
-              )}
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open navigation"
+              className="lg:hidden p-1.5 -ml-1 rounded-md text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar)]"
+            >
+              <ListIcon size={19} />
+            </button>
+            <div className="min-w-0">
+              <h1 className="font-display font-bold text-base sm:text-lg leading-tight tracking-tight truncate">
+                {sectionMeta.title}
+              </h1>
+              <p className="hidden sm:block text-xs text-[var(--spock-ink-3)] truncate">
+                {sectionMeta.subtitle}
+              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <Badge variant={wsStatus === "connected" ? "success" : "warning"}>
-              <span className="inline-flex items-center gap-1.5">
-                <BroadcastIcon size={12} weight="bold" />
-                {wsStatus === "connected" ? "Live WS" : wsStatus}
-              </span>
-            </Badge>
-
-            {overview?.user && (
-              <span className="hidden md:inline-flex text-xs font-mono text-kumo-subtle px-2.5 py-1 rounded-md border border-kumo-hairline bg-kumo-elevated">
-                {overview.user}
-              </span>
+            {tab === "jobs" && (
+              <>
+                <div className="inline-flex items-center rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] p-0.5">
+                  {(["all", "running", "failed"] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setJobFilter(f)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                        jobFilter === f
+                          ? "bg-[var(--spock-teal)] text-white"
+                          : "text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
+                      }`}
+                    >
+                      {f[0].toUpperCase() + f.slice(1)}
+                    </button>
+                  ))}
+                </div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<PlayIcon size={13} weight="fill" />}
+                  onClick={() => setTab("run")}
+                >
+                  Run Spec
+                </Button>
+              </>
             )}
 
-            <RefreshButton onClick={() => void loadOverview()} aria-label="Refresh overview" />
+            {tab === "snapshots" && (
+              <Badge variant="outline">R2 · spock-cloud-snapshots</Badge>
+            )}
+          </div>
+        </header>
 
-            <Button
-              variant="ghost"
-              size="sm"
-              shape="square"
-              onClick={toggleMode}
-              aria-label="Toggle color mode"
-              icon={mode === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+        {error && (
+          <div className="px-6 py-2.5 bg-[var(--spock-paper)] border-b border-[var(--spock-hair)] shrink-0">
+            <Banner
+              icon={<WarningCircleIcon size={18} />}
+              title="Could not reach Spock Cloud API"
+              description={error}
             />
           </div>
-        </div>
-      </header>
-
-      {/* Main content */}
-      <main className="mx-auto w-full max-w-7xl px-4 sm:px-6 py-6 flex-1 flex flex-col gap-6">
-        {error && (
-          <Banner
-            icon={<WarningCircleIcon size={18} />}
-            title="Could not reach spock cloud API"
-            description={error}
-          />
         )}
 
-        {/* KPI strip */}
-        <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <Surface className="p-4 rounded-xl border border-kumo-hairline bg-kumo-base">
-            <div className="flex items-center justify-between text-xs text-kumo-subtle mb-1">
-              <span>Running Jobs</span>
-              <CpuIcon size={15} />
-            </div>
-            <div className="text-2xl font-semibold font-mono tracking-tight">
-              {loading ? "–" : runningCount}
-            </div>
-            <div className="text-xs text-kumo-subtle mt-1 font-mono">
-              {jobs.length} total tracked
-            </div>
-          </Surface>
-
-          <Surface className="p-4 rounded-xl border border-kumo-hairline bg-kumo-base">
-            <div className="flex items-center justify-between text-xs text-kumo-subtle mb-1">
-              <span>Container Pool</span>
-              <CubeIcon size={15} />
-            </div>
-            <div className="text-2xl font-semibold font-mono tracking-tight">
-              {config ? (config.maxInstances === null ? "Unlimited" : config.maxInstances) : "–"}
-            </div>
-            <div className="text-xs text-kumo-subtle mt-1 font-mono">
-              {config
-                ? `${config.defaultInstanceType} · idle ${Math.round(config.inactivityTimeoutMs / 1000)}s`
-                : "loading…"}
-            </div>
-          </Surface>
-
-          <Surface className="p-4 rounded-xl border border-kumo-hairline bg-kumo-base">
-            <div className="flex items-center justify-between text-xs text-kumo-subtle mb-1">
-              <span>KeystoneDB</span>
-              <DatabaseIcon size={15} />
-            </div>
-            <div className="text-2xl font-semibold font-mono tracking-tight">
-              {overview?.storage.artifacts ? overview.storage.artifacts.rows : "Ready"}
-            </div>
-            <div className="text-xs text-kumo-subtle mt-1 font-mono">
-              {overview?.storage.artifacts
-                ? `${formatBytes(overview.storage.artifacts.liveBytes)} · ${overview.storage.artifacts.shards} shard(s)`
-                : "artifacts · jobs · config"}
-            </div>
-          </Surface>
-
-          <Surface className="p-4 rounded-xl border border-kumo-hairline bg-kumo-base">
-            <div className="flex items-center justify-between text-xs text-kumo-subtle mb-1">
-              <span>R2 Snapshots</span>
-              <HardDrivesIcon size={15} />
-            </div>
-            <div className="text-2xl font-semibold font-mono tracking-tight">
-              {loading ? "–" : snapshots.length}
-            </div>
-            <div className="text-xs text-kumo-subtle mt-1 font-mono">
-              WASI state &amp; .cwasm
-            </div>
-          </Surface>
-        </section>
-
-        {/* Primary navigation tabs */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Tabs
-            variant="segmented"
-            value={tab}
-            onValueChange={setTab}
-            tabs={[
-              { value: "findings", label: `Findings (${findings.length})` },
-              { value: "jobs", label: `Jobs (${jobs.length})` },
-              { value: "run", label: "Run Spec" },
-              { value: "snapshots", label: `Snapshots (${snapshots.length})` },
-              { value: "settings", label: "Config & CLI" },
-            ]}
-          />
-
-          {tab === "jobs" && (
-            <div className="flex items-center gap-1.5">
-              {(["all", "running", "failed"] as const).map((f) => (
-                <Button
-                  key={f}
-                  size="sm"
-                  variant={jobFilter === f ? "primary" : "ghost"}
-                  onClick={() => setJobFilter(f)}
-                >
-                  {f[0].toUpperCase() + f.slice(1)}
-                </Button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* TAB 0: VERIFIED 2-COMMIT FINDINGS */}
+        {/* VIEW 1: FINDINGS */}
         {tab === "findings" && (
           <FindingsTab
             findings={findings}
@@ -792,15 +980,14 @@ export function App() {
           />
         )}
 
-        {/* TAB 1: JOBS & LIVE WEBSOCKET LOG STREAM */}
+        {/* VIEW 2: JOBS FULL-HEIGHT SPLIT WORKSPACE */}
         {tab === "jobs" && (
-          <section className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-            <Surface className="lg:col-span-5 rounded-xl border border-kumo-hairline bg-kumo-base overflow-hidden">
-              <div className="px-4 py-3 border-b border-kumo-hairline flex items-center justify-between">
-                <Text as="h2" variant="heading3">Executions</Text>
-                <span className="text-xs font-mono text-kumo-subtle">
-                  {filteredJobs.length} shown
-                </span>
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+            {/* Job List */}
+            <div className="w-full lg:w-[370px] xl:w-[400px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-col min-h-0 max-h-[42vh] lg:max-h-none">
+              <div className="px-4 py-2.5 border-b border-[var(--spock-hair)] flex items-center justify-between text-xs font-mono text-[var(--spock-ink-3)] shrink-0">
+                <span>EXECUTIONS</span>
+                <span>{filteredJobs.length} shown</span>
               </div>
 
               {filteredJobs.length === 0 ? (
@@ -809,12 +996,12 @@ export function App() {
                     size="sm"
                     icon={<TerminalWindowIcon size={28} />}
                     title="No jobs yet"
-                    description="Run a spec from the Run Spec tab or connect your CLI."
+                    description="Run a spec in Playground or connect your CLI."
                     commandLine={`spock cloud connect ${origin} --default`}
                   />
                 </div>
               ) : (
-                <div className="divide-y divide-kumo-hairline max-h-[540px] overflow-y-auto">
+                <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--spock-hair)]">
                   {filteredJobs.map((job) => {
                     const selected = job.id === selectedJobId;
                     return (
@@ -822,19 +1009,19 @@ export function App() {
                         key={job.id}
                         type="button"
                         onClick={() => setSelectedJobId(job.id)}
-                        className={`w-full text-left px-4 py-3 transition-colors flex flex-col gap-2 ${
+                        className={`w-full text-left px-4 py-3 transition-colors border-l-2 flex flex-col gap-1.5 ${
                           selected
-                            ? "bg-kumo-brand/10 border-l-2 border-l-kumo-brand"
-                            : "hover:bg-kumo-tint/60"
+                            ? "bg-[var(--spock-teal-soft)] border-l-[var(--spock-teal)]"
+                            : "border-l-transparent hover:bg-[var(--spock-paper)]"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
                             <StatusIcon status={job.status} />
-                            <span className="font-mono text-xs font-semibold uppercase text-kumo-subtle">
+                            <span className="font-mono text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded bg-[var(--spock-sidebar)] text-[var(--spock-ink-2)] shrink-0">
                               {job.kind}
                             </span>
-                            <span className="font-mono text-sm truncate">
+                            <span className="font-mono text-[13px] font-medium text-[var(--spock-ink)] truncate">
                               {job.spec}
                               {job.testName ? `::${job.testName}` : ""}
                             </span>
@@ -842,7 +1029,7 @@ export function App() {
                           <Badge variant={statusBadgeVariant(job.status)}>{job.status}</Badge>
                         </div>
 
-                        <div className="flex items-center justify-between text-xs font-mono text-kumo-subtle gap-2">
+                        <div className="flex items-center justify-between text-[11px] font-mono text-[var(--spock-ink-3)] gap-2">
                           <span className="truncate">
                             {job.shardsCompleted}/{job.shardsRequested} shards
                             {job.wallMs != null ? ` · ${job.wallMs}ms` : ""}
@@ -855,14 +1042,14 @@ export function App() {
                   })}
                 </div>
               )}
-            </Surface>
+            </div>
 
-            {/* Right: Live terminal log viewer */}
-            <Surface className="lg:col-span-7 rounded-xl border border-kumo-hairline bg-kumo-base overflow-hidden flex flex-col">
-              <div className="px-4 py-3 border-b border-kumo-hairline flex flex-wrap items-center justify-between gap-2">
+            {/* Right: Spock Dark Terminal Log Stream */}
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col spock-term">
+              <div className="px-4 py-2.5 border-b spock-term-head flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
-                  <TerminalWindowIcon size={16} className="text-kumo-subtle shrink-0" />
-                  <span className="font-mono text-sm font-medium truncate">
+                  <TerminalWindowIcon size={15} className="text-[var(--spock-term-info)] shrink-0" />
+                  <span className="font-mono text-xs font-medium text-[var(--spock-term-ink)] truncate">
                     {selectedJob
                       ? `${selectedJob.kind} · ${selectedJob.spec}${selectedJob.testName ? `::${selectedJob.testName}` : ""}`
                       : "Live Log Stream"}
@@ -870,10 +1057,21 @@ export function App() {
                 </div>
                 {selectedJob && (
                   <div className="flex items-center gap-2">
+                    {selectedJob.status === "running" && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={cancellingJob}
+                        icon={<StopCircleIcon size={14} />}
+                        onClick={() => void cancelSelectedJob()}
+                      >
+                        {cancellingJob ? "Cancelling…" : "Cancel"}
+                      </Button>
+                    )}
                     <Badge variant={statusBadgeVariant(selectedJob.status)}>
                       {selectedJob.status}
                     </Badge>
-                    <span className="text-xs font-mono text-kumo-subtle">
+                    <span className="text-[11px] font-mono text-[var(--spock-term-dim)]">
                       {selectedJob.id.slice(0, 8)}
                     </span>
                   </div>
@@ -881,9 +1079,9 @@ export function App() {
               </div>
 
               {selectedJob && selectedJob.shardsRequested > 1 && (
-                <div className="px-4 py-3 border-b border-kumo-hairline bg-kumo-elevated/50">
+                <div className="px-4 py-2.5 border-b border-[var(--spock-term-border)] bg-[var(--spock-term-head)]/60 shrink-0">
                   <Meter
-                    label="Container Shard Progress"
+                    label="Shard Progress"
                     value={selectedJob.shardsCompleted}
                     max={selectedJob.shardsRequested}
                     customValue={`${selectedJob.shardsCompleted} / ${selectedJob.shardsRequested} shards`}
@@ -891,32 +1089,36 @@ export function App() {
                 </div>
               )}
 
-              <div className="p-4 bg-kumo-recessed font-mono text-xs leading-relaxed h-[420px] overflow-y-auto space-y-1">
+              <div className="flex-1 min-h-0 overflow-y-auto p-4 font-mono text-xs leading-relaxed space-y-1.5">
                 {!selectedJob ? (
-                  <div className="text-kumo-subtle">
-                    Select any job on the left to watch real-time logs streamed over WebSockets.
+                  <div className="text-[var(--spock-term-dim)]">
+                    Select any execution on the left to inspect real-time logs streamed over WebSockets.
                   </div>
                 ) : selectedLogs.length === 0 ? (
-                  <div className="text-kumo-subtle">Waiting for container log lines…</div>
+                  <div className="text-[var(--spock-term-dim)]">Waiting for runner log lines…</div>
                 ) : (
                   selectedLogs.map((entry) => (
-                    <div key={entry.seq} className="flex gap-2 break-words">
-                      <span className="text-kumo-inactive shrink-0">
+                    <div key={entry.seq} className="flex gap-2.5 break-words">
+                      <span className="text-[var(--spock-term-dim)] shrink-0">
                         {new Date(entry.ts).toISOString().slice(11, 23)}
                       </span>
                       <span
-                        className={`shrink-0 uppercase ${
-                          entry.level === "error"
-                            ? "text-kumo-danger"
-                            : entry.level === "warn"
-                              ? "text-kumo-warning"
-                              : "text-kumo-info"
-                        }`}
+                        className="shrink-0 uppercase font-semibold"
+                        style={{
+                          color:
+                            entry.level === "error"
+                              ? "var(--spock-term-err)"
+                              : entry.level === "warn"
+                                ? "var(--spock-term-warn)"
+                                : "var(--spock-term-info)",
+                        }}
                       >
                         [{entry.level}]
                       </span>
-                      <span className="text-kumo-subtle shrink-0">[{entry.runnerId}]</span>
-                      <span className="whitespace-pre-wrap text-kumo-default">
+                      <span className="text-[var(--spock-term-dim)] shrink-0">
+                        [{entry.runnerId}]
+                      </span>
+                      <span className="whitespace-pre-wrap text-[var(--spock-term-ink)]">
                         {entry.message}
                       </span>
                     </div>
@@ -924,60 +1126,78 @@ export function App() {
                 )}
 
                 {selectedJob?.output !== undefined && (
-                  <details className="pt-3 border-t border-kumo-hairline mt-3">
-                    <summary className="cursor-pointer text-kumo-subtle hover:text-kumo-default">
+                  <details className="pt-3 border-t border-[var(--spock-term-border)] mt-4">
+                    <summary className="cursor-pointer text-[var(--spock-term-info)] hover:underline">
                       Structured JSON Output
                     </summary>
-                    <pre className="mt-2 p-3 rounded-lg bg-kumo-base border border-kumo-hairline overflow-x-auto text-[11px]">
+                    <pre className="mt-2 p-3 rounded-lg bg-black/30 border border-[var(--spock-term-border)] overflow-x-auto text-[11px] text-[var(--spock-term-ink)]">
                       {JSON.stringify(selectedJob.output, null, 2)}
                     </pre>
                   </details>
                 )}
                 <div ref={logEndRef} />
               </div>
-            </Surface>
-          </section>
+            </div>
+          </div>
         )}
 
-        {/* TAB 2: INTERACTIVE PLAYGROUND (spock.wasm browser pre-flight + Cloudflare Container) */}
+        {/* VIEW 3: INTERACTIVE PLAYGROUND (spock.wasm + Cloud Runners) */}
         {tab === "run" && (
-          <div className="space-y-4">
-            <Surface className="rounded-xl border border-kumo-hairline bg-kumo-base p-5 space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Text as="h2" variant="heading3">Run Spock Spec</Text>
-                    <Badge
-                      variant={
-                        wasm.status === "ready"
-                          ? "success"
-                          : wasm.status === "error"
-                            ? "error"
-                            : "outline"
-                      }
-                    >
-                      {wasm.status === "ready"
-                        ? "spock.wasm ready"
+          <div className="flex-1 min-h-0 overflow-y-auto p-6">
+            <div className="max-w-6xl mx-auto space-y-4">
+              {/* Action bar */}
+              <div className="rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge
+                    variant={
+                      wasm.status === "ready"
+                        ? "success"
                         : wasm.status === "error"
-                          ? "wasm unavailable"
-                          : "loading spock.wasm…"}
+                          ? "error"
+                          : "outline"
+                    }
+                  >
+                    {wasm.status === "ready"
+                      ? "spock.wasm ready"
+                      : wasm.status === "error"
+                        ? "wasm unavailable"
+                        : "loading spock.wasm…"}
+                  </Badge>
+                  {validation && (
+                    <Badge variant={validation.ok ? "success" : "error"}>
+                      {validating
+                        ? "validating…"
+                        : validation.ok
+                          ? `valid${validation.model ? ` · ${validation.model}` : ""}`
+                          : `${validation.diagnostics.length} error${validation.diagnostics.length === 1 ? "" : "s"}`}
                     </Badge>
-                    {validation && (
-                      <Badge variant={validation.ok ? "success" : "error"}>
-                        {validating
-                          ? "validating…"
-                          : validation.ok
-                            ? `valid${validation.model ? ` · ${validation.model}` : ""}`
-                            : `${validation.diagnostics.length} error${validation.diagnostics.length === 1 ? "" : "s"}`}
-                      </Badge>
-                    )}
+                  )}
+                  <div className="flex flex-wrap items-center gap-1 ml-1">
+                    {SPEC_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          setPlaySource(preset.source);
+                          setPlayFilename(preset.filename);
+                          setPlayModel("");
+                          setLocalCheck(null);
+                          setLintReport(null);
+                          setPlayError(null);
+                          setPlayNotice(null);
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+                          playFilename === preset.filename
+                            ? "border-[var(--spock-teal)] bg-[var(--spock-teal-soft)] text-[var(--spock-teal-deep)]"
+                            : "border-[var(--spock-hair)] text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar)]"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
                   </div>
-                  <p className="text-xs text-kumo-subtle mt-1">
-                    Validates, formats, lints, and checks locally in your browser with <code>spock.wasm</code> before dispatching to an isolated Cloudflare Container.
-                  </p>
                 </div>
 
-                {/* Browser WASM + Container Action Bar */}
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
@@ -1012,7 +1232,7 @@ export function App() {
                       Check (WASM)
                     </Button>
                   )}
-                  <span className="hidden sm:inline-block h-5 w-px bg-kumo-hairline mx-0.5" />
+                  <span className="hidden sm:inline-block h-5 w-px bg-[var(--spock-hair)] mx-0.5" />
                   <Button
                     variant="primary"
                     size="sm"
@@ -1020,15 +1240,7 @@ export function App() {
                     icon={<PlayIcon size={14} weight="fill" />}
                     onClick={() => void runPlayground("check", false)}
                   >
-                    {playRunning ? "Running…" : "Cloud Check"}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={playRunning || (validation !== null && !validation.ok)}
-                    onClick={() => void runPlayground("check", true)}
-                  >
-                    --symbolic
+                    Check (Cloud)
                   </Button>
                   <Button
                     variant="secondary"
@@ -1037,187 +1249,140 @@ export function App() {
                     icon={<ShieldCheckIcon size={14} />}
                     onClick={() => void runPlayground("prove", false)}
                   >
-                    Cloud Prove
+                    Prove (Z3)
                   </Button>
                 </div>
               </div>
 
-              {playError && (
-                <Banner
-                  icon={<WarningCircleIcon size={16} />}
-                  title="Error"
-                  description={playError}
-                />
-              )}
-              {playNotice && !playError && (
-                <Banner
-                  icon={<CheckCircleIcon size={16} />}
-                  title={playNotice}
-                />
+              {playError && <Banner variant="error">{playError}</Banner>}
+              {playNotice && (
+                <div className="text-xs font-mono px-3.5 py-2 rounded-lg border border-[var(--spock-teal)]/30 bg-[var(--spock-teal-soft)] text-[var(--spock-teal-deep)]">
+                  {playNotice}
+                </div>
               )}
 
-              {/* Presets, Spec path, Model selector */}
-              <div className="flex flex-wrap items-end gap-3">
-                <div className="w-56">
-                  <Input
-                    label="Spec path"
-                    size="sm"
-                    value={playFilename}
-                    onChange={(e) => setPlayFilename(e.target.value)}
+              {/* Editor + Metadata */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-8 rounded-xl border spock-term overflow-hidden flex flex-col">
+                  <div className="px-4 py-2 border-b spock-term-head flex items-center justify-between gap-2 text-xs font-mono">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[var(--spock-term-ink)]">{playFilename}</span>
+                      {playModel && (
+                        <span className="text-[var(--spock-term-info)]">· {playModel}</span>
+                      )}
+                    </div>
+                    <span className="text-[var(--spock-term-dim)]">
+                      {playSource.split("\n").length} lines
+                    </span>
+                  </div>
+                  <textarea
+                    value={playSource}
+                    onChange={(e) => setPlaySource(e.target.value)}
+                    spellCheck={false}
+                    rows={20}
+                    className="w-full p-4 font-mono text-xs leading-relaxed bg-[var(--spock-code-bg)] text-[var(--spock-code-ink)] focus:outline-none resize-y"
                   />
                 </div>
 
-                {validation && validation.models.length > 0 && (
-                  <div className="space-y-1">
-                    <label className="block text-xs font-medium text-kumo-default">Model</label>
-                    <select
-                      value={playModel || validation.model || validation.models[0] || ""}
-                      onChange={(e) => setPlayModel(e.target.value)}
-                      className="h-8 rounded-md border border-kumo-hairline bg-kumo-base px-2.5 text-xs font-mono text-kumo-default"
-                    >
-                      {validation.models.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-kumo-default">Examples</label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {SPEC_PRESETS.map((preset) => (
-                      <Button
-                        key={preset.id}
-                        size="xs"
-                        variant={playFilename === preset.filename ? "primary" : "secondary"}
-                        onClick={() => {
-                          setPlayFilename(preset.filename);
-                          setPlaySource(preset.source);
-                          setPlayModel("");
-                          setLintReport(null);
-                          setLocalCheck(null);
-                          setPlayError(null);
-                          setPlayNotice(null);
-                        }}
-                      >
-                        {preset.label}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <textarea
-                value={playSource}
-                onChange={(e) => setPlaySource(e.target.value)}
-                spellCheck={false}
-                rows={18}
-                className="w-full rounded-lg border border-kumo-hairline bg-kumo-recessed p-4 font-mono text-xs leading-relaxed text-kumo-default focus:outline-none focus:ring-2 focus:ring-kumo-brand"
-              />
-
-              {/* Live spock.wasm diagnostics */}
-              {validation && !validation.ok && (
-                <div className="rounded-lg border border-kumo-danger/40 bg-kumo-danger/5 p-3.5 space-y-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-kumo-danger">
-                    <XCircleIcon size={15} weight="fill" />
-                    <span>Browser Validation Failed ({validation.diagnostics.length})</span>
-                  </div>
-                  <ul className="space-y-1 font-mono text-xs">
-                    {validation.diagnostics.map((d, idx) => (
-                      <li key={idx} className="text-kumo-default">
-                        <span className="text-kumo-subtle">
-                          {d.path}:{d.line}:{d.column}
-                        </span>{" "}
-                        — {d.message}
-                      </li>
-                    ))}
-                  </ul>
-                  {validation.text && (
-                    <pre className="mt-2 p-3 rounded-md bg-kumo-recessed border border-kumo-hairline font-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
-                      {validation.text}
-                    </pre>
-                  )}
-                </div>
-              )}
-
-              {/* In-browser spock.wasm check result */}
-              {localCheck && (
-                <div className="rounded-lg border border-kumo-hairline bg-kumo-elevated/40 p-4 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <LightningIcon size={15} weight="fill" className="text-kumo-brand" />
-                      <span className="text-xs font-semibold">
-                        Browser Check Result (spock.wasm)
-                      </span>
-                      <Badge
-                        variant={
-                          localCheck.report.outcome === "ok" || localCheck.report.ok === true
-                            ? "success"
-                            : "error"
-                        }
-                      >
-                        {String(localCheck.report.outcome ?? localCheck.report.verdict ?? "done")}
-                      </Badge>
-                    </div>
-                    <span className="font-mono text-xs text-kumo-subtle">
-                      {localCheck.ms.toFixed(1)}ms
-                      {typeof localCheck.report.distinct === "number"
-                        ? ` · ${localCheck.report.distinct.toLocaleString()} distinct states`
-                        : ""}
-                    </span>
-                  </div>
-                  {localCheck.report.text && (
-                    <pre className="p-3 rounded-md bg-kumo-recessed border border-kumo-hairline font-mono text-xs overflow-x-auto whitespace-pre-wrap">
-                      {localCheck.report.text}
-                    </pre>
-                  )}
-                </div>
-              )}
-
-              {/* In-browser spock.wasm lint findings */}
-              {lintReport && (
-                <div className="rounded-lg border border-kumo-hairline bg-kumo-elevated/40 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <MagicWandIcon size={15} className="text-kumo-brand" />
-                      <span className="text-xs font-semibold">
-                        Browser Lint Findings ({lintReport.lints.length})
-                      </span>
-                    </div>
-                    {lintReport.model && (
-                      <span className="font-mono text-xs text-kumo-subtle">
-                        model: {lintReport.model}
-                      </span>
+                <div className="lg:col-span-4 space-y-4">
+                  <div className="rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-3">
+                    <Input
+                      label="Spec filename"
+                      value={playFilename}
+                      onChange={(e) => setPlayFilename(e.target.value)}
+                    />
+                    {validation && validation.models.length > 0 ? (
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                          Model
+                        </label>
+                        <select
+                          value={playModel}
+                          onChange={(e) => setPlayModel(e.target.value)}
+                          className="w-full h-9 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-3 font-mono text-xs text-[var(--spock-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--spock-teal)]"
+                        >
+                          <option value="">All models ({validation.models.join(", ")})</option>
+                          {validation.models.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <Input
+                        label="Model name (optional)"
+                        value={playModel}
+                        onChange={(e) => setPlayModel(e.target.value)}
+                        placeholder="auto-detect"
+                      />
                     )}
                   </div>
-                  {lintReport.lints.length === 0 ? (
-                    <p className="text-xs text-kumo-subtle">
-                      No lint issues found — spec looks clean.
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {lintReport.lints.map((f, idx) => (
-                        <div
-                          key={`${f.code}-${idx}`}
-                          className="rounded-md border border-kumo-hairline bg-kumo-base p-3 space-y-1 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Badge variant={f.severity === "warning" ? "beta" : "info"}>
-                              {f.severity}
-                            </Badge>
-                            <code className="font-mono font-semibold">{f.code}</code>
-                            <Badge variant="outline">{f.class}</Badge>
-                            {f.location?.line && (
-                              <span className="font-mono text-kumo-subtle">
-                                {f.location.file ?? playFilename}:{f.location.line}:{f.location.column ?? 1}
-                              </span>
-                            )}
+
+                  {/* Live Diagnostics */}
+                  {validation && validation.diagnostics.length > 0 && (
+                    <div className="rounded-xl border border-rose-500/30 bg-rose-500/5 p-4 space-y-2">
+                      <div className="text-xs font-mono font-semibold text-rose-500">
+                        Diagnostics ({validation.diagnostics.length})
+                      </div>
+                      {validation.diagnostics.map((d, idx) => (
+                        <div key={idx} className="text-xs font-mono space-y-0.5">
+                          <div className="text-[var(--spock-ink-3)]">
+                            {d.path}:{d.line}:{d.column}
                           </div>
-                          <p className="text-kumo-default">{f.message}</p>
+                          <div className="text-[var(--spock-ink)]">{d.message}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Local WASM Check Result */}
+                  {localCheck && (
+                    <div className="rounded-xl border spock-term p-4 space-y-2">
+                      <div className="flex items-center justify-between text-xs font-mono">
+                        <span className="text-[var(--spock-term-info)] font-semibold">
+                          WASM Check ({localCheck.ms.toFixed(0)}ms)
+                        </span>
+                        <Badge
+                          variant={
+                            localCheck.report.ok || localCheck.report.verdict === "ok"
+                              ? "success"
+                              : "error"
+                          }
+                        >
+                          {String(localCheck.report.verdict ?? (localCheck.report.ok ? "ok" : "failed"))}
+                        </Badge>
+                      </div>
+                      <div className="text-xs font-mono text-[var(--spock-term-dim)]">
+                        {(localCheck.report.distinct ?? localCheck.report.states ?? 0).toLocaleString()}{" "}
+                        states · depth {localCheck.report.depth ?? 0}
+                      </div>
+                      {localCheck.report.text && (
+                        <pre className="mt-2 p-2.5 rounded-lg bg-black/30 text-[11px] font-mono overflow-x-auto max-h-52 text-[var(--spock-term-ink)] whitespace-pre-wrap">
+                          {localCheck.report.text}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Lint findings */}
+                  {lintReport && lintReport.lints.length > 0 && (
+                    <div className="rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-4 space-y-2.5">
+                      <div className="text-xs font-semibold text-[var(--spock-ink)]">
+                        Lint Findings ({lintReport.lints.length})
+                      </div>
+                      {lintReport.lints.map((f, i) => (
+                        <div
+                          key={i}
+                          className="text-xs border-t border-[var(--spock-hair)] pt-2 space-y-1"
+                        >
+                          <div className="flex items-center gap-1.5 font-mono">
+                            <span className="font-semibold text-[var(--spock-teal)]">{f.code}</span>
+                            <Badge variant="outline">{f.class}</Badge>
+                          </div>
+                          <p className="text-[var(--spock-ink)]">{f.message}</p>
                           {f.fix && (
-                            <p className="text-kumo-subtle font-mono text-[11px]">
+                            <p className="font-mono text-[11px] text-[var(--spock-ink-3)]">
                               Fix: {f.fix}
                             </p>
                           )}
@@ -1226,207 +1391,204 @@ export function App() {
                     </div>
                   )}
                 </div>
-              )}
-            </Surface>
+              </div>
+            </div>
           </div>
         )}
 
-        {/* TAB 3: R2 DST WASI SNAPSHOTS */}
+        {/* VIEW 4: R2 SNAPSHOTS */}
         {tab === "snapshots" && (
-          <Surface className="rounded-xl border border-kumo-hairline bg-kumo-base overflow-hidden">
-            <div className="px-5 py-4 border-b border-kumo-hairline flex items-center justify-between">
-              <div>
-                <Text as="h2" variant="heading3">R2 DST WASI Snapshots</Text>
-                <p className="text-xs text-kumo-subtle mt-0.5">
-                  Pre-compiled <code>.cwasm</code> binaries and WASI memory+clock state snapshots for parallel branching search.
-                </p>
-              </div>
-              <Badge variant="outline">R2: spock-cloud-snapshots</Badge>
-            </div>
-
-            {snapshots.length === 0 ? (
-              <div className="p-8">
-                <Empty
-                  icon={<HardDrivesIcon size={30} />}
-                  title="No snapshots in R2 yet"
-                  description="Capture a WASI state snapshot or precompile a .cwasm via POST /v1/snapshots, then branch across containers with --snapshot."
-                  commandLine="spock test --cloud --shards 16 --snapshot <SNAPSHOT_ID>"
-                />
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs font-mono">
-                  <thead className="border-b border-kumo-hairline text-kumo-subtle bg-kumo-elevated/40">
-                    <tr>
-                      <th className="px-4 py-2.5">Kind</th>
-                      <th className="px-4 py-2.5">Snapshot ID</th>
-                      <th className="px-4 py-2.5">WASM Hash</th>
-                      <th className="px-4 py-2.5">Size</th>
-                      <th className="px-4 py-2.5">Seed / Steps</th>
-                      <th className="px-4 py-2.5">Created</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-kumo-hairline">
-                    {snapshots.map((s) => (
-                      <tr key={s.id} className="hover:bg-kumo-tint/40">
-                        <td className="px-4 py-3">
-                          <Badge variant={s.kind === "cwasm" ? "info" : "purple"}>
-                            {s.kind}
-                          </Badge>
-                        </td>
-                        <td className="px-4 py-3 max-w-[220px]">
-                          <ClipboardText size="sm" text={s.id.slice(0, 16) + "…"} textToCopy={s.id} />
-                        </td>
-                        <td className="px-4 py-3 text-kumo-subtle">
-                          {s.wasmHash ? s.wasmHash.slice(0, 12) : "—"}
-                        </td>
-                        <td className="px-4 py-3">{formatBytes(s.size)}</td>
-                        <td className="px-4 py-3 text-kumo-subtle">
-                          {s.seed !== undefined ? `seed=${s.seed}, steps=${s.steps ?? "?"}` : "—"}
-                        </td>
-                        <td className="px-4 py-3 text-kumo-subtle">{formatAgo(s.createdAt)}</td>
+          <div className="flex-1 min-h-0 overflow-y-auto p-6">
+            <div className="max-w-6xl mx-auto rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+              {snapshots.length === 0 ? (
+                <div className="p-10">
+                  <Empty
+                    icon={<HardDrivesIcon size={32} />}
+                    title="No snapshots in R2 yet"
+                    description="Capture a WASI state snapshot or precompile a .cwasm via POST /v1/snapshots, then branch across containers with --snapshot."
+                    commandLine="spock test --cloud --shards 16 --snapshot <SNAPSHOT_ID>"
+                  />
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="border-b border-[var(--spock-hair)] text-[var(--spock-ink-3)] bg-[var(--spock-sidebar)]/60">
+                      <tr>
+                        <th className="px-4 py-2.5">Kind</th>
+                        <th className="px-4 py-2.5">Snapshot ID</th>
+                        <th className="px-4 py-2.5">WASM Hash</th>
+                        <th className="px-4 py-2.5">Size</th>
+                        <th className="px-4 py-2.5">Seed / Steps</th>
+                        <th className="px-4 py-2.5">Created</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Surface>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--spock-hair)]">
+                      {snapshots.map((s) => (
+                        <tr key={s.id} className="hover:bg-[var(--spock-paper)]">
+                          <td className="px-4 py-3">
+                            <Badge variant={s.kind === "cwasm" ? "info" : "purple"}>
+                              {s.kind}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3 max-w-[220px]">
+                            <ClipboardText
+                              size="sm"
+                              text={s.id.slice(0, 16) + "…"}
+                              textToCopy={s.id}
+                            />
+                          </td>
+                          <td className="px-4 py-3 text-[var(--spock-ink-3)]">
+                            {s.wasmHash ? s.wasmHash.slice(0, 12) : "—"}
+                          </td>
+                          <td className="px-4 py-3">{formatBytes(s.size)}</td>
+                          <td className="px-4 py-3 text-[var(--spock-ink-3)]">
+                            {s.seed !== undefined ? `seed=${s.seed}, steps=${s.steps ?? "?"}` : "—"}
+                          </td>
+                          <td className="px-4 py-3 text-[var(--spock-ink-3)]">
+                            {formatAgo(s.createdAt)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
         )}
 
-        {/* TAB 4: KEYSTONEDB RUNNER CONFIG & CLI/MCP */}
+        {/* VIEW 5: SETTINGS & CLI */}
         {tab === "settings" && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <Surface className="rounded-xl border border-kumo-hairline bg-kumo-base p-5 space-y-5">
-              <div className="flex items-center gap-2">
-                <SlidersHorizontalIcon size={18} className="text-kumo-brand" />
+          <div className="flex-1 min-h-0 overflow-y-auto p-6">
+            <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-5 space-y-5">
+                <div className="flex items-center gap-2.5">
+                  <SlidersHorizontalIcon size={18} className="text-[var(--spock-teal)]" />
+                  <div>
+                    <h2 className="font-display font-bold text-base">Runner Configuration</h2>
+                    <p className="text-xs text-[var(--spock-ink-3)]">
+                      Stored live in KeystoneDB — updates apply immediately with zero redeploy.
+                    </p>
+                  </div>
+                </div>
+
+                <form onSubmit={(e) => void saveConfig(e)} className="space-y-4">
+                  <Switch
+                    label="Unlimited container instances (scale as needed)"
+                    checked={cfgUnlimited}
+                    onCheckedChange={setCfgUnlimited}
+                  />
+
+                  {!cfgUnlimited && (
+                    <Input
+                      label="Max concurrent container instances"
+                      type="number"
+                      min={1}
+                      value={cfgMaxInstances}
+                      onChange={(e) => setCfgMaxInstances(e.target.value)}
+                    />
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <Input
+                      label="Default shards"
+                      type="number"
+                      min={1}
+                      value={cfgDefaultShards}
+                      onChange={(e) => setCfgDefaultShards(e.target.value)}
+                    />
+
+                    <Input
+                      label="Inactivity timeout (seconds)"
+                      type="number"
+                      min={5}
+                      value={cfgTimeoutSec}
+                      onChange={(e) => setCfgTimeoutSec(e.target.value)}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium mb-1.5">
+                      Default container instance type
+                    </label>
+                    <select
+                      value={cfgInstanceType}
+                      onChange={(e) =>
+                        setCfgInstanceType(e.target.value as RunnerConfig["defaultInstanceType"])
+                      }
+                      className="w-full h-9 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-3 font-mono text-sm text-[var(--spock-ink)] focus:outline-none focus:ring-2 focus:ring-[var(--spock-teal)]"
+                    >
+                      {INSTANCE_TYPES.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {cfgNotice && (
+                    <div className="text-xs font-mono text-[var(--spock-teal)]">{cfgNotice}</div>
+                  )}
+
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    disabled={cfgSaving}
+                    icon={<FloppyDiskIcon size={15} />}
+                  >
+                    {cfgSaving ? "Saving…" : "Save to KeystoneDB"}
+                  </Button>
+                </form>
+              </div>
+
+              <div className="rounded-xl border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-5 space-y-5">
                 <div>
-                  <Text as="h2" variant="heading3">Runner Configuration</Text>
-                  <p className="text-xs text-kumo-subtle">
-                    Stored live in KeystoneDB — updates take effect immediately with zero redeploy.
+                  <h2 className="font-display font-bold text-base">CLI &amp; Remote MCP</h2>
+                  <p className="text-xs text-[var(--spock-ink-3)] mt-0.5">
+                    Zero manual tokens — authenticates automatically through Cloudflare Access, or connects to a local P2P <code className="font-mono">spockd</code> mesh.
                   </p>
                 </div>
-              </div>
 
-              <form onSubmit={(e) => void saveConfig(e)} className="space-y-4">
-                <Switch
-                  label="Unlimited container instances (scale as needed)"
-                  checked={cfgUnlimited}
-                  onCheckedChange={setCfgUnlimited}
-                />
-
-                {!cfgUnlimited && (
-                  <Input
-                    label="Max concurrent container instances"
-                    type="number"
-                    min={1}
-                    value={cfgMaxInstances}
-                    onChange={(e) => setCfgMaxInstances(e.target.value)}
-                  />
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <Input
-                    label="Default shards"
-                    type="number"
-                    min={1}
-                    value={cfgDefaultShards}
-                    onChange={(e) => setCfgDefaultShards(e.target.value)}
-                  />
-
-                  <Input
-                    label="Inactivity timeout (seconds)"
-                    type="number"
-                    min={5}
-                    value={cfgTimeoutSec}
-                    onChange={(e) => setCfgTimeoutSec(e.target.value)}
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-medium mb-1.5">
-                    Default container instance type
-                  </label>
-                  <select
-                    value={cfgInstanceType}
-                    onChange={(e) =>
-                      setCfgInstanceType(e.target.value as RunnerConfig["defaultInstanceType"])
-                    }
-                    className="w-full h-9 rounded-lg border border-kumo-hairline bg-kumo-base px-3 font-mono text-sm text-kumo-default focus:outline-none focus:ring-2 focus:ring-kumo-brand"
-                  >
-                    {INSTANCE_TYPES.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {cfgNotice && (
-                  <div className="text-xs font-mono text-kumo-subtle">{cfgNotice}</div>
-                )}
-
-                <Button
-                  type="submit"
-                  variant="primary"
-                  disabled={cfgSaving}
-                  icon={<FloppyDiskIcon size={15} />}
-                >
-                  {cfgSaving ? "Saving…" : "Save to KeystoneDB"}
-                </Button>
-              </form>
-            </Surface>
-
-            <Surface className="rounded-xl border border-kumo-hairline bg-kumo-base p-5 space-y-5">
-              <div>
-                <Text as="h2" variant="heading3">CLI &amp; Remote MCP</Text>
-                <p className="text-xs text-kumo-subtle mt-0.5">
-                  Zero manual tokens — authenticates automatically through Cloudflare Access.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <div className="text-xs font-medium text-kumo-subtle mb-1">
-                    Connect `spock` CLI
+                <div className="space-y-3.5">
+                  <div>
+                    <div className="text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                      Connect Spock CLI
+                    </div>
+                    <ClipboardText
+                      size="base"
+                      text={`spock cloud connect ${origin} --default`}
+                    />
                   </div>
-                  <ClipboardText
-                    size="base"
-                    text={`spock cloud connect ${origin} --default`}
-                  />
-                </div>
 
-                <div>
-                  <div className="text-xs font-medium text-kumo-subtle mb-1">
-                    Streamable HTTP MCP Endpoint
+                  <div>
+                    <div className="text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                      Check cluster / cloud status
+                    </div>
+                    <ClipboardText size="base" text="spock cloud status" />
                   </div>
-                  <ClipboardText size="base" text={`${origin}/mcp`} />
-                </div>
 
-                <div>
-                  <div className="text-xs font-medium text-kumo-subtle mb-1">
-                    Live WebSocket Event Stream
+                  <div>
+                    <div className="text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                      Streamable HTTP MCP Endpoint
+                    </div>
+                    <ClipboardText size="base" text={`${origin}/mcp`} />
                   </div>
-                  <ClipboardText
-                    size="base"
-                    text={`${origin.replace(/^http/, "ws")}/ws`}
-                  />
-                </div>
 
-                <div>
-                  <div className="text-xs font-medium text-kumo-subtle mb-1">
-                    Tune runner limits from CLI
+                  <div>
+                    <div className="text-xs font-medium text-[var(--spock-ink-2)] mb-1">
+                      Live WebSocket Event Stream
+                    </div>
+                    <ClipboardText
+                      size="base"
+                      text={`${origin.replace(/^http/, "ws")}/ws`}
+                    />
                   </div>
-                  <ClipboardText
-                    size="base"
-                    text="spock cloud config --max-instances unlimited --inactivity-timeout-ms 300000"
-                  />
                 </div>
               </div>
-            </Surface>
+            </div>
           </div>
         )}
-      </main>
+      </div>
     </div>
   );
 }
