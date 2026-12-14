@@ -1,64 +1,49 @@
 /**
  * /learn — Learning hub for Spock:
- * The Little Checker (/book), interactive Playground (/try), agent onboarding (/install.md),
+ * interactive Playground (/try), agent onboarding (/install.md),
  * and deep language comparisons (/compare/tla, /compare/quint, /compare/lemmascript).
  */
-import { esc } from './html.ts';
 import { INSTALL_GUIDE_PATH } from './onboarding.ts';
 import { EXAMPLES_VERSION } from './preview.ts';
 import { pageHero, pageShell, sectionBand } from './ui.ts';
 
-const BOOK_HIGHLIGHTS = [
-  { href: '/book/1-lamps-and-boxes', num: '01', title: 'Lamps and Boxes', sub: 'State, actions, and invariants' },
-  { href: '/book/5-waiting-for-pancakes', num: '05', title: 'Waiting for Pancakes', sub: 'Liveness and fairness' },
-  { href: '/book/6-climbing-past-infinity', num: '06', title: 'Climbing Past Infinity', sub: 'Unbounded proofs for any N' },
-  { href: '/book/8-when-the-rubber-meets-the-spec', num: '08', title: 'When the Rubber Meets the Spec', sub: 'Trace conformance & MBT' },
-  { href: '/book/9-paths-and-deadlines', num: '09', title: 'Paths and Deadlines', sub: 'CTL branching & within(k)' },
-  { href: '/book/11-chance-and-schedulers', num: '11', title: 'Chance and Schedulers', sub: 'Qualitative MDP probability' },
-] as const;
-
 export function learnPage(): string {
-  const chapters = BOOK_HIGHLIGHTS.map(
-    (c) => `<a class="learn-ch" href="${c.href}">
-      <span class="learn-ch-num">${c.num}</span>
-      <span>
-        <strong>${esc(c.title)}</strong>
-        <small>${esc(c.sub)}</small>
-      </span>
-    </a>`,
-  ).join('\n');
-
   return pageShell({
     active: 'learn',
     title: 'Learn — spock',
     ogUrl: 'https://spock.leostera.dev/learn',
     description:
-      'Learn Spock: read The Little Checker (12 Socratic chapters), try the browser playground, onboard your coding agent, and compare Spock with TLA+, Quint, and LemmaScript.',
+      'Learn Spock: try the browser playground, onboard your coding agent, and compare Spock with TLA+, Quint, and LemmaScript.',
     body: [
       pageHero({
         id: 'learn-title',
         title: 'Learn Spock',
         ledeHtml:
-          'Start from first principles with <em>The Little Checker</em>, experiment live in the browser, or read how Spock compares to TLA+, Quint, and LemmaScript.',
+          'Experiment live in the browser playground, onboard your coding agent, or compare Spock with TLA+, Quint, and LemmaScript.',
       }),
       sectionBand({
-        labelledBy: 'book-section',
-        content: `<div class="learn-book-hero">
-        <div class="learn-book-copy">
-          <span class="cmp-index-kicker">Interactive Book · 12 Chapters</span>
-          <h2 id="book-section">The Little Checker</h2>
-          <p>
-            A Socratic Q&amp;A introduction to formal modeling in the spirit of <em>The Little Schemer</em>. Every spec in all 12 chapters is checked live against <code>spock v${EXAMPLES_VERSION}</code> in CI — from basic state machines and liveness to unbounded <code>any N</code> proofs, branching time, probability, and trace conformance.
-          </p>
-          <div class="learn-actions">
-            <a class="btn-primary" href="/book">Read the book →</a>
-            <a class="btn-ghost" href="/try">Open playground</a>
-            <a class="btn-ghost" href="${INSTALL_GUIDE_PATH}">Agent guide (install.md)</a>
-          </div>
-        </div>
-        <div class="learn-chapters" aria-label="Selected chapters">
-          ${chapters}
-        </div>
+        labelledBy: 'start-section',
+        content: `<div class="cmp-card-grid">
+        <a class="cmp-index-card" href="/try">
+          <span class="cmp-index-kicker">Browser Playground · WebAssembly</span>
+          <h2 id="start-section">Try Spock in your browser</h2>
+          <p>Run real models locally in WebAssembly with instant counterexample traces, live formatting, and shareable links — zero install required.</p>
+          <span class="cmp-index-cta">Open playground →</span>
+        </a>
+
+        <a class="cmp-index-card" href="${INSTALL_GUIDE_PATH}">
+          <span class="cmp-index-kicker">Coding Agents · Spock ${EXAMPLES_VERSION}</span>
+          <h2>Agent onboarding guide</h2>
+          <p>Point Claude, Codex, OpenCode, or Pi at <code>install.md</code> (or run <code>spock skill</code>) to set up specs, checks, proofs, and trace conformance.</p>
+          <span class="cmp-index-cta">Read install.md →</span>
+        </a>
+
+        <a class="cmp-index-card" href="/features">
+          <span class="cmp-index-kicker">Reference · Logics &amp; Engines</span>
+          <h2>Language &amp; features</h2>
+          <p>Static types, TLA actions, LTL &amp; branching time, inductive SMT proofs, universal WASI DST, TLA+/Quint migration, and trace validation.</p>
+          <span class="cmp-index-cta">Explore features →</span>
+        </a>
       </div>`,
       }),
       sectionBand({

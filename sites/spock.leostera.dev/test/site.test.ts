@@ -251,13 +251,16 @@ describe('spock.leostera.dev worker', () => {
     expect(handle(new Request('https://spock.leostera.dev/changelog/v9.99'))?.status).toBe(404);
   });
 
-  test('serves /learn hub with strict CSP, The Little Checker, and /compare links', async () => {
+  test('serves /learn hub with strict CSP, playground, guide, and /compare links', async () => {
     const res = handle(new Request('https://spock.leostera.dev/learn'));
     expect(res?.status).toBe(200);
     expect(res?.headers.get('content-security-policy')).toContain("default-src 'none'");
     const html = await res!.text();
     expect(html).toContain('<h1 id="learn-title">Learn Spock</h1>');
-    expect(html).toContain('href="/book"');
+    expect(html.split('<footer')[0]).not.toContain('href="/book"');
+    expect(html.split('<footer')[0]).not.toContain('The Little Checker');
+    expect(html).toContain('href="/try"');
+    expect(html).toContain('href="/install.md"');
     expect(html).toContain('href="/compare/tla"');
     expect(html).toContain('href="/compare/quint"');
     expect(html).toContain('href="/compare/lemmascript"');

@@ -1,0 +1,1440 @@
+{
+  "schema": 1,
+  "version": "0.18.0",
+  "date": "2026-12-14",
+  "machine": "Apple M4 Pro (12 workers, 48 GB unified memory)",
+  "heroTabs": [
+    {
+      "id": "two-phase",
+      "label": "TwoPhase",
+      "title": "Two-Phase Commit (9 RMs)",
+      "states": "10,340,352 states",
+      "bars": [
+        {
+          "checker": "spock",
+          "secs": 0.136,
+          "kind": "spock"
+        },
+        {
+          "checker": "warpspec",
+          "secs": 0.168,
+          "kind": "other"
+        },
+        {
+          "checker": "tla-ts",
+          "secs": 7.867,
+          "kind": "other"
+        },
+        {
+          "checker": "everystate",
+          "secs": 15.776,
+          "kind": "other"
+        },
+        {
+          "checker": "TLC",
+          "secs": 49.518,
+          "kind": "other"
+        },
+        {
+          "checker": "Quint",
+          "secs": 107.958,
+          "kind": "other"
+        }
+      ]
+    },
+    {
+      "id": "tcommit",
+      "label": "TCommit",
+      "title": "Transaction Commit (14 RMs)",
+      "states": "4,799,352 states",
+      "bars": [
+        {
+          "checker": "spock",
+          "secs": 0.088,
+          "kind": "spock"
+        },
+        {
+          "checker": "warpspec",
+          "secs": 0.268,
+          "kind": "other"
+        },
+        {
+          "checker": "tla-ts",
+          "secs": 12.987,
+          "kind": "other"
+        },
+        {
+          "checker": "Quint",
+          "secs": 36.986,
+          "kind": "other"
+        },
+        {
+          "checker": "TLC",
+          "secs": 45.249,
+          "kind": "other"
+        },
+        {
+          "checker": "everystate",
+          "secs": 79.57,
+          "kind": "other"
+        }
+      ]
+    },
+    {
+      "id": "readwrite",
+      "label": "ReadWrite",
+      "title": "Readers-Writers (4 actors)",
+      "states": "2,192,020 states",
+      "bars": [
+        {
+          "checker": "spock",
+          "secs": 0.214,
+          "kind": "spock"
+        },
+        {
+          "checker": "warpspec",
+          "secs": 0.254,
+          "kind": "other"
+        },
+        {
+          "checker": "tla-ts",
+          "secs": 1.179,
+          "kind": "other"
+        },
+        {
+          "checker": "TLC",
+          "secs": 6.33,
+          "kind": "other"
+        },
+        {
+          "checker": "everystate",
+          "secs": 8.607,
+          "kind": "other"
+        },
+        {
+          "checker": "Quint",
+          "secs": 22.973,
+          "kind": "other"
+        }
+      ]
+    },
+    {
+      "id": "tokenring",
+      "label": "TokenRing",
+      "title": "EWD426 Token Ring (7 nodes)",
+      "states": "823,543 states",
+      "bars": [
+        {
+          "checker": "spock",
+          "secs": 0.115,
+          "kind": "spock"
+        },
+        {
+          "checker": "everystate",
+          "secs": 0.426,
+          "kind": "other"
+        },
+        {
+          "checker": "tla-ts",
+          "secs": 0.803,
+          "kind": "other"
+        },
+        {
+          "checker": "TLC",
+          "secs": 1.745,
+          "kind": "other"
+        },
+        {
+          "checker": "warpspec",
+          "secs": 3.577,
+          "kind": "other"
+        },
+        {
+          "checker": "Quint",
+          "secs": 7.189,
+          "kind": "other"
+        }
+      ]
+    }
+  ],
+  "arenaRows": [
+    {
+      "slug": "arena-158-auto",
+      "kind": "arena",
+      "name": "158 Real-Specs Arena",
+      "detail": "All 158 tlaplus/Examples models",
+      "states": "158 specs",
+      "parity": "158/158 TLC",
+      "metric1": {
+        "headline": "#1 · 1.12×",
+        "before": "23.86 s",
+        "after": "21.33 s"
+      },
+      "metric2": {
+        "headline": "#1 · 1.02×",
+        "before": "91.15 s",
+        "after": "89.23 s"
+      },
+      "summary": "Complete 158-model TLA+ Leaderboard Real-Specs suite migrated via spock migrate and checked with --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Spock v0.18 takes #1 in both multi-core auto and single-worker modes.",
+      "specPath": "bench/results/v0.18-arena.json",
+      "specLabel": "v0.18-arena.json",
+      "reproduceCmd": "python3 redteam/migrate/leaderboard.py --spock target/release/spock --examples ~/tlaplus-examples",
+      "mode": "CPU · --exact --no-cache",
+      "bars": [
+        {
+          "label": "Spock 0.18 (default)",
+          "secs": 21.26,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.18 (--exact)",
+          "secs": 21.33,
+          "ours": true
+        },
+        {
+          "label": "ttla 0.12.0 (auto)",
+          "secs": 23.86
+        },
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 89.23,
+          "ours": true
+        },
+        {
+          "label": "ttla 0.12.0 (1w)",
+          "secs": 91.15
+        }
+      ]
+    },
+    {
+      "slug": "btree-1w",
+      "kind": "core",
+      "name": "B-Tree",
+      "detail": "specs/btree.spock (1w CPU)",
+      "states": "374,727",
+      "parity": "Exact",
+      "metric1": {
+        "headline": "1.53×",
+        "before": "2.04 s",
+        "after": "1.33 s"
+      },
+      "metric2": {
+        "headline": "−34.8%",
+        "before": "2,041 ms",
+        "after": "1,330 ms"
+      },
+      "summary": "Nested map/sequence B-tree operations stress value-passing helpers and small-state hashing. Wyhash 4-lane folding and direct infallible JIT helpers cut single-worker runtime vs v0.17.",
+      "specPath": "specs/btree.spock",
+      "specLabel": "btree.spock",
+      "reproduceCmd": "spock check specs/btree.spock --workers 1 --no-cache",
+      "mode": "1-worker CPU · JIT",
+      "bars": [
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 1.33,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.17 (1w)",
+          "secs": 2.041
+        }
+      ]
+    },
+    {
+      "slug": "allocator-impl-1w",
+      "kind": "core",
+      "name": "AllocatorImpl",
+      "detail": "specs/allocator_implementation.spock (1w CPU)",
+      "states": "17,701",
+      "parity": "Exact",
+      "metric1": {
+        "headline": "1.48×",
+        "before": "937 ms",
+        "after": "635 ms"
+      },
+      "metric2": {
+        "headline": "−32.3%",
+        "before": "937 ms",
+        "after": "635 ms"
+      },
+      "summary": "Resource allocator refinement spec with quantified sets and schedules. Hybrid synchronous Tier-1 JIT promotion eliminates cold-start lag.",
+      "specPath": "specs/allocator_implementation.spock",
+      "specLabel": "allocator_implementation.spock",
+      "reproduceCmd": "spock check specs/allocator_implementation.spock --workers 1 --no-cache",
+      "mode": "1-worker CPU · JIT",
+      "bars": [
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 0.635,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.17 (1w)",
+          "secs": 0.937
+        }
+      ]
+    },
+    {
+      "slug": "paxos-commit-1w",
+      "kind": "core",
+      "name": "PaxosCommit",
+      "detail": "specs/paxos_commit.spock (1w CPU)",
+      "states": "1,321,761",
+      "parity": "Exact",
+      "metric1": {
+        "headline": "1.42×",
+        "before": "4.12 s",
+        "after": "2.90 s"
+      },
+      "metric2": {
+        "headline": "−29.6%",
+        "before": "4,116 ms",
+        "after": "2,899 ms"
+      },
+      "summary": "1.32M-state Paxos Commit protocol. Cache-line-aligned SmallL1 deduplication and direct JIT helpers accelerate single-core exploration vs v0.17.",
+      "specPath": "specs/paxos_commit.spock",
+      "specLabel": "paxos_commit.spock",
+      "reproduceCmd": "spock check specs/paxos_commit.spock --workers 1 --no-cache",
+      "mode": "1-worker CPU · JIT",
+      "bars": [
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 2.899,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.17 (1w)",
+          "secs": 4.116
+        }
+      ]
+    },
+    {
+      "slug": "paxos-1w",
+      "kind": "core",
+      "name": "Paxos",
+      "detail": "specs/paxos.spock (1w CPU)",
+      "states": "185,369",
+      "parity": "Exact",
+      "metric1": {
+        "headline": "1.41×",
+        "before": "1.29 s",
+        "after": "917 ms"
+      },
+      "metric2": {
+        "headline": "−28.9%",
+        "before": "1,290 ms",
+        "after": "917 ms"
+      },
+      "summary": "Heavy quorum/message-set comprehension transitions in single-decree Paxos. Direct helper calls and fast set/map layout cut runtime vs v0.17.",
+      "specPath": "specs/paxos.spock",
+      "specLabel": "paxos.spock",
+      "reproduceCmd": "spock check specs/paxos.spock --workers 1 --no-cache",
+      "mode": "1-worker CPU · JIT",
+      "bars": [
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 0.917,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.17 (1w)",
+          "secs": 1.29
+        }
+      ]
+    },
+    {
+      "slug": "readers-writers-1w",
+      "kind": "core",
+      "name": "ReadersWriters",
+      "detail": "specs/readers_writers.spock (1w CPU)",
+      "states": "21,527",
+      "parity": "Exact",
+      "metric1": {
+        "headline": "1.36×",
+        "before": "494 ms",
+        "after": "363 ms"
+      },
+      "metric2": {
+        "headline": "−26.4%",
+        "before": "494 ms",
+        "after": "363 ms"
+      },
+      "summary": "Readers-writers lock with queue fairness and liveness properties.",
+      "specPath": "specs/readers_writers.spock",
+      "specLabel": "readers_writers.spock",
+      "reproduceCmd": "spock check specs/readers_writers.spock --workers 1 --no-cache",
+      "mode": "1-worker CPU · JIT",
+      "bars": [
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 0.363,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.17 (1w)",
+          "secs": 0.494
+        }
+      ]
+    },
+    {
+      "slug": "lamport-mutex-1w",
+      "kind": "core",
+      "name": "LamportMutex",
+      "detail": "specs/lamport_mutex.spock (1w CPU)",
+      "states": "724,274",
+      "parity": "Exact",
+      "metric1": {
+        "headline": "1.29×",
+        "before": "1.01 s",
+        "after": "786 ms"
+      },
+      "metric2": {
+        "headline": "−22.5%",
+        "before": "1,014 ms",
+        "after": "786 ms"
+      },
+      "summary": "Lamport distributed mutual exclusion across 3 processes (724K distinct states).",
+      "specPath": "specs/lamport_mutex.spock",
+      "specLabel": "lamport_mutex.spock",
+      "reproduceCmd": "spock check specs/lamport_mutex.spock --workers 1 --no-cache",
+      "mode": "1-worker CPU · JIT",
+      "bars": [
+        {
+          "label": "Spock 0.18 (1w)",
+          "secs": 0.786,
+          "ours": true
+        },
+        {
+          "label": "Spock 0.17 (1w)",
+          "secs": 1.014
+        }
+      ]
+    }
+  ],
+  "matrixGroups": [
+    {
+      "title": "Multi-checker finite models (Apple M4 Pro · 12 workers / Metal GPU · 120 s timeout)",
+      "rows": [
+        {
+          "slug": "two-phase-9",
+          "rubric": "TwoPhase",
+          "detail": "9 RMs",
+          "scale": "10,340,352",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.136
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.168
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 7.867
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 15.776
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 49.518
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 107.958
+          },
+          "summary": "Two-Phase Commit with 9 resource managers (10.34M exact states). 364× faster than TLC and 794× faster than Quint.",
+          "specPath": "specs/two_phase.spock",
+          "reproduceCmd": "spock check specs/two_phase.spock --gpu --no-cache"
+        },
+        {
+          "slug": "two-phase-10",
+          "rubric": "TwoPhase",
+          "detail": "10 RMs",
+          "scale": "61,515,776",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.68
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.727
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 57.08
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 117.895
+          },
+          "tlc": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "quint": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "summary": "61.5M exact canonical states checked in 680 ms on Apple M4 Pro Metal GPU while TLC and Quint time out past 2 minutes.",
+          "specPath": "specs/two_phase.spock",
+          "reproduceCmd": "spock check specs/two_phase.spock --gpu --no-cache"
+        },
+        {
+          "slug": "two-phase-11",
+          "rubric": "TwoPhase",
+          "detail": "11 RMs",
+          "scale": "366,993,408",
+          "spock": {
+            "kind": "ok",
+            "secs": 4.06
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 5.69
+          },
+          "tlats": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "everystate": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "tlc": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "quint": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "summary": "367M exact states explored in 4.06 s with zero lossy fingerprints — 1.40× faster than warpspec; every CPU-only checker times out.",
+          "specPath": "specs/two_phase.spock",
+          "reproduceCmd": "spock check specs/two_phase.spock --gpu --no-cache"
+        },
+        {
+          "slug": "tcommit-14",
+          "rubric": "TCommit",
+          "detail": "14 RMs",
+          "scale": "4,799,352",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.088
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.268
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 12.987
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 79.57
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 45.249
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 36.986
+          },
+          "summary": "Transaction Commit across 14 resource managers (4.80M states) finished in 88 ms — 514× faster than TLC and 3.0× faster than warpspec.",
+          "specPath": "specs/tcommit.spock",
+          "reproduceCmd": "spock check specs/tcommit.spock --gpu --no-cache"
+        },
+        {
+          "slug": "readers-writers-4",
+          "rubric": "ReadersWriters",
+          "detail": "4 actors",
+          "scale": "2,192,020",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.214
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.254
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 1.179
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 8.607
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 6.33
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 22.973
+          },
+          "summary": "2.19M exact states in 214 ms — 29.6× faster than TLC and 107× faster than Quint.",
+          "specPath": "specs/readers_writers.spock",
+          "reproduceCmd": "spock check specs/readers_writers.spock --gpu --no-cache"
+        },
+        {
+          "slug": "ewd426-7",
+          "rubric": "EWD426 TokenRing",
+          "detail": "7 nodes",
+          "scale": "823,543",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.115
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 3.577
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 0.803
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 0.426
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 1.745
+          },
+          "quint": {
+            "kind": "ok",
+            "secs": 7.189
+          },
+          "summary": "Dijkstra self-stabilizing 7-node token ring (823K states) in 115 ms — 31× faster than warpspec and 15× faster than TLC.",
+          "specPath": "specs/token_ring.spock",
+          "reproduceCmd": "spock check specs/token_ring.spock --no-cache"
+        }
+      ]
+    },
+    {
+      "title": "Protocol & mega-state models (up to 562M exact states)",
+      "rows": [
+        {
+          "slug": "bakery-2",
+          "rubric": "Bakery",
+          "detail": "two_procs",
+          "scale": "655,200",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.239
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 67.722
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 2.073
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 2.23
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 5.33
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "Lamport Bakery algorithm (655K states) in 239 ms — 22× faster than TLC and 283× faster than warpspec.",
+          "specPath": "specs/bakery.spock",
+          "reproduceCmd": "spock check specs/bakery.spock --model two_procs --no-cache"
+        },
+        {
+          "slug": "lamport-mutex-3",
+          "rubric": "LamportMutex",
+          "detail": "three_procs",
+          "scale": "724,274",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.108
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.467
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 1.331
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 1.14
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 4.15
+          },
+          "quint": {
+            "kind": "err",
+            "label": "TLC error"
+          },
+          "summary": "724K exact states in 108 ms — 38× faster than TLC and 4.3× faster than warpspec.",
+          "specPath": "specs/lamport_mutex.spock",
+          "reproduceCmd": "spock check specs/lamport_mutex.spock --model three_procs --gpu --no-cache"
+        },
+        {
+          "slug": "paxos-commit-2",
+          "rubric": "PaxosCommit",
+          "detail": "two_rms",
+          "scale": "1,321,761",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.121
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.27
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 4.161
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 4.84
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 21.56
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "1.32M exact states in 121 ms — 178× faster than TLC and 2.2× faster than warpspec.",
+          "specPath": "specs/paxos_commit.spock",
+          "reproduceCmd": "spock check specs/paxos_commit.spock --model two_rms --gpu --no-cache"
+        },
+        {
+          "slug": "cf1s-folklore-4",
+          "rubric": "CF1S Folklore",
+          "detail": "four_procs · LTL",
+          "scale": "2,057,174",
+          "spock": {
+            "kind": "ok",
+            "secs": 1
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.304,
+            "sub": "safety only",
+            "excludedFromBest": true
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 10.526
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 6.52
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 30.9
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "Full safety + LTL liveness verification across 2.06M states in 1.00 s (31× faster than TLC; warpspec skips LTL properties).",
+          "specPath": "specs/cf1s_folklore.spock",
+          "reproduceCmd": "spock check specs/cf1s_folklore.spock --model four_procs --no-cache"
+        },
+        {
+          "slug": "boulanger-3",
+          "rubric": "Boulanger",
+          "detail": "three_procs",
+          "scale": "7,866,982",
+          "spock": {
+            "kind": "ok",
+            "secs": 1.919,
+            "sub": "CPU"
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.303,
+            "sub": "GPU"
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 5.5
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 29.11
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 34.87
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "7.87M states checked on CPU in 1.92 s (18× faster than TLC, 15× faster than everystate).",
+          "specPath": "specs/boulanger.spock",
+          "reproduceCmd": "spock check specs/boulanger.spock --model three_procs --no-cache"
+        },
+        {
+          "slug": "slush-medium",
+          "rubric": "Slush",
+          "detail": "medium",
+          "scale": "9,886,336",
+          "spock": {
+            "kind": "ok",
+            "secs": 3.524,
+            "sub": "CPU"
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.325,
+            "sub": "GPU"
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 7.785
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 18.03
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 45.02
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "Avalanche Slush consensus (9.89M states) on CPU — 18× faster than TLC.",
+          "specPath": "specs/slush.spock",
+          "reproduceCmd": "spock check specs/slush.spock --model medium --no-cache"
+        },
+        {
+          "slug": "dijkstra-mutex-4",
+          "rubric": "DijkstraMutex",
+          "detail": "four",
+          "scale": "33,288,512",
+          "spock": {
+            "kind": "ok",
+            "secs": 0.298
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 0.425
+          },
+          "tlats": {
+            "kind": "ok",
+            "secs": 53.926
+          },
+          "everystate": {
+            "kind": "ok",
+            "secs": 36.27
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 88.31
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "33.29M exact states in 298 ms on Apple M4 Pro Metal GPU — 296× faster than TLC.",
+          "specPath": "specs/dijkstra_mutex.spock",
+          "reproduceCmd": "spock check specs/dijkstra_mutex.spock --model four --gpu --no-cache"
+        },
+        {
+          "slug": "ewd998-4",
+          "rubric": "EWD998",
+          "detail": "N = 4",
+          "scale": "248,006,200",
+          "spock": {
+            "kind": "ok",
+            "secs": 1.65
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 37.745
+          },
+          "tlats": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "everystate": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 401.5
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "Async termination detection (248M exact states) in 1.65 s — 22.9× faster than warpspec and 243× faster than TLC.",
+          "specPath": "specs/ewd998.spock",
+          "reproduceCmd": "spock check specs/ewd998.spock --gpu --no-cache"
+        },
+        {
+          "slug": "kvstore-k2v2t4",
+          "rubric": "KeyValueStore",
+          "detail": "k2v2t4",
+          "scale": "343,576,953",
+          "spock": {
+            "kind": "ok",
+            "secs": 4.54
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 8.862
+          },
+          "tlats": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "everystate": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "tlc": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "quint": {
+            "kind": "na",
+            "label": "no port"
+          },
+          "summary": "Snapshot-isolated KV store (343.6M exact states) in 4.54 s — 1.95× faster than warpspec while every CPU checker times out.",
+          "specPath": "specs/kvstore.spock",
+          "reproduceCmd": "spock check specs/kvstore.spock --gpu --no-cache"
+        },
+        {
+          "slug": "lamport-mutex-4",
+          "rubric": "LamportMutex",
+          "detail": "N = 4, C = 5",
+          "scale": "561,679,480",
+          "spock": {
+            "kind": "ok",
+            "secs": 17.86
+          },
+          "warpspec": {
+            "kind": "ok",
+            "secs": 72.329
+          },
+          "tlats": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "everystate": {
+            "kind": "err",
+            "label": "timeout >2m"
+          },
+          "tlc": {
+            "kind": "ok",
+            "secs": 1824
+          },
+          "quint": {
+            "kind": "err",
+            "label": "TLC error"
+          },
+          "summary": "561.7M exact states checked in 17.86 s — 4.05× faster than warpspec and 102× faster than TLC (which takes over 30 minutes).",
+          "specPath": "specs/lamport_mutex.spock",
+          "reproduceCmd": "spock check specs/lamport_mutex.spock --gpu --no-cache"
+        }
+      ]
+    }
+  ],
+  "proofRows": [
+    {
+      "slug": "proof-tcommit",
+      "rubric": "TCommit",
+      "detail": "any N",
+      "scale": "5 VCs",
+      "spock": {
+        "kind": "ok",
+        "secs": 0.02,
+        "sub": "10 ms cached"
+      },
+      "warpspec": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlats": {
+        "kind": "na",
+        "label": "TLAPM"
+      },
+      "everystate": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlc": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "quint": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "summary": "Unbounded inductive safety proof for Transaction Commit over any number of resource managers (5 verification conditions).",
+      "specPath": "specs/tcommit.spock",
+      "reproduceCmd": "spock prove specs/tcommit.spock --no-cache"
+    },
+    {
+      "slug": "proof-simple",
+      "rubric": "Simple",
+      "detail": "any N",
+      "scale": "48 VCs",
+      "spock": {
+        "kind": "ok",
+        "secs": 0.11,
+        "sub": "30 ms cached"
+      },
+      "warpspec": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlats": {
+        "kind": "na",
+        "label": "TLAPM"
+      },
+      "everystate": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlc": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "quint": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "summary": "Unbounded inductive invariant proof (48 VCs) discharged automatically in 110 ms cold / 30 ms cached.",
+      "specPath": "specs/simple.spock",
+      "reproduceCmd": "spock prove specs/simple.spock --no-cache"
+    },
+    {
+      "slug": "proof-lockhs",
+      "rubric": "LockHS",
+      "detail": "any N",
+      "scale": "115 VCs",
+      "spock": {
+        "kind": "ok",
+        "secs": 0.13,
+        "sub": "10 ms cached"
+      },
+      "warpspec": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlats": {
+        "kind": "na",
+        "label": "TLAPM"
+      },
+      "everystate": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlc": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "quint": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "summary": "Mutual exclusion proof with auxiliary variables (115 VCs) proved in 130 ms.",
+      "specPath": "specs/lock_hs.spock",
+      "reproduceCmd": "spock prove specs/lock_hs.spock --no-cache"
+    },
+    {
+      "slug": "proof-crdt",
+      "rubric": "CRDT",
+      "detail": "any N",
+      "scale": "116 VCs",
+      "spock": {
+        "kind": "ok",
+        "secs": 0.37,
+        "sub": "10 ms cached"
+      },
+      "warpspec": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlats": {
+        "kind": "na",
+        "label": "TLAPM"
+      },
+      "everystate": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlc": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "quint": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "summary": "Unbounded CRDT monotonicity & convergence proof (116 VCs) proved in 370 ms.",
+      "specPath": "specs/crdt.spock",
+      "reproduceCmd": "spock prove specs/crdt.spock --no-cache"
+    },
+    {
+      "slug": "proof-bakery",
+      "rubric": "Bakery",
+      "detail": "any N",
+      "scale": "777 VCs",
+      "spock": {
+        "kind": "ok",
+        "secs": 0.33,
+        "sub": "40 ms cached"
+      },
+      "warpspec": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlats": {
+        "kind": "na",
+        "label": "TLAPM"
+      },
+      "everystate": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "tlc": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "quint": {
+        "kind": "na",
+        "label": "n/a"
+      },
+      "summary": "Full unbounded mutual exclusion proof for Lamport Bakery (777 VCs) discharged automatically in 330 ms.",
+      "specPath": "specs/bakery.spock",
+      "reproduceCmd": "spock prove specs/bakery.spock --no-cache"
+    }
+  ],
+  "numericRows": [
+    {
+      "slug": "num-token_bucket_bfs",
+      "group": "Exact Rational BFS — Spock (1w) vs. TLC hand-encoded [num, den] + GCD",
+      "name": "Dual Token Bucket",
+      "detail": "Rational 5/3 & 7/4",
+      "scale": "13,094",
+      "spockVal": "15.9 ms",
+      "baselineVal": "951 ms",
+      "baselineName": "TLC",
+      "speedup": "59.8×",
+      "summary": "Exact Rational BFS across 13,094 states — 59.8× faster than TLC hand-encoded [num, den] + GCD.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock (1w)",
+          "secs": 0.0159,
+          "ours": true
+        },
+        {
+          "label": "TLC (1w)",
+          "secs": 0.9512
+        }
+      ]
+    },
+    {
+      "slug": "num-fee_split_bfs",
+      "group": "Exact Rational BFS — Spock (1w) vs. TLC hand-encoded [num, den] + GCD",
+      "name": "Fee-Split Ledger",
+      "detail": "Rational 3/1000",
+      "scale": "9,433",
+      "spockVal": "25.9 ms",
+      "spockSub": "15.0 ms (12w)",
+      "baselineVal": "1.53 s",
+      "baselineName": "TLC",
+      "speedup": "59.2×",
+      "summary": "Exact Rational BFS across 9,433 states — 59.2× faster than TLC hand-encoded [num, den] + GCD.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock (1w)",
+          "secs": 0.0259,
+          "ours": true
+        },
+        {
+          "label": "TLC (1w)",
+          "secs": 1.5308
+        }
+      ]
+    },
+    {
+      "slug": "num-quorum_bft_bfs",
+      "group": "Exact Rational BFS — Spock (1w) vs. TLC hand-encoded [num, den] + GCD",
+      "name": "BFT Quorum Intersection",
+      "detail": "N=8, > 2/3",
+      "scale": "50,690",
+      "spockVal": "43.7 ms",
+      "baselineVal": "1.45 s",
+      "baselineName": "TLC",
+      "speedup": "33.2×",
+      "summary": "Exact Rational BFS across 50,690 states — 33.2× faster than TLC hand-encoded [num, den] + GCD.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock (1w)",
+          "secs": 0.0437,
+          "ours": true
+        },
+        {
+          "label": "TLC (1w)",
+          "secs": 1.4505
+        }
+      ]
+    },
+    {
+      "slug": "num-fee_split_prove",
+      "group": "Unbounded Inductive Rational (LIRA) Proofs — Spock prove vs. Dafny real",
+      "name": "Fee-Split Conservation",
+      "detail": "3/1000, unbounded",
+      "scale": "inductive",
+      "spockVal": "22.4 ms",
+      "spockSub": "cvc5: 23.2 ms",
+      "baselineVal": "982 ms",
+      "baselineName": "Dafny",
+      "speedup": "43.9×",
+      "summary": "Unbounded inductive proof over exact rationals via Z3/cvc5 real arithmetic — 43.9× faster than Dafny.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock prove (Z3)",
+          "secs": 0.0224,
+          "ours": true
+        },
+        {
+          "label": "Spock prove (cvc5)",
+          "secs": 0.0232,
+          "ours": true
+        },
+        {
+          "label": "Dafny (real)",
+          "secs": 0.9824
+        }
+      ]
+    },
+    {
+      "slug": "num-token_bucket_prove",
+      "group": "Unbounded Inductive Rational (LIRA) Proofs — Spock prove vs. Dafny real",
+      "name": "Token Bucket Capacity",
+      "detail": "5/3 refill, unbounded",
+      "scale": "inductive",
+      "spockVal": "21.8 ms",
+      "spockSub": "cvc5: 22.5 ms",
+      "baselineVal": "938 ms",
+      "baselineName": "Dafny",
+      "speedup": "43×",
+      "summary": "Unbounded inductive proof over exact rationals via Z3/cvc5 real arithmetic — 43× faster than Dafny.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock prove (Z3)",
+          "secs": 0.0218,
+          "ours": true
+        },
+        {
+          "label": "Spock prove (cvc5)",
+          "secs": 0.0225,
+          "ours": true
+        },
+        {
+          "label": "Dafny (real)",
+          "secs": 0.9378
+        }
+      ]
+    },
+    {
+      "slug": "num-fp_thermostat_safe",
+      "group": "IEEE-754 f32 Verification — Spock check (1w) vs. CBMC float",
+      "name": "Guarded f32 Thermostat",
+      "detail": "safe, 12 steps / inductive",
+      "scale": "safe",
+      "spockVal": "7.5 ms",
+      "spockSub": "prove: 21.6 ms",
+      "baselineVal": "225 ms",
+      "baselineName": "CBMC",
+      "speedup": "29.9×",
+      "summary": "Strict IEEE-754 binary32 verification — 29.9× faster than CBMC float.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock check (1w)",
+          "secs": 0.0075,
+          "ours": true
+        },
+        {
+          "label": "Spock prove (Z3)",
+          "secs": 0.0216,
+          "ours": true
+        },
+        {
+          "label": "CBMC (float)",
+          "secs": 0.2247
+        }
+      ]
+    },
+    {
+      "slug": "num-fp_drift_bug",
+      "group": "IEEE-754 f32 Verification — Spock check (1w) vs. CBMC float",
+      "name": "IEEE f32 0.1×10 Drift",
+      "detail": "bug-finding",
+      "scale": "bug found",
+      "spockVal": "6.8 ms",
+      "baselineVal": "42.6 ms",
+      "baselineName": "CBMC",
+      "speedup": "6.27×",
+      "summary": "Strict IEEE-754 binary32 verification — 6.27× faster than CBMC float.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock check (1w)",
+          "secs": 0.0068,
+          "ours": true
+        },
+        {
+          "label": "CBMC (float)",
+          "secs": 0.0426
+        }
+      ]
+    },
+    {
+      "slug": "num-fp_overflow_nan_bug",
+      "group": "IEEE-754 f32 Verification — Spock check (1w) vs. CBMC float",
+      "name": "IEEE f32 Overflow → NaN",
+      "detail": "bug-finding",
+      "scale": "bug found",
+      "spockVal": "7.2 ms",
+      "baselineVal": "259 ms",
+      "baselineName": "CBMC",
+      "speedup": "36.1×",
+      "summary": "Strict IEEE-754 binary32 verification — 36.1× faster than CBMC float.",
+      "sourcePath": "bench/results/numbers.json",
+      "reproduceCmd": "bun bench/numbers/run.ts",
+      "bars": [
+        {
+          "label": "Spock check (1w)",
+          "secs": 0.0072,
+          "ours": true
+        },
+        {
+          "label": "CBMC (float)",
+          "secs": 0.2592
+        }
+      ]
+    },
+    {
+      "slug": "gpu-rational-3bucket",
+      "group": "Metal GPU Numeric Search — Spock --gpu vs. CPU (1w)",
+      "name": "3-Bucket Rational",
+      "detail": "5/3, 7/4, 3/5 (2.95M gen)",
+      "scale": "499,041",
+      "spockVal": "152 ms",
+      "spockSub": "GPU BFS: 76.8 ms",
+      "baselineVal": "362 ms",
+      "baselineName": "CPU 1w",
+      "speedup": "2.38×",
+      "summary": "Exact bit-packed numeric search on Apple Silicon Metal GPU (499,041 states) — 2.38× faster than 1-worker CPU.",
+      "sourcePath": "bench/results/v0.17-gpu-numbers.json",
+      "reproduceCmd": "spock check --gpu --no-cache",
+      "bars": [
+        {
+          "label": "Metal GPU BFS",
+          "secs": 0.0768,
+          "ours": true
+        },
+        {
+          "label": "Spock --gpu total",
+          "secs": 0.1519,
+          "ours": true
+        },
+        {
+          "label": "Spock CPU (1w)",
+          "secs": 0.3618
+        }
+      ]
+    },
+    {
+      "slug": "gpu-f32-grid",
+      "group": "Metal GPU Numeric Search — Spock --gpu vs. CPU (1w)",
+      "name": "3-Sensor IEEE f32 Grid",
+      "detail": "0.5° steps (3.15M gen)",
+      "scale": "531,441",
+      "spockVal": "137 ms",
+      "spockSub": "GPU BFS: 63.4 ms",
+      "baselineVal": "373 ms",
+      "baselineName": "CPU 1w",
+      "speedup": "2.73×",
+      "summary": "Exact bit-packed numeric search on Apple Silicon Metal GPU (531,441 states) — 2.73× faster than 1-worker CPU.",
+      "sourcePath": "bench/results/v0.17-gpu-numbers.json",
+      "reproduceCmd": "spock check --gpu --no-cache",
+      "bars": [
+        {
+          "label": "Metal GPU BFS",
+          "secs": 0.0634,
+          "ours": true
+        },
+        {
+          "label": "Spock --gpu total",
+          "secs": 0.1366,
+          "ours": true
+        },
+        {
+          "label": "Spock CPU (1w)",
+          "secs": 0.3725
+        }
+      ]
+    },
+    {
+      "slug": "relational-reachable",
+      "group": "Relational Graph Fast Path — built-in bitset .reachable()",
+      "name": "Reachability Test",
+      "detail": "built-in bitset .reachable()",
+      "scale": "relational",
+      "spockVal": "45.6 ms",
+      "baselineVal": "1.07 s",
+      "baselineName": "manual fixpoint",
+      "speedup": "23.5×",
+      "summary": "Built-in bitset transitive reachability replaces hand-written fixpoint loops with a 23.5× speedup.",
+      "sourcePath": "bench/results/lang-modernization.json",
+      "reproduceCmd": "bun bench/lang/run.ts",
+      "bars": [
+        {
+          "label": "Built-in .reachable()",
+          "secs": 0.0456,
+          "ours": true
+        },
+        {
+          "label": "Manual fixpoint",
+          "secs": 1.0726
+        }
+      ]
+    }
+  ]
+}

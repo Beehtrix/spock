@@ -1,0 +1,655 @@
+#!/usr/bin/env bun
+/**
+ * Aggregates all raw benchmark result JSON files in `bench/results/` into one
+ * canonical schema at `bench/results/matrix.json`, consumed directly by
+ * `sites/spock.leostera.dev` (`benchmarks.ts` and `results.ts`).
+ *
+ * Usage:
+ *   bun bench/build-matrix.ts
+ *   bun run bench:matrix
+ */
+
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import type {
+  ArenaRow,
+  BenchmarkMatrix,
+  CheckerMatrixGroup,
+  CheckerMatrixRow,
+  HeroTab,
+  MatrixCell,
+  NumericBenchRow,
+} from './matrix-schema.ts';
+
+const REPO_ROOT = resolve(import.meta.dir, '..');
+const RESULTS_DIR = resolve(REPO_ROOT, 'bench/results');
+
+function readJson<T>(file: string): T {
+  return JSON.parse(readFileSync(resolve(RESULTS_DIR, file), 'utf8')) as T;
+}
+
+const fmtInt = (n: number): string => Math.round(n).toLocaleString('en-US');
+
+const fmtMs = (ms: number): string => {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 100) return `${Math.round(ms)} ms`;
+  return `${ms.toFixed(1)} ms`;
+};
+
+const fmtSpeedup = (r: number): string => {
+  if (r >= 100) return `${Math.round(r)}×`;
+  if (r >= 10) return `${r.toFixed(1).replace(/\.0$/, '')}×`;
+  return `${r.toFixed(2)}×`;
+};
+
+const ok = (secs: number, sub?: string, excludedFromBest = false): MatrixCell => ({
+  kind: 'ok',
+  secs,
+  ...(sub ? { sub } : {}),
+  ...(excludedFromBest ? { excludedFromBest } : {}),
+});
+const err = (label: string): MatrixCell => ({ kind: 'err', label });
+const na = (label = 'no port'): MatrixCell => ({ kind: 'na', label });
+
+function rawToCell(
+  raw: number | string | null | undefined,
+  opts?: { sub?: string; excludedFromBest?: boolean; errLabel?: string; naLabel?: string },
+): MatrixCell {
+  if (typeof raw === 'number') {
+    return ok(raw, opts?.sub, opts?.excludedFromBest ?? false);
+  }
+  if (raw === 'timeout') return err('timeout >2m');
+  if (raw === 'error') return err(opts?.errLabel ?? 'TLC error');
+  return na(opts?.naLabel ?? 'no port');
+}
+
+interface ArenaJson {
+  date: string;
+  machine: string;
+  totals_s: {
+    spock_v018_default_auto: number;
+    spock_v018_exact_auto: number;
+    ttla_012_auto: number;
+    spock_v018_exact_1w: number;
+    ttla_012_1w: number;
+  };
+}
+
+interface V18VsV17Json {
+  date: string;
+  cases: {
+    label: string;
+    distinct: number;
+    v017Ms: number;
+    v018Ms: number;
+    ratio: number;
+    speedup: number;
+  }[];
+}
+
+interface CheckersJson {
+  date: string;
+  machine: string;
+  specs: Record<
+    string,
+    {
+      protocol: string;
+      distinct_states: number;
+      wall_s: Record<string, number | string | null>;
+    }
+  >;
+}
+
+interface ProofsJson {
+  proofs: {
+    slug: string;
+    rubric: string;
+    detail: string;
+    vcs: number;
+    coldSecs: number;
+    cachedLabel: string;
+    specPath: string;
+    reproduceCmd: string;
+    summary: string;
+  }[];
+}
+
+interface NumbersJson {
+  track1: {
+    id: string;
+    name: string;
+    distinctStates: number;
+    spock1wMs: number;
+    spockMultiMs: number;
+    tlc1wMs: number;
+    speedup1w: number;
+  }[];
+  track2: {
+    id: string;
+    name: string;
+    spockZ3Ms: number;
+    spockCvc5Ms: number;
+    dafnyMs: number;
+    speedupVsDafny: number;
+  }[];
+  track3: {
+    id: string;
+    name: string;
+    expectSafe: boolean;
+    spockCheckMs: number;
+    spockProveZ3Ms: number | null;
+    cbmcMs: number;
+    speedupCheckVsCbmc: number;
+  }[];
+}
+
+interface GpuNumbersJson {
+  gpuNumeric: {
+    label: string;
+    distinct: number;
+    generated: number;
+    cpu1wMs: number;
+    metalWallMs: number;
+    metalBfsMs: number;
+    speedupVs1w: number;
+  }[];
+}
+
+interface LangModJson {
+  cases: {
+    name: string;
+    beforeMs: number;
+    afterMs: number;
+  }[];
+}
+
+const arena = readJson<ArenaJson>('v0.18-arena.json');
+const v18 = readJson<V18VsV17Json>('v0.17-vs-v0.18.json');
+const checkers = readJson<CheckersJson>('2026-12-10-checkers.json');
+const proofs = readJson<ProofsJson>('proofs.json');
+const numbers = readJson<NumbersJson>('numbers.json');
+const gpuNums = readJson<GpuNumbersJson>('v0.17-gpu-numbers.json');
+const langMod = readJson<LangModJson>('lang-modernization.json');
+
+// 1. Landing Hero Tabs (4 multi-checker models directly from 2026-12-10-checkers.json)
+const heroSpec = (
+  id: string,
+  label: string,
+  title: string,
+  key: keyof CheckersJson['specs'],
+): HeroTab => {
+  const s = checkers.specs[key]!;
+  const entries: { checker: string; secs: number; kind: 'spock' | 'other' }[] = [
+    { checker: 'spock', secs: Number(s.wall_s.spock), kind: 'spock' },
+    { checker: 'warpspec', secs: Number(s.wall_s.warpspec), kind: 'other' },
+    { checker: 'tla-ts', secs: Number(s.wall_s['tla-ts']), kind: 'other' },
+    { checker: 'everystate', secs: Number(s.wall_s.everystate), kind: 'other' },
+    { checker: 'TLC', secs: Number(s.wall_s.TLC), kind: 'other' },
+    { checker: 'Quint', secs: Number(s.wall_s.Quint), kind: 'other' },
+  ].sort((a, b) => a.secs - b.secs);
+  return {
+    id,
+    label,
+    title,
+    states: `${fmtInt(s.distinct_states)} states`,
+    bars: entries,
+  };
+};
+
+const heroTabs: HeroTab[] = [
+  heroSpec('two-phase', 'TwoPhase', 'Two-Phase Commit (9 RMs)', 'two_phase_9'),
+  heroSpec('tcommit', 'TCommit', 'Transaction Commit (14 RMs)', 'tcommit_14'),
+  heroSpec('readwrite', 'ReadWrite', 'Readers-Writers (4 actors)', 'readers_writers_4'),
+  heroSpec('tokenring', 'TokenRing', 'EWD426 Token Ring (7 nodes)', 'ewd426_7'),
+];
+
+// 2. Arena & v0.18 1-worker rows
+const CORE_META: Record<string, { slug: string; name: string; summary: string }> = {
+  'btree.spock': {
+    slug: 'btree-1w',
+    name: 'B-Tree',
+    summary:
+      'Nested map/sequence B-tree operations stress value-passing helpers and small-state hashing. Wyhash 4-lane folding and direct infallible JIT helpers cut single-worker runtime vs v0.17.',
+  },
+  'allocator_implementation.spock': {
+    slug: 'allocator-impl-1w',
+    name: 'AllocatorImpl',
+    summary:
+      'Resource allocator refinement spec with quantified sets and schedules. Hybrid synchronous Tier-1 JIT promotion eliminates cold-start lag.',
+  },
+  'paxos_commit.spock': {
+    slug: 'paxos-commit-1w',
+    name: 'PaxosCommit',
+    summary:
+      '1.32M-state Paxos Commit protocol. Cache-line-aligned SmallL1 deduplication and direct JIT helpers accelerate single-core exploration vs v0.17.',
+  },
+  'paxos.spock': {
+    slug: 'paxos-1w',
+    name: 'Paxos',
+    summary:
+      'Heavy quorum/message-set comprehension transitions in single-decree Paxos. Direct helper calls and fast set/map layout cut runtime vs v0.17.',
+  },
+  'readers_writers.spock': {
+    slug: 'readers-writers-1w',
+    name: 'ReadersWriters',
+    summary: 'Readers-writers lock with queue fairness and liveness properties.',
+  },
+  'lamport_mutex.spock': {
+    slug: 'lamport-mutex-1w',
+    name: 'LamportMutex',
+    summary: 'Lamport distributed mutual exclusion across 3 processes (724K distinct states).',
+  },
+};
+
+const arenaAutoRatio = arena.totals_s.ttla_012_auto / arena.totals_s.spock_v018_exact_auto;
+const arena1wRatio = arena.totals_s.ttla_012_1w / arena.totals_s.spock_v018_exact_1w;
+
+const arenaRows: ArenaRow[] = [
+  {
+    slug: 'arena-158-auto',
+    kind: 'arena',
+    name: '158 Real-Specs Arena',
+    detail: 'All 158 tlaplus/Examples models',
+    states: '158 specs',
+    parity: '158/158 TLC',
+    metric1: {
+      headline: `#1 · ${fmtSpeedup(arenaAutoRatio)}`,
+      before: `${arena.totals_s.ttla_012_auto.toFixed(2)} s`,
+      after: `${arena.totals_s.spock_v018_exact_auto.toFixed(2)} s`,
+    },
+    metric2: {
+      headline: `#1 · ${fmtSpeedup(arena1wRatio)}`,
+      before: `${arena.totals_s.ttla_012_1w.toFixed(2)} s`,
+      after: `${arena.totals_s.spock_v018_exact_1w.toFixed(2)} s`,
+    },
+    summary:
+      'Complete 158-model TLA+ Leaderboard Real-Specs suite migrated via spock migrate and checked with --exact --no-cache (unreduced 1:1 TLC BFS counts, zero COI/POR). Spock v0.18 takes #1 in both multi-core auto and single-worker modes.',
+    specPath: 'bench/results/v0.18-arena.json',
+    specLabel: 'v0.18-arena.json',
+    reproduceCmd: 'python3 redteam/migrate/leaderboard.py --spock target/release/spock --examples ~/tlaplus-examples',
+    mode: 'CPU · --exact --no-cache',
+    bars: [
+      { label: 'Spock 0.18 (default)', secs: arena.totals_s.spock_v018_default_auto, ours: true },
+      { label: 'Spock 0.18 (--exact)', secs: arena.totals_s.spock_v018_exact_auto, ours: true },
+      { label: 'ttla 0.12.0 (auto)', secs: arena.totals_s.ttla_012_auto },
+      { label: 'Spock 0.18 (1w)', secs: arena.totals_s.spock_v018_exact_1w, ours: true },
+      { label: 'ttla 0.12.0 (1w)', secs: arena.totals_s.ttla_012_1w },
+    ],
+  },
+  ...v18.cases
+    .filter((c) => CORE_META[c.label])
+    .sort((a, b) => b.speedup - a.speedup)
+    .map((c): ArenaRow => {
+      const meta = CORE_META[c.label]!;
+      const pctDrop = ((c.v017Ms - c.v018Ms) / c.v017Ms) * 100;
+      return {
+        slug: meta.slug,
+        kind: 'core',
+        name: meta.name,
+        detail: `specs/${c.label} (1w CPU)`,
+        states: fmtInt(c.distinct),
+        parity: 'Exact',
+        metric1: {
+          headline: fmtSpeedup(c.speedup),
+          before: fmtMs(c.v017Ms),
+          after: fmtMs(c.v018Ms),
+        },
+        metric2: {
+          headline: `−${pctDrop.toFixed(1)}%`,
+          before: `${Math.round(c.v017Ms).toLocaleString('en-US')} ms`,
+          after: `${Math.round(c.v018Ms).toLocaleString('en-US')} ms`,
+        },
+        summary: meta.summary,
+        specPath: `specs/${c.label}`,
+        specLabel: c.label,
+        reproduceCmd: `spock check specs/${c.label} --workers 1 --no-cache`,
+        mode: '1-worker CPU · JIT',
+        bars: [
+          { label: 'Spock 0.18 (1w)', secs: Number((c.v018Ms / 1000).toFixed(3)), ours: true },
+          { label: 'Spock 0.17 (1w)', secs: Number((c.v017Ms / 1000).toFixed(3)) },
+        ],
+      };
+    }),
+];
+
+// 3. Multi-checker finite & mega-state matrix (from 2026-12-10-checkers.json)
+const MATRIX_DEF: {
+  title: string;
+  items: {
+    key: string;
+    slug: string;
+    rubric: string;
+    detail: string;
+    specPath: string;
+    reproduceCmd: string;
+    summary: string;
+    spockSub?: string;
+    warpspecSub?: string;
+    warpspecExcluded?: boolean;
+  }[];
+}[] = [
+  {
+    title: 'Multi-checker finite models (Apple M4 Pro · 12 workers / Metal GPU · 120 s timeout)',
+    items: [
+      {
+        key: 'two_phase_9',
+        slug: 'two-phase-9',
+        rubric: 'TwoPhase',
+        detail: '9 RMs',
+        specPath: 'specs/two_phase.spock',
+        reproduceCmd: 'spock check specs/two_phase.spock --gpu --no-cache',
+        summary: 'Two-Phase Commit with 9 resource managers (10.34M exact states). 364× faster than TLC and 794× faster than Quint.',
+      },
+      {
+        key: 'two_phase_10',
+        slug: 'two-phase-10',
+        rubric: 'TwoPhase',
+        detail: '10 RMs',
+        specPath: 'specs/two_phase.spock',
+        reproduceCmd: 'spock check specs/two_phase.spock --gpu --no-cache',
+        summary: '61.5M exact canonical states checked in 680 ms on Apple M4 Pro Metal GPU while TLC and Quint time out past 2 minutes.',
+      },
+      {
+        key: 'two_phase_11',
+        slug: 'two-phase-11',
+        rubric: 'TwoPhase',
+        detail: '11 RMs',
+        specPath: 'specs/two_phase.spock',
+        reproduceCmd: 'spock check specs/two_phase.spock --gpu --no-cache',
+        summary: '367M exact states explored in 4.06 s with zero lossy fingerprints — 1.40× faster than warpspec; every CPU-only checker times out.',
+      },
+      {
+        key: 'tcommit_14',
+        slug: 'tcommit-14',
+        rubric: 'TCommit',
+        detail: '14 RMs',
+        specPath: 'specs/tcommit.spock',
+        reproduceCmd: 'spock check specs/tcommit.spock --gpu --no-cache',
+        summary: 'Transaction Commit across 14 resource managers (4.80M states) finished in 88 ms — 514× faster than TLC and 3.0× faster than warpspec.',
+      },
+      {
+        key: 'readers_writers_4',
+        slug: 'readers-writers-4',
+        rubric: 'ReadersWriters',
+        detail: '4 actors',
+        specPath: 'specs/readers_writers.spock',
+        reproduceCmd: 'spock check specs/readers_writers.spock --gpu --no-cache',
+        summary: '2.19M exact states in 214 ms — 29.6× faster than TLC and 107× faster than Quint.',
+      },
+      {
+        key: 'ewd426_7',
+        slug: 'ewd426-7',
+        rubric: 'EWD426 TokenRing',
+        detail: '7 nodes',
+        specPath: 'specs/token_ring.spock',
+        reproduceCmd: 'spock check specs/token_ring.spock --no-cache',
+        summary: 'Dijkstra self-stabilizing 7-node token ring (823K states) in 115 ms — 31× faster than warpspec and 15× faster than TLC.',
+      },
+    ],
+  },
+  {
+    title: 'Protocol & mega-state models (up to 562M exact states)',
+    items: [
+      {
+        key: 'bakery_2',
+        slug: 'bakery-2',
+        rubric: 'Bakery',
+        detail: 'two_procs',
+        specPath: 'specs/bakery.spock',
+        reproduceCmd: 'spock check specs/bakery.spock --model two_procs --no-cache',
+        summary: 'Lamport Bakery algorithm (655K states) in 239 ms — 22× faster than TLC and 283× faster than warpspec.',
+      },
+      {
+        key: 'lamport_mutex_3',
+        slug: 'lamport-mutex-3',
+        rubric: 'LamportMutex',
+        detail: 'three_procs',
+        specPath: 'specs/lamport_mutex.spock',
+        reproduceCmd: 'spock check specs/lamport_mutex.spock --model three_procs --gpu --no-cache',
+        summary: '724K exact states in 108 ms — 38× faster than TLC and 4.3× faster than warpspec.',
+      },
+      {
+        key: 'paxos_commit_2',
+        slug: 'paxos-commit-2',
+        rubric: 'PaxosCommit',
+        detail: 'two_rms',
+        specPath: 'specs/paxos_commit.spock',
+        reproduceCmd: 'spock check specs/paxos_commit.spock --model two_rms --gpu --no-cache',
+        summary: '1.32M exact states in 121 ms — 178× faster than TLC and 2.2× faster than warpspec.',
+      },
+      {
+        key: 'cf1s_folklore_4',
+        slug: 'cf1s-folklore-4',
+        rubric: 'CF1S Folklore',
+        detail: 'four_procs · LTL',
+        specPath: 'specs/cf1s_folklore.spock',
+        reproduceCmd: 'spock check specs/cf1s_folklore.spock --model four_procs --no-cache',
+        summary: 'Full safety + LTL liveness verification across 2.06M states in 1.00 s (31× faster than TLC; warpspec skips LTL properties).',
+        warpspecSub: 'safety only',
+        warpspecExcluded: true,
+      },
+      {
+        key: 'boulanger_3',
+        slug: 'boulanger-3',
+        rubric: 'Boulanger',
+        detail: 'three_procs',
+        specPath: 'specs/boulanger.spock',
+        reproduceCmd: 'spock check specs/boulanger.spock --model three_procs --no-cache',
+        summary: '7.87M states checked on CPU in 1.92 s (18× faster than TLC, 15× faster than everystate).',
+        spockSub: 'CPU',
+        warpspecSub: 'GPU',
+      },
+      {
+        key: 'slush_medium',
+        slug: 'slush-medium',
+        rubric: 'Slush',
+        detail: 'medium',
+        specPath: 'specs/slush.spock',
+        reproduceCmd: 'spock check specs/slush.spock --model medium --no-cache',
+        summary: 'Avalanche Slush consensus (9.89M states) on CPU — 18× faster than TLC.',
+        spockSub: 'CPU',
+        warpspecSub: 'GPU',
+      },
+      {
+        key: 'dijkstra_mutex_4',
+        slug: 'dijkstra-mutex-4',
+        rubric: 'DijkstraMutex',
+        detail: 'four',
+        specPath: 'specs/dijkstra_mutex.spock',
+        reproduceCmd: 'spock check specs/dijkstra_mutex.spock --model four --gpu --no-cache',
+        summary: '33.29M exact states in 298 ms on Apple M4 Pro Metal GPU — 296× faster than TLC.',
+      },
+      {
+        key: 'ewd998_4',
+        slug: 'ewd998-4',
+        rubric: 'EWD998',
+        detail: 'N = 4',
+        specPath: 'specs/ewd998.spock',
+        reproduceCmd: 'spock check specs/ewd998.spock --gpu --no-cache',
+        summary: 'Async termination detection (248M exact states) in 1.65 s — 22.9× faster than warpspec and 243× faster than TLC.',
+      },
+      {
+        key: 'key_value_store_k2v2t4',
+        slug: 'kvstore-k2v2t4',
+        rubric: 'KeyValueStore',
+        detail: 'k2v2t4',
+        specPath: 'specs/kvstore.spock',
+        reproduceCmd: 'spock check specs/kvstore.spock --gpu --no-cache',
+        summary: 'Snapshot-isolated KV store (343.6M exact states) in 4.54 s — 1.95× faster than warpspec while every CPU checker times out.',
+      },
+      {
+        key: 'lamport_mutex_4',
+        slug: 'lamport-mutex-4',
+        rubric: 'LamportMutex',
+        detail: 'N = 4, C = 5',
+        specPath: 'specs/lamport_mutex.spock',
+        reproduceCmd: 'spock check specs/lamport_mutex.spock --gpu --no-cache',
+        summary: '561.7M exact states checked in 17.86 s — 4.05× faster than warpspec and 102× faster than TLC (which takes over 30 minutes).',
+      },
+    ],
+  },
+];
+
+const matrixGroups: CheckerMatrixGroup[] = MATRIX_DEF.map((g) => ({
+  title: g.title,
+  rows: g.items.map((item): CheckerMatrixRow => {
+    const raw = checkers.specs[item.key]!;
+    return {
+      slug: item.slug,
+      rubric: item.rubric,
+      detail: item.detail,
+      scale: fmtInt(raw.distinct_states),
+      spock: rawToCell(raw.wall_s.spock, { sub: item.spockSub }),
+      warpspec: rawToCell(raw.wall_s.warpspec, {
+        sub: item.warpspecSub,
+        excludedFromBest: item.warpspecExcluded,
+      }),
+      tlats: rawToCell(raw.wall_s['tla-ts']),
+      everystate: rawToCell(raw.wall_s.everystate),
+      tlc: rawToCell(raw.wall_s.TLC),
+      quint: rawToCell(raw.wall_s.Quint),
+      summary: item.summary,
+      specPath: item.specPath,
+      reproduceCmd: item.reproduceCmd,
+    };
+  }),
+}));
+
+// 4. Unbounded proofs (from proofs.json)
+const proofRows: CheckerMatrixRow[] = proofs.proofs.map((p) => ({
+  slug: p.slug,
+  rubric: p.rubric,
+  detail: p.detail,
+  scale: `${p.vcs} VCs`,
+  spock: ok(p.coldSecs, p.cachedLabel),
+  warpspec: na('n/a'),
+  tlats: na('TLAPM'),
+  everystate: na('n/a'),
+  tlc: na('n/a'),
+  quint: na('n/a'),
+  summary: p.summary,
+  specPath: p.specPath,
+  reproduceCmd: p.reproduceCmd,
+}));
+
+// 5. Numeric & GPU (from numbers.json, v0.17-gpu-numbers.json, lang-modernization.json)
+const reach = langMod.cases.find((c) => c.name === 'reachability_test')!;
+const numericRows: NumericBenchRow[] = [
+  ...numbers.track1.map((t): NumericBenchRow => ({
+    slug: `num-${t.id}`,
+    group: 'Exact Rational BFS — Spock (1w) vs. TLC hand-encoded [num, den] + GCD',
+    name: t.name.replace(/\s*\([^)]*\)$/, ''),
+    detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'Rational',
+    scale: fmtInt(t.distinctStates),
+    spockVal: fmtMs(t.spock1wMs),
+    ...(t.spockMultiMs < t.spock1wMs * 0.9 ? { spockSub: `${fmtMs(t.spockMultiMs)} (12w)` } : {}),
+    baselineVal: fmtMs(t.tlc1wMs),
+    baselineName: 'TLC',
+    speedup: fmtSpeedup(t.speedup1w),
+    summary: `Exact Rational BFS across ${fmtInt(t.distinctStates)} states — ${fmtSpeedup(t.speedup1w)} faster than TLC hand-encoded [num, den] + GCD.`,
+    sourcePath: 'bench/results/numbers.json',
+    reproduceCmd: 'bun bench/numbers/run.ts',
+    bars: [
+      { label: 'Spock (1w)', secs: Number((t.spock1wMs / 1000).toFixed(4)), ours: true },
+      { label: 'TLC (1w)', secs: Number((t.tlc1wMs / 1000).toFixed(4)) },
+    ],
+  })),
+  ...numbers.track2.slice(0, 2).map((t): NumericBenchRow => ({
+    slug: `num-${t.id}`,
+    group: 'Unbounded Inductive Rational (LIRA) Proofs — Spock prove vs. Dafny real',
+    name: t.name.replace(/\s*\([^)]*\)$/, ''),
+    detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'unbounded LIRA',
+    scale: 'inductive',
+    spockVal: fmtMs(t.spockZ3Ms),
+    spockSub: `cvc5: ${fmtMs(t.spockCvc5Ms)}`,
+    baselineVal: fmtMs(t.dafnyMs),
+    baselineName: 'Dafny',
+    speedup: fmtSpeedup(t.speedupVsDafny),
+    summary: `Unbounded inductive proof over exact rationals via Z3/cvc5 real arithmetic — ${fmtSpeedup(t.speedupVsDafny)} faster than Dafny.`,
+    sourcePath: 'bench/results/numbers.json',
+    reproduceCmd: 'bun bench/numbers/run.ts',
+    bars: [
+      { label: 'Spock prove (Z3)', secs: Number((t.spockZ3Ms / 1000).toFixed(4)), ours: true },
+      { label: 'Spock prove (cvc5)', secs: Number((t.spockCvc5Ms / 1000).toFixed(4)), ours: true },
+      { label: 'Dafny (real)', secs: Number((t.dafnyMs / 1000).toFixed(4)) },
+    ],
+  })),
+  ...numbers.track3.map((t): NumericBenchRow => ({
+    slug: `num-${t.id}`,
+    group: 'IEEE-754 f32 Verification — Spock check (1w) vs. CBMC float',
+    name: t.name.replace(/\s*\([^)]*\)$/, ''),
+    detail: t.name.match(/\(([^)]+)\)$/)?.[1] ?? 'f32',
+    scale: t.expectSafe ? 'safe' : 'bug found',
+    spockVal: fmtMs(t.spockCheckMs),
+    ...(t.spockProveZ3Ms ? { spockSub: `prove: ${fmtMs(t.spockProveZ3Ms)}` } : {}),
+    baselineVal: fmtMs(t.cbmcMs),
+    baselineName: 'CBMC',
+    speedup: fmtSpeedup(t.speedupCheckVsCbmc),
+    summary: `Strict IEEE-754 binary32 verification — ${fmtSpeedup(t.speedupCheckVsCbmc)} faster than CBMC float.`,
+    sourcePath: 'bench/results/numbers.json',
+    reproduceCmd: 'bun bench/numbers/run.ts',
+    bars: [
+      { label: 'Spock check (1w)', secs: Number((t.spockCheckMs / 1000).toFixed(4)), ours: true },
+      ...(t.spockProveZ3Ms
+        ? [{ label: 'Spock prove (Z3)', secs: Number((t.spockProveZ3Ms / 1000).toFixed(4)), ours: true }]
+        : []),
+      { label: 'CBMC (float)', secs: Number((t.cbmcMs / 1000).toFixed(4)) },
+    ],
+  })),
+  ...gpuNums.gpuNumeric.map((g, i): NumericBenchRow => ({
+    slug: i === 0 ? 'gpu-rational-3bucket' : 'gpu-f32-grid',
+    group: 'Metal GPU Numeric Search — Spock --gpu vs. CPU (1w)',
+    name: g.label.replace(/\s*\([^)]*\)$/, ''),
+    detail: `${g.label.match(/\(([^)]+)\)$/)?.[1] ?? ''} (${(g.generated / 1e6).toFixed(2)}M gen)`,
+    scale: fmtInt(g.distinct),
+    spockVal: fmtMs(g.metalWallMs),
+    spockSub: `GPU BFS: ${fmtMs(g.metalBfsMs)}`,
+    baselineVal: fmtMs(g.cpu1wMs),
+    baselineName: 'CPU 1w',
+    speedup: fmtSpeedup(g.speedupVs1w),
+    summary: `Exact bit-packed numeric search on Apple Silicon Metal GPU (${fmtInt(g.distinct)} states) — ${fmtSpeedup(g.speedupVs1w)} faster than 1-worker CPU.`,
+    sourcePath: 'bench/results/v0.17-gpu-numbers.json',
+    reproduceCmd: 'spock check --gpu --no-cache',
+    bars: [
+      { label: 'Metal GPU BFS', secs: Number((g.metalBfsMs / 1000).toFixed(4)), ours: true },
+      { label: 'Spock --gpu total', secs: Number((g.metalWallMs / 1000).toFixed(4)), ours: true },
+      { label: 'Spock CPU (1w)', secs: Number((g.cpu1wMs / 1000).toFixed(4)) },
+    ],
+  })),
+  {
+    slug: 'relational-reachable',
+    group: 'Relational Graph Fast Path — built-in bitset .reachable()',
+    name: 'Reachability Test',
+    detail: 'built-in bitset .reachable()',
+    scale: 'relational',
+    spockVal: fmtMs(reach.afterMs),
+    baselineVal: fmtMs(reach.beforeMs),
+    baselineName: 'manual fixpoint',
+    speedup: fmtSpeedup(reach.beforeMs / reach.afterMs),
+    summary: `Built-in bitset transitive reachability replaces hand-written fixpoint loops with a ${fmtSpeedup(reach.beforeMs / reach.afterMs)} speedup.`,
+    sourcePath: 'bench/results/lang-modernization.json',
+    reproduceCmd: 'bun bench/lang/run.ts',
+    bars: [
+      { label: 'Built-in .reachable()', secs: Number((reach.afterMs / 1000).toFixed(4)), ours: true },
+      { label: 'Manual fixpoint', secs: Number((reach.beforeMs / 1000).toFixed(4)) },
+    ],
+  },
+];
+
+const matrix: BenchmarkMatrix = {
+  schema: 1,
+  version: '0.18.0',
+  date: v18.date,
+  machine: arena.machine,
+  heroTabs,
+  arenaRows,
+  matrixGroups,
+  proofRows,
+  numericRows,
+};
+
+const outPath = resolve(RESULTS_DIR, 'matrix.json');
+writeFileSync(outPath, JSON.stringify(matrix, null, 2) + '\n');
+console.log(
+  `Wrote ${outPath} (${heroTabs.length} hero tabs, ${arenaRows.length} arena/v0.18 rows, ${matrixGroups.reduce((s, g) => s + g.rows.length, 0)} matrix rows, ${proofRows.length} proof rows, ${numericRows.length} numeric rows)`,
+);

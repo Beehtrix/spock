@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "bench:matrix": "bun bench/build-matrix.ts",
+    "bench:v18": "bun bench/run-v18.ts",
     "release": "bun scripts/release.ts",
     "test:release": "bun test ./scripts/release/ ./.github/scripts/ ./npm/spock-cli/test/"
   }
