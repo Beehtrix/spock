@@ -205,17 +205,55 @@ fn zero_bytes(buf: &Buffer, bytes: usize) {
     unsafe { ptr::write_bytes(buf.contents().cast::<u8>(), 0, bytes) };
 }
 
+thread_local! {
+    static ACTIVE_METAL_BUDGET: std::cell::Cell<Option<spock_engine::memory::Budget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct MetalBudgetGuard {
+    prev: Option<spock_engine::memory::Budget>,
+}
+
+impl MetalBudgetGuard {
+    fn enter(budget: spock_engine::memory::Budget) -> Self {
+        let prev = ACTIVE_METAL_BUDGET.with(|c| c.replace(Some(budget)));
+        Self { prev }
+    }
+}
+
+impl Drop for MetalBudgetGuard {
+    fn drop(&mut self) {
+        ACTIVE_METAL_BUDGET.with(|c| c.set(self.prev));
+    }
+}
+
+fn check_metal_budget(pending_bytes: u64) -> Result<(), String> {
+    let budget = ACTIVE_METAL_BUDGET
+        .with(|c| c.get())
+        .unwrap_or_else(|| spock_engine::memory::Budget::from_max(None));
+    budget.check(pending_bytes).map_err(|msg| msg.to_owned())
+}
+
 fn try_alloc_uninit(device: &Device, bytes: usize) -> Result<Buffer, String> {
     let len = bytes.max(8) as u64;
+    check_metal_budget(len)?;
+    let rec = device.recommended_max_working_set_size();
+    if rec > 0 {
+        let cur = device.current_allocated_size();
+        // Stay under 85% of Metal's recommended working set so unified-memory Apple Silicon hosts
+        // never wire enough shared GPU buffers to OOM or freeze the OS.
+        let metal_cap = rec.saturating_mul(85) / 100;
+        if cur.saturating_add(len) > metal_cap {
+            return Err(spock_engine::memory::OUT_OF_MEMORY.to_owned());
+        }
+    }
     let max_len = device.max_buffer_length();
     if len > max_len {
-        return Err(format!(
-            "Metal buffer request {len} bytes exceeds device max_buffer_length {max_len}"
-        ));
+        return Err(spock_engine::memory::OUT_OF_MEMORY.to_owned());
     }
     let buf = device.new_buffer(len, MTLResourceOptions::StorageModeShared);
     if buf.contents().is_null() {
-        return Err(format!("Metal buffer allocation of {len} bytes returned null"));
+        return Err(spock_engine::memory::OUT_OF_MEMORY.to_owned());
     }
     Ok(buf)
 }
@@ -545,7 +583,11 @@ pub fn run_metal(
     init_packed: &[Vec<u32>],
     init_generated: u64,
     max_distinct: Option<u64>,
+    max_memory_bytes: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
+    let budget = spock_engine::memory::Budget::from_max(max_memory_bytes);
+    budget.check(0).map_err(|msg| msg.to_owned())?;
+    let _budget_guard = MetalBudgetGuard::enter(budget);
     let device =
         Device::system_default().ok_or_else(|| "no Metal GPU device available".to_owned())?;
     let queue = device.new_command_queue();
@@ -821,6 +863,7 @@ fn run_dense_bitmap(
     let num_bits_u32 = num_bits as u32;
 
     while frontier_len > 0 {
+        check_metal_budget(0)?;
         stats.levels += 1;
 
         // Proactively size frontier_b before dispatching (4 bytes/state, bounded by remaining
@@ -1118,6 +1161,7 @@ fn run_quot32(
     let mut narrow_streak: u32 = 0;
 
     while frontier_len > 0 {
+        check_metal_budget(0)?;
         stats.levels += 1;
 
         // Proactively size frontier_b and seen_table BEFORE the level dispatch.
@@ -1643,6 +1687,7 @@ fn run_inline62(
     let mut lazy_compile_ms: f64 = 0.0;
 
     while frontier_len > 0 {
+        check_metal_budget(0)?;
         stats.levels += 1;
         let num_parts = 1usize << (table_k - part_k);
         let est_gen = ((frontier_len as f64) * avg_fanout).ceil() as usize;
@@ -2285,6 +2330,7 @@ fn run_slab_flat(
     let mut lazy_compile_ms: f64 = 0.0;
 
     while frontier_len > 0 {
+        check_metal_budget(0)?;
         stats.levels += 1;
         // Grow `candidates` lazily as levels widen so medium specs run 1 chunk/level while tiny
         // specs never fault 64 MiB of unused pages.
@@ -2767,6 +2813,7 @@ fn run_slab(
     let rehash_tg = (p_rehash.max_total_threads_per_threadgroup() as usize).clamp(32, 256);
 
     while frontier_len > 0 {
+        check_metal_budget(0)?;
         stats.levels += 1;
 
         // Grow scatter_buf lazily up to MAX_SCATTER_BYTES (1.5 GiB) as levels get fatter.

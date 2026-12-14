@@ -70,23 +70,34 @@ pub fn run_native_gpu(
     init_generated: u64,
     max_distinct: Option<u64>,
 ) -> Result<(PackedOutcome, GpuStats), String> {
+    run_native_gpu_with_memory(prog, init_packed, init_generated, max_distinct, None)
+}
+
+fn run_native_gpu_with_memory(
+    prog: &lower::PackedProgram,
+    init_packed: &[Vec<u32>],
+    init_generated: u64,
+    max_distinct: Option<u64>,
+    max_memory_bytes: Option<u64>,
+) -> Result<(PackedOutcome, GpuStats), String> {
     #[cfg(target_os = "macos")]
     {
-        metal_rt::run_metal(prog, init_packed, init_generated, max_distinct)
+        metal_rt::run_metal(prog, init_packed, init_generated, max_distinct, max_memory_bytes)
     }
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
+        let _ = max_memory_bytes;
         cuda_rt::run_cuda(prog, init_packed, init_generated, max_distinct)
     }
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
-        let _ = (prog, init_packed, init_generated, max_distinct);
+        let _ = (prog, init_packed, init_generated, max_distinct, max_memory_bytes);
         Err("CUDA requires a dynamically linked Linux (glibc) build; install via `cargo install spock-cli`"
             .to_owned())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (prog, init_packed, init_generated, max_distinct);
+        let _ = (prog, init_packed, init_generated, max_distinct, max_memory_bytes);
         Err("no native GPU backend on this platform".to_owned())
     }
 }
@@ -397,8 +408,35 @@ pub fn check_with_options(
                 (out, st)
             }
             Backend::Auto => {
-                match run_native_gpu(&prog, &init_packed, init_generated, options.max_distinct) {
+                match run_native_gpu_with_memory(
+                    &prog,
+                    &init_packed,
+                    init_generated,
+                    options.max_distinct,
+                    options.max_memory_bytes,
+                ) {
                     Ok(res) => res,
+                    Err(reason) if reason == spock_engine::memory::OUT_OF_MEMORY => {
+                        return Ok(GpuCheckResult::Checked {
+                            report: Report {
+                                outcome: Outcome::Error {
+                                    message: reason,
+                                    span: None,
+                                    trace: Vec::new(),
+                                },
+                                witnesses: Vec::new(),
+                                distinct: init_packed.len() as u64,
+                                generated: init_generated,
+                                depth: 0,
+                                elapsed: t_total.elapsed(),
+                                unchecked: Vec::new(),
+                                distinct_by_depth: Vec::new(),
+                            },
+                            stats: GpuStats::default(),
+                            int_bits,
+                            replayed_on_cpu: false,
+                        });
+                    }
                     Err(reason) => {
                         return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
                             "GPU execution failed: {reason}"
@@ -414,8 +452,30 @@ pub fn check_with_options(
                         &init_packed,
                         init_generated,
                         options.max_distinct,
+                        options.max_memory_bytes,
                     ) {
                         Ok(res) => res,
+                        Err(reason) if reason == spock_engine::memory::OUT_OF_MEMORY => {
+                            return Ok(GpuCheckResult::Checked {
+                                report: Report {
+                                    outcome: Outcome::Error {
+                                        message: reason,
+                                        span: None,
+                                        trace: Vec::new(),
+                                    },
+                                    witnesses: Vec::new(),
+                                    distinct: init_packed.len() as u64,
+                                    generated: init_generated,
+                                    depth: 0,
+                                    elapsed: t_total.elapsed(),
+                                    unchecked: Vec::new(),
+                                    distinct_by_depth: Vec::new(),
+                                },
+                                stats: GpuStats::default(),
+                                int_bits,
+                                replayed_on_cpu: false,
+                            });
+                        }
                         Err(reason) => {
                             return Ok(GpuCheckResult::Ineligible(Ineligible::new(format!(
                                 "Metal execution failed: {reason}"

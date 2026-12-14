@@ -274,6 +274,9 @@ pub struct MeshOptions {
     pub dead_after: Duration,
     /// Optional capability override (useful in unit/integration tests).
     pub capabilities_override: Option<NodeCapabilities>,
+    /// Optional per-check physical memory ceiling (bytes); host available-RAM reserve is always
+    /// enforced even when `None`.
+    pub max_memory_bytes: Option<u64>,
 }
 
 impl MeshOptions {
@@ -297,6 +300,7 @@ impl MeshOptions {
             suspect_after: Duration::from_secs(15),
             dead_after: Duration::from_secs(45),
             capabilities_override: None,
+            max_memory_bytes: spock_engine::memory::env_max_memory(),
         }
     }
 }
@@ -1942,11 +1946,18 @@ fn run_spock_subprocess(
     args: &[String],
     timeout: Duration,
 ) -> Result<(i32, String, String), String> {
+    let mem_budget = spock_engine::memory::Budget::from_max(state.opts.max_memory_bytes);
+    if mem_budget.check_host_available().is_err() {
+        return Ok((150, String::new(), spock_engine::memory::OUT_OF_MEMORY.to_owned()));
+    }
     let mut cmd = Command::new(&state.opts.spock_bin);
     cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(max_mem) = mem_budget.max_bytes {
+        cmd.env("SPOCK_MAX_MEMORY", max_mem.to_string());
+    }
 
     #[cfg(unix)]
     {
@@ -1986,11 +1997,20 @@ fn run_spock_subprocess(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut oom_killed = false;
+    let mut poll_ticks: u32 = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    kill_process_group(pid);
+                    let _ = child.wait();
+                    break None;
+                }
+                poll_ticks = poll_ticks.wrapping_add(1);
+                if poll_ticks.is_multiple_of(10) && mem_budget.check_host_available().is_err() {
+                    oom_killed = true;
                     kill_process_group(pid);
                     let _ = child.wait();
                     break None;
@@ -2009,6 +2029,13 @@ fn run_spock_subprocess(
     let mut stderr = err_handle.join().unwrap_or_default();
     let exit_code = match status {
         Some(st) => st.code().unwrap_or(1),
+        None if oom_killed => {
+            if !stderr.ends_with('\n') && !stderr.is_empty() {
+                stderr.push('\n');
+            }
+            stderr.push_str(spock_engine::memory::OUT_OF_MEMORY);
+            150
+        }
         None => {
             if !stderr.ends_with('\n') && !stderr.is_empty() {
                 stderr.push('\n');

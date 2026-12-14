@@ -154,8 +154,8 @@ pub fn check(program: &Program, options: &Options, cache: Option<&Cache>) -> Che
     }
     drop(store);
     let report = spock_engine::check(program, options);
-    // A failure of the engine is a bug in spock, not an answer about the model.
-    if report.outcome.is_engine_failure() {
+    // An engine failure or host memory stop is not an answer about the model.
+    if report.outcome.is_engine_failure() || report.outcome.is_out_of_memory() {
         return Checked { report, source: Source::Checked };
     }
     let kept = Kept { report, when: SystemTime::now() };

@@ -56,6 +56,10 @@ enum DaemonCmd {
         /// Initial paths to watch and pre-warm.
         #[arg(long = "watch", value_name = "PATH")]
         watch: Vec<PathBuf>,
+        /// Maximum physical memory allowed before stopping checks with "Out of available memory"
+        /// (e.g. `16G`, `4096M`, `75%`).
+        #[arg(long, value_name = "SIZE")]
+        max_memory: Option<String>,
     },
 }
 
@@ -227,7 +231,17 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        DaemonCmd::Serve { stdio, no_mesh, idle_secs, watch } => {
+        DaemonCmd::Serve { stdio, no_mesh, idle_secs, watch, max_memory } => {
+            let max_memory_bytes = match max_memory.as_deref() {
+                Some(raw) => match spock_engine::memory::parse_size(raw) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        eprintln!("spock daemon serve: invalid --max-memory: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let env_disabled = matches!(
                 std::env::var("SPOCK_NO_MESH").ok().as_deref(),
                 Some("1" | "true" | "TRUE" | "yes" | "YES")
@@ -245,6 +259,9 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                     mopts.slots = s.max(1);
                 }
                 mopts.tags = cfg.tags;
+                if max_memory_bytes.is_some() {
+                    mopts.max_memory_bytes = max_memory_bytes;
+                }
                 match mesh::spawn_mesh_server(mopts) {
                     Ok(h) => Some(h),
                     Err(err) => {
@@ -255,7 +272,12 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             } else {
                 None
             };
-            let opts = ServeOptions { socket, idle_timeout_secs: idle_secs, initial_watch: watch };
+            let opts = ServeOptions {
+                socket,
+                idle_timeout_secs: idle_secs,
+                initial_watch: watch,
+                max_memory_bytes,
+            };
             let res = if stdio { server::serve_stdio(opts) } else { server::serve_unix(opts) };
             match res {
                 Ok(()) => ExitCode::SUCCESS,

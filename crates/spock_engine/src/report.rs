@@ -23,6 +23,9 @@ pub struct Options {
     pub progress: bool,
     /// Stop with an error once this many distinct states are found.
     pub max_distinct: Option<u64>,
+    /// Stop cleanly with `"Out of available memory"` if this process's physical footprint
+    /// exceeds this many bytes (in addition to the automatic host available-RAM safety floor).
+    pub max_memory_bytes: Option<u64>,
     /// Cone-of-influence dead-field projection for safety + deadlock models.
     /// Reduces distinct states while preserving exact safety/deadlock verdicts and replaying
     /// genuine concrete counterexamples on violation.
@@ -34,7 +37,14 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        Self { workers, progress: false, max_distinct: None, coi: true, por: true }
+        Self {
+            workers,
+            progress: false,
+            max_distinct: None,
+            max_memory_bytes: None,
+            coi: true,
+            por: true,
+        }
     }
 }
 
@@ -211,6 +221,12 @@ impl Outcome {
     /// Whether the engine failed: a bug in spock, not an answer about the model.
     pub fn is_engine_failure(&self) -> bool {
         matches!(self, Outcome::Error { message, .. } if message.starts_with(ENGINE_FAILED))
+    }
+
+    /// Whether the check stopped due to host or configured memory limits (never cached as a
+    /// model answer).
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Outcome::Error { message, .. } if message == crate::memory::OUT_OF_MEMORY)
     }
 
     pub fn trace(&self) -> &[State] {

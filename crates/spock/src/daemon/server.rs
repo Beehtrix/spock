@@ -58,6 +58,7 @@ pub struct ServeOptions {
     pub socket: PathBuf,
     pub idle_timeout_secs: u64,
     pub initial_watch: Vec<PathBuf>,
+    pub max_memory_bytes: Option<u64>,
 }
 
 enum EngineMsg {
@@ -102,6 +103,7 @@ struct LiveSession {
 
 struct EngineState {
     socket: PathBuf,
+    max_memory_bytes: Option<u64>,
     started_at: Instant,
     last_activity: Instant,
     requests_served: u64,
@@ -190,8 +192,17 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
     listener.set_nonblocking(true).map_err(|e| format!("set_nonblocking: {e}"))?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (tx, engine_handle) =
-        spawn_engine(opts.socket.clone(), opts.initial_watch, Arc::clone(&shutdown));
+    let watchdog = spock_engine::memory::spawn_watchdog(
+        spock_engine::memory::Budget::from_max(opts.max_memory_bytes),
+        Duration::from_millis(150),
+        Arc::clone(&shutdown),
+    );
+    let (tx, engine_handle) = spawn_engine(
+        opts.socket.clone(),
+        opts.initial_watch,
+        opts.max_memory_bytes,
+        Arc::clone(&shutdown),
+    );
     let io = Arc::new(build_rpc_handler(tx.clone(), Arc::clone(&shutdown)));
 
     let idle_limit =
@@ -223,8 +234,12 @@ pub fn serve_unix(opts: ServeOptions) -> Result<(), String> {
         }
     }
 
+    shutdown.store(true, Ordering::SeqCst);
     drop(tx);
     let _ = engine_handle.join();
+    if let Some(h) = watchdog {
+        let _ = h.join();
+    }
     let _ = fs::remove_file(&opts.socket);
     Ok(())
 }
@@ -237,7 +252,17 @@ pub fn serve_unix(_opts: ServeOptions) -> Result<(), String> {
 /// Serves JSON-RPC 2.0 line-by-line over stdin/stdout (works on all platforms).
 pub fn serve_stdio(opts: ServeOptions) -> Result<(), String> {
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (tx, engine_handle) = spawn_engine(opts.socket, opts.initial_watch, Arc::clone(&shutdown));
+    let _watchdog = spock_engine::memory::spawn_watchdog(
+        spock_engine::memory::Budget::from_max(opts.max_memory_bytes),
+        Duration::from_millis(150),
+        Arc::clone(&shutdown),
+    );
+    let (tx, engine_handle) = spawn_engine(
+        opts.socket,
+        opts.initial_watch,
+        opts.max_memory_bytes,
+        Arc::clone(&shutdown),
+    );
     let io = build_rpc_handler(tx.clone(), Arc::clone(&shutdown));
 
     let stdin = io::stdin();
@@ -333,6 +358,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: u64) -> Result<Optio
 fn spawn_engine(
     socket: PathBuf,
     initial_watch: Vec<PathBuf>,
+    max_memory_bytes: Option<u64>,
     shutdown: Arc<AtomicBool>,
 ) -> (mpsc::Sender<EngineMsg>, thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<EngineMsg>();
@@ -356,6 +382,7 @@ fn spawn_engine(
 
             let mut state = EngineState {
                 socket,
+                max_memory_bytes,
                 started_at: Instant::now(),
                 last_activity: Instant::now(),
                 requests_served: 0,
@@ -484,6 +511,8 @@ impl EngineState {
             })
             .collect();
         cached_models.sort_by(|a, b| a.spec.cmp(&b.spec).then(a.model.cmp(&b.model)));
+        let mem = spock_engine::memory::Snapshot::current();
+        let budget = spock_engine::memory::Budget::from_max(self.max_memory_bytes);
         StatusInfo {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             pid: std::process::id(),
@@ -495,6 +524,9 @@ impl EngineState {
             cached_models,
             active_sessions: self.sessions.len(),
             recent_violations: self.violations.iter().cloned().collect(),
+            memory_rss_bytes: mem.map(|s| s.process_bytes),
+            memory_available_bytes: mem.map(|s| s.available_bytes),
+            memory_limit_bytes: budget.max_bytes,
         }
     }
 
@@ -680,17 +712,43 @@ impl EngineState {
             }
             None => None,
         };
+        let effective_max_mem = p.max_memory_bytes.or(self.max_memory_bytes);
+        let budget = spock_engine::memory::Budget::from_max(effective_max_mem);
+        spock_engine::memory::reset_oom();
+        if budget.check(0).is_err() {
+            // Reclaim warm JIT cache entries under memory pressure before refusing.
+            self.cache.clear();
+            if budget.check(0).is_err() {
+                return Ok(CheckResult {
+                    spec: spec_path.display().to_string(),
+                    model: p.model.clone().unwrap_or_default(),
+                    status: format!("error:{}", spock_engine::memory::OUT_OF_MEMORY),
+                    passed: false,
+                    distinct_states: 0,
+                    generated_states: 0,
+                    depth: 0,
+                    elapsed_ms: 0.0,
+                    report: Some(format!("error: {}\n", spock_engine::memory::OUT_OF_MEMORY)),
+                });
+            }
+        }
         let (source, program) = load_program(&spec_path, p.model.as_deref(), root_path.as_deref())?;
         let mut opts = spock_engine::Options::default();
         if let Some(max) = p.max_states {
             opts.max_distinct = Some(max);
         }
+        opts.max_memory_bytes = effective_max_mem;
         if p.exact {
             opts.coi = false;
             opts.por = false;
         }
         let started = Instant::now();
         let checked = spock_check::check(&program, &opts, None);
+        if checked.report.outcome.is_out_of_memory() {
+            // Drop warm cache entries to release RAM back to the host after an OOM stop.
+            self.cache.clear();
+            spock_engine::memory::reset_oom();
+        }
         let report = checked.report;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let (status, passed) = match &report.outcome {

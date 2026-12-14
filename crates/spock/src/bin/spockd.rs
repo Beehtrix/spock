@@ -63,6 +63,11 @@ struct Args {
     /// Seed peer URL(s) to gossip-join on startup (repeatable).
     #[arg(long = "join", value_name = "URL")]
     join: Vec<String>,
+
+    /// Maximum physical memory allowed before stopping active checks with "Out of available memory"
+    /// (e.g. `16G`, `4096M`, `75%`; host safety reserve is always enforced).
+    #[arg(long, value_name = "SIZE")]
+    max_memory: Option<String>,
 }
 
 fn mesh_disabled_by_env() -> bool {
@@ -74,6 +79,16 @@ fn mesh_disabled_by_env() -> bool {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    let max_memory_bytes = match args.max_memory.as_deref() {
+        Some(raw) => match spock_engine::memory::parse_size(raw) {
+            Ok(bytes) => Some(bytes),
+            Err(err) => {
+                eprintln!("spockd: invalid --max-memory: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let explicit_mesh_flags = args.listen.is_some()
         || args.advertise.is_some()
         || args.token.is_some()
@@ -123,6 +138,9 @@ fn main() -> ExitCode {
         }
         mopts.tags = tags;
         mopts.initial_peers = args.join.clone();
+        if max_memory_bytes.is_some() {
+            mopts.max_memory_bytes = max_memory_bytes;
+        }
 
         match mesh::spawn_mesh_server(mopts) {
             Ok(handle) => {
@@ -158,6 +176,7 @@ fn main() -> ExitCode {
         socket,
         idle_timeout_secs: args.idle_secs,
         initial_watch: args.watch,
+        max_memory_bytes,
     };
     let res = if args.stdio { server::serve_stdio(opts) } else { server::serve_unix(opts) };
     match res {

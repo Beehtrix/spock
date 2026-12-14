@@ -23,6 +23,12 @@ pub struct StatusInfo {
     pub cached_models: Vec<CachedModelInfo>,
     pub active_sessions: usize,
     pub recent_violations: Vec<ViolationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +72,8 @@ pub struct CheckParams {
     pub exact: bool,
     #[serde(default)]
     pub max_states: Option<u64>,
+    #[serde(default)]
+    pub max_memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

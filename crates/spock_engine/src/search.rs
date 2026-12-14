@@ -197,6 +197,10 @@ struct Shared<'a> {
     found: Mutex<Vec<Found>>,
     grow: Grow,
     done: AtomicBool,
+    /// Memory budget enforced before table growths and periodically during search.
+    budget: crate::memory::Budget,
+    /// Set if any worker or table growth tripped the memory budget.
+    oom: AtomicBool,
     /// Whether to record the steps explored, for the liveness check (RFD0006).
     record: bool,
     /// Where a seen-set entry's key starts, in `u32`s: 0 when the key is the state.
@@ -213,17 +217,38 @@ impl<'s> Shared<'s> {
         self.seen.len() * 2 > self.seen.capacity() || self.store.len() * 2 > self.store.capacity()
     }
 
+    /// Checks the memory budget (and the process-wide OOM latch), latching `self.oom` on failure.
+    #[inline]
+    fn check_memory(&self, pending_bytes: u64) -> bool {
+        if self.oom.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.budget.check(pending_bytes).is_err() {
+            self.oom.store(true, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
     /// # Safety
     ///
     /// No other thread may use the tables until it returns.
     unsafe fn grow_tables(&self) {
         // Every worker waits meanwhile, so the rehashing goes on as many threads.
         while self.seen.len() * 2 > self.seen.capacity() {
+            let next_bytes = (self.seen.capacity() as u64).saturating_mul(16);
+            if !self.check_memory(next_bytes) {
+                return;
+            }
             // SAFETY: the caller guarantees no one else uses the tables.
             unsafe { self.seen.grow(self.workers) };
         }
         while self.store.len() * 2 > self.store.capacity() {
             let log2 = self.store.capacity().trailing_zeros() + 1;
+            let next_bytes = (1u64 << log2).saturating_mul(8);
+            if !self.check_memory(next_bytes) {
+                return;
+            }
             // SAFETY: as above.
             unsafe { self.store.grow(log2, self.workers) };
         }
@@ -1087,6 +1112,8 @@ fn seed_here<R: Send>(
             cv: Condvar::new(),
         },
         done: AtomicBool::new(false),
+        budget: crate::memory::Budget::from_max(options.max_memory_bytes),
+        oom: AtomicBool::new(false),
         record: false,
         key_at,
     };
@@ -1295,6 +1322,8 @@ fn run(
             cv: Condvar::new(),
         },
         done: AtomicBool::new(false),
+        budget: crate::memory::Budget::from_max(options.max_memory_bytes),
+        oom: AtomicBool::new(false),
         record: !live.properties.is_empty() || !branch.formulas.is_empty() || past.plan.is_some(),
         key_at,
     };
@@ -1437,12 +1466,32 @@ impl Search<'_, '_> {
                 0,
             ));
         }
+        if !shared.check_memory(0) {
+            return Some((
+                Outcome::Error {
+                    message: crate::memory::OUT_OF_MEMORY.to_owned(),
+                    span: None,
+                    trace: Vec::new(),
+                },
+                0,
+            ));
+        }
         shared.run_task(Task::Init, self.crew.as_mut());
         if shared.needs_growth() {
             // SAFETY: the workers wait at the start barrier.
             unsafe { shared.grow_tables() };
         }
         shared.grow.requested.store(false, Ordering::Release);
+        if !shared.check_memory(0) {
+            return Some((
+                Outcome::Error {
+                    message: crate::memory::OUT_OF_MEMORY.to_owned(),
+                    span: None,
+                    trace: Vec::new(),
+                },
+                0,
+            ));
+        }
         let mut found = std::mem::take(&mut *shared.found.lock().expect("found"));
         self.keep(&mut found, None);
         let seen = shared.seen;
@@ -1610,6 +1659,16 @@ impl Search<'_, '_> {
                 unsafe { shared.grow_tables() };
             }
             shared.grow.requested.store(false, Ordering::Release);
+            if !shared.check_memory(0) {
+                return (
+                    Outcome::Error {
+                        message: crate::memory::OUT_OF_MEMORY.to_owned(),
+                        span: None,
+                        trace: Vec::new(),
+                    },
+                    depth,
+                );
+            }
             self.keep(&mut found, Some(&level.frontier));
             if let Some((outcome, deeper)) = self.problem(&level, &found) {
                 return (outcome, depth + u32::from(deeper));
@@ -2762,12 +2821,27 @@ fn expand_level<'s>(
     let batch = &mut Batch::new(compiled.entry_words());
     let mut por_succs: Vec<Vec<Word>> = Vec::new();
     let claim = (n / (shared.workers * 8)).clamp(1, CLAIM);
+    let mut claims_done = 0u32;
     loop {
+        if shared.oom.load(Ordering::Acquire) || crate::memory::is_oom_tripped() {
+            shared.oom.store(true, Ordering::Release);
+            level.cut.store(0, Ordering::Release);
+            return;
+        }
+        if (claims_done & 0x3f) == 0 && !shared.check_memory(0) {
+            level.cut.store(0, Ordering::Release);
+            return;
+        }
+        claims_done = claims_done.wrapping_add(1);
         if shared.needs_growth() {
             shared.grow.requested.store(true, Ordering::Release);
         }
         if shared.grow.requested.load(Ordering::Acquire) {
             shared.park();
+            if shared.oom.load(Ordering::Acquire) {
+                level.cut.store(0, Ordering::Release);
+                return;
+            }
         }
         let start = level.claim.fetch_add(claim, Ordering::Relaxed);
         if start >= n || start > level.cut.load(Ordering::Relaxed) {
@@ -2868,6 +2942,10 @@ fn expand_level<'s>(
                             }
                             if shared.grow.requested.load(Ordering::Acquire) {
                                 shared.park();
+                            }
+                            if !shared.check_memory(0) {
+                                level.cut.store(0, Ordering::Release);
+                                return Ok(false);
                             }
                         }
                     }

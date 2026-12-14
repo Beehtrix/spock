@@ -33,7 +33,14 @@ use super::{
 pub(crate) enum Engine {
     /// Explicit-state search; a model that leaves types or constants unbound is proved
     /// instead, when it has anything to prove.
-    Explicit { gpu: bool, max_distinct: Option<u64>, coi: bool, por: bool, proof: ProofSettings },
+    Explicit {
+        gpu: bool,
+        max_distinct: Option<u64>,
+        max_memory_bytes: Option<u64>,
+        coi: bool,
+        por: bool,
+        proof: ProofSettings,
+    },
     /// Bounded symbolic search.
     Symbolic(SymbolicSettings),
     /// An inductive proof of every model.
@@ -248,11 +255,12 @@ fn run_case(
                 Err(problem) => CaseRun::not_run(problem, NotRunCause::Source),
             }
         }
-        Engine::Explicit { gpu, max_distinct, coi, por, .. } => {
+        Engine::Explicit { gpu, max_distinct, max_memory_bytes, coi, por, .. } => {
             let options = Options {
                 workers: workers.get(),
                 progress: config.engine_progress,
                 max_distinct: *max_distinct,
+                max_memory_bytes: *max_memory_bytes,
                 coi: *coi,
                 por: *por,
             };
@@ -312,18 +320,20 @@ fn check_on_gpu(
     let label = gpu_label();
     match spock_gpu::check(program, options, spock_gpu::Backend::Auto) {
         Ok(spock_gpu::GpuCheckResult::Checked { report, stats, int_bits, replayed_on_cpu }) => {
-            let words = if stats.state_words == 1 { "word" } else { "words" };
-            notes.push(if replayed_on_cpu {
-                format!(
-                    "spock: checked on {label} ({} {words}, {int_bits}b ints; replayed on CPU)",
-                    stats.state_words
-                )
-            } else {
-                format!(
-                    "spock: checked on {label} ({} {words}, {int_bits}b ints, jit {:.1} ms, bfs {:.1} ms)",
-                    stats.state_words, stats.compile_ms, stats.bfs_ms
-                )
-            });
+            if !report.outcome.is_out_of_memory() {
+                let words = if stats.state_words == 1 { "word" } else { "words" };
+                notes.push(if replayed_on_cpu {
+                    format!(
+                        "spock: checked on {label} ({} {words}, {int_bits}b ints; replayed on CPU)",
+                        stats.state_words
+                    )
+                } else {
+                    format!(
+                        "spock: checked on {label} ({} {words}, {int_bits}b ints, jit {:.1} ms, bfs {:.1} ms)",
+                        stats.state_words, stats.compile_ms, stats.bfs_ms
+                    )
+                });
+            }
             Some(report)
         }
         Ok(spock_gpu::GpuCheckResult::Ineligible(why)) => {

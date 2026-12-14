@@ -369,6 +369,7 @@ impl SpockMcpServer {
                 root,
                 exact: args.exact,
                 max_states: args.max_states,
+                max_memory_bytes: None,
             },
         )?;
         serde_json::to_string_pretty(&res).map_err(|e| e.to_string())

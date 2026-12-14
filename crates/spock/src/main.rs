@@ -122,6 +122,10 @@ struct CheckArgs {
     /// Stop with an error once N distinct states are found.
     #[arg(long, value_name = "N")]
     max_distinct: Option<u64>,
+    /// Stop cleanly with "Out of available memory" if memory exceeds SIZE (e.g. `16G`, `4096M`,
+    /// `75%`; host available-RAM safety reserve is always enforced).
+    #[arg(long, value_name = "SIZE")]
+    max_memory: Option<String>,
     /// Print the selected models' IR instead of checking them.
     #[arg(long, conflicts_with_all = ["json", "quiet"])]
     ir: bool,
@@ -293,6 +297,20 @@ fn check(args: CheckArgs) -> ExitCode {
             return ExitCode::from(SPEC_ERROR);
         }
     }
+    let max_memory_bytes = match args.max_memory.as_deref() {
+        Some(raw) => match spock_engine::memory::parse_size(raw) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                if args.suite.json {
+                    eprintln!("{}", json_stderr_error(&error));
+                } else {
+                    eprintln!("error: invalid --max-memory: {error}");
+                }
+                return ExitCode::from(SPEC_ERROR);
+            }
+        },
+        None => None,
+    };
     let engine = if args.symbolic {
         suite::run::Engine::Symbolic(suite::run::SymbolicSettings {
             solver: args.solver.into(),
@@ -304,6 +322,7 @@ fn check(args: CheckArgs) -> ExitCode {
         suite::run::Engine::Explicit {
             gpu: defaults.gpu(args.gpu, args.no_gpu, args.symbolic),
             max_distinct: args.max_distinct.or(defaults.max_distinct),
+            max_memory_bytes,
             coi: !args.no_coi && !args.exact,
             por: !args.no_por && !args.exact,
             proof: suite::run::ProofSettings::default(),
