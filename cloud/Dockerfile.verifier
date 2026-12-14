@@ -10,19 +10,23 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
-      gcc \
-      libc6-dev \
-      pkg-config \
       git \
       patch \
       python3 \
       python3-pytest \
       ruby \
-      golang-go \
  && if [ -f /usr/local/share/ca-certificates/.docker-build-ca.crt ]; then \
       mv /usr/local/share/ca-certificates/.docker-build-ca.crt /usr/local/share/ca-certificates/extra-build-ca.crt && \
       update-ca-certificates; \
     fi \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      gcc \
+      libc6-dev \
+      pkg-config \
+      golang-go \
  && rm -rf /var/lib/apt/lists/*
 
 # Install modern stable Rust toolchain via rustup (replaces Debian bookworm's rustc 1.63).
