@@ -1025,6 +1025,71 @@ describe("audit Round 2: DO coordinator, process-group kill, runtime_cmds, tar s
     const stuckAfter = await storage.getJob("coord-job-stuck");
     assert.equal(stuckAfter?.status, "error");
     assert.ok(stuckAfter?.summary?.includes("watchdog"));
+
+    // Passing 4-shard run must persist cleanly to KeystoneDB (no `undefined` keys in output!).
+    const passId = "coord-job-pass-4";
+    await storage.createJob({
+      id: passId,
+      kind: "test",
+      spec: "spec/ewc.spock",
+      testName: "ewc_dst",
+      user: "leo@example.com",
+      shardsRequested: 4,
+    });
+    const passCore = new JobCoordinatorCore({
+      storage,
+      publish: (ev) => events.push(ev),
+      alarmStorage,
+      dispatchShard: async (_runnerName, shardReq) =>
+        new Response(
+          JSON.stringify({
+            runner_id: `runner-${shardReq.seed_start}`,
+            elapsed_ms: 120,
+            result: {
+              spec: shardReq.spec,
+              name: shardReq.test_name,
+              passed: true,
+              expected: "ok",
+              actual: "ok",
+              seeds_run: shardReq.seed_end - shardReq.seed_start,
+              failed_seed: null,
+              seconds: 0.12,
+              seeds_per_sec: 416.6,
+              actions_covered: 3,
+              actions_total: 3,
+              fields_covered: 2,
+              fields_total: 2,
+              missing_actions: [],
+              missing_fields: [],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    });
+    const passOutcome = await passCore.run({
+      jobId: passId,
+      body: {
+        files: [{ path: "spec/ewc.spock", hash: "a".repeat(64) }],
+        spec: "spec/ewc.spock",
+        test_name: "ewc_dst",
+        seeds: 200,
+      },
+      shards: [
+        { index: 0, seed_start: 0, seed_end: 50 },
+        { index: 1, seed_start: 50, seed_end: 100 },
+        { index: 2, seed_start: 100, seed_end: 150 },
+        { index: 3, seed_start: 150, seed_end: 200 },
+      ],
+      effectiveInstanceType: "standard-1",
+      poolTag: "",
+      shardTimeoutMs: 10_000,
+      stopOnFail: true,
+    });
+    assert.equal(passOutcome.ok, true);
+    const passAfter = await storage.getJob(passId);
+    assert.equal(passAfter?.status, "passed");
+    assert.equal(passAfter?.shardsCompleted, 4);
+    assert.ok(passAfter?.output, "passing sharded job must persist output");
   });
 
   it("sweeps expired R2 artifacts while preserving fresh objects", async () => {

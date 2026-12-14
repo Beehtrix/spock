@@ -347,8 +347,8 @@ export function aggregateTestShards(
       fields_total: fieldsTotal,
       missing_actions: missingActions,
       missing_fields: missingFields,
-      replay,
-      detail: passed ? undefined : winner.detail,
+      ...(replay !== undefined ? { replay } : {}),
+      ...(!passed && winner.detail !== undefined ? { detail: winner.detail } : {}),
     };
 
     return {
@@ -413,8 +413,7 @@ export function aggregateTestShards(
     fields_total: fieldsTotal,
     missing_actions: missingActions,
     missing_fields: missingFields,
-    replay: undefined,
-    detail,
+    ...(detail !== undefined ? { detail } : {}),
   };
 
   return {

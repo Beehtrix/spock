@@ -291,6 +291,29 @@ function asRecord(val: JsonValue | undefined): Record<string, JsonValue> | null 
   return val as Record<string, JsonValue>;
 }
 
+/**
+ * Recursively strip `undefined` object properties and coerce non-finite numbers to `null`
+ * so values always satisfy KeystoneDB's strict canonical JSON encoder (`@keystonedb/shared`).
+ */
+export function sanitizeKeystoneJson(value: unknown): JsonValue {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeKeystoneJson(item));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, JsonValue> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = sanitizeKeystoneJson(v);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
 export class SpockStorage {
   private readonly artifacts: KeystoneTableLike;
   private readonly jobs: KeystoneTableLike;
@@ -571,7 +594,7 @@ export class SpockStorage {
       summary: outcome.summary,
       ...(outcome.output !== undefined ? { output: outcome.output } : {}),
     };
-    const json = next as unknown as JsonValue;
+    const json = sanitizeKeystoneJson(next);
     await Promise.all([
       this.jobs.rm(["active", jobId]),
       this.jobs.put(["job", wrap.inv, jobId], json),

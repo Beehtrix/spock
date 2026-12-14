@@ -244,6 +244,22 @@ export class JobCoordinatorCore {
       });
       if (finished) this.deps.publish({ type: "job:finished", job: finished });
       return { ok: true, status: 200, payload: fullPayload };
+    } catch (err) {
+      const wallMs = Date.now() - started;
+      const msg = `coordinator failed: ${err instanceof Error ? err.message : String(err)}`;
+      await this.log(jobId, "error", "coordinator", msg).catch(() => undefined);
+      const finished = await this.deps.storage
+        .finishJob(jobId, {
+          status: "error",
+          shardsCompleted: completed.length,
+          wallMs,
+          runnerIds: completed.map((s) => s.runner_id),
+          summary: msg.slice(0, 500),
+          output: { error: msg } as unknown as JsonValue,
+        })
+        .catch(() => null);
+      if (finished) this.deps.publish({ type: "job:finished", job: finished });
+      return { ok: false, status: 500, payload: { error: msg, job_id: jobId } };
     } finally {
       await this.deps.alarmStorage.deleteAlarm().catch(() => undefined);
       await this.deps.alarmStorage.delete("job").catch(() => undefined);
