@@ -349,10 +349,10 @@ function makeSanitizedEnv(jobDir, vendorDir, phase = "base") {
     PYTHONDONTWRITEBYTECODE: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_NOSYSTEM: "1",
-    GIT_AUTHOR_NAME: "Spock Verifier",
-    GIT_AUTHOR_EMAIL: "verifier@spock.invalid",
-    GIT_COMMITTER_NAME: "Spock Verifier",
-    GIT_COMMITTER_EMAIL: "verifier@spock.invalid",
+    GIT_AUTHOR_NAME: "Spock",
+    GIT_AUTHOR_EMAIL: "spock@spocklang.dev",
+    GIT_COMMITTER_NAME: "Spock",
+    GIT_COMMITTER_EMAIL: "spock@spocklang.dev",
     GIT_AUTHOR_DATE: "1700000000 +0000",
     GIT_COMMITTER_DATE: "1700000000 +0000",
   };
@@ -553,8 +553,8 @@ async function handleVerify(req, signal) {
     // 1. Clean base commit at base_sha (no untrusted .git/hooks)
     for (const args of [
       ["init", "-b", "main"],
-      ["config", "user.name", "Spock Verifier"],
-      ["config", "user.email", "verifier@spock.invalid"],
+      ["config", "user.name", "Spock"],
+      ["config", "user.email", "spock@spocklang.dev"],
       ["add", "-A"],
       ["commit", "--allow-empty", "-m", `base (${String(base_sha).slice(0, 40)})`],
     ]) {
