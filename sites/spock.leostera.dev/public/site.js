@@ -616,3 +616,58 @@ for (const stage of document.querySelectorAll('[data-code-stage]')) {
     scheduleNextGesture();
   }
 })();
+
+// Expandable rows + URL sync for the AlloyKit-style Unified Benchmark Matrix (/benchmarks).
+(function initBenchmarkMatrix() {
+  const shell = document.querySelector('[data-umatrix]');
+  if (!shell) return;
+
+  const rows = [...shell.querySelectorAll('tr.umatrix-row[data-bench-slug]')];
+  const toggle = (row) => {
+    const slug = row.dataset.benchSlug;
+    const detailId = row.getAttribute('aria-controls');
+    const detail = detailId ? document.getElementById(detailId) : null;
+    if (!detail) return;
+    const opening = detail.hidden;
+
+    // Collapse any other open drawer inside the same table.
+    const tbody = row.closest('tbody');
+    if (tbody) {
+      for (const other of tbody.querySelectorAll('tr.umatrix-row.is-open')) {
+        if (other === row) continue;
+        other.classList.remove('is-open');
+        other.setAttribute('aria-expanded', 'false');
+        const oc = other.querySelector('.umatrix-chev');
+        if (oc) oc.classList.remove('is-open');
+        const odId = other.getAttribute('aria-controls');
+        const od = odId ? document.getElementById(odId) : null;
+        if (od) od.hidden = true;
+      }
+    }
+
+    detail.hidden = !opening;
+    row.classList.toggle('is-open', opening);
+    row.setAttribute('aria-expanded', String(opening));
+    const chev = row.querySelector('.umatrix-chev');
+    if (chev) chev.classList.toggle('is-open', opening);
+
+    if (window.history && window.history.replaceState) {
+      const nextUrl = opening && slug ? '/benchmarks/' + encodeURIComponent(slug) : '/benchmarks';
+      window.history.replaceState(null, '', nextUrl);
+    }
+  };
+
+  for (const row of rows) {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('a, button')) return;
+      toggle(row);
+    });
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggle(row);
+      }
+    });
+  }
+})();
+

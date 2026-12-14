@@ -17,6 +17,6 @@ spock_ir = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
-spock_trace = { path = "../spock_trace", default-features = false }
+spock_trace = { workspace = true, default-features = false }
 spock_types = { workspace = true }
 tempfile = { workspace = true }

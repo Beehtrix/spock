@@ -26,4 +26,4 @@ libc = { workspace = true }
 
 [dev-dependencies]
 quickcheck = { workspace = true }
-spock_trace = { path = "../spock_trace", default-features = false }
+spock_trace = { workspace = true, default-features = false }

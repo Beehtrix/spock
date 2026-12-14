@@ -155,7 +155,7 @@ function planCargoLock(root: string, current: string, next: string): FilePlan {
   const packages = toml(file.before, file.path).package;
   requireThat(Array.isArray(packages), "Cargo.lock: missing packages");
   const local = packages.map(raw => object(raw, "lock package")).filter(pkg => pkg.source === undefined);
-  requireThat(sameNames(local.map(pkg => String(pkg.name)), MEMBERS), "Cargo.lock: source-less inventory changed (expected all 14 workspace packages)");
+  requireThat(sameNames(local.map(pkg => String(pkg.name)), MEMBERS), `Cargo.lock: source-less inventory changed (expected all ${MEMBERS.length} workspace packages)`);
   for (const pkg of local) requireThat(pkg.version === current, `Cargo.lock: wrong workspace version for ${pkg.name}`);
   let changed = 0;
   file.after = file.before.replace(/^\[\[package\]\][\s\S]*?(?=^\[\[package\]\]|$(?![\s\S]))/gm, block => {

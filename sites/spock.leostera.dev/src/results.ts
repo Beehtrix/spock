@@ -66,6 +66,16 @@ interface HeroTab {
 
 const HERO_TABS: HeroTab[] = [
   {
+    id: 'arena-158',
+    label: '158-Spec Arena',
+    title: 'TLA+ Arena Real-Specs (158/158 exact TLC parity)',
+    states: '158 real specs · auto workers',
+    bars: [
+      { checker: 'spock 0.18', secs: 21.33, kind: 'spock' },
+      { checker: 'ttla 0.12', secs: 23.86, kind: 'other' },
+    ],
+  },
+  {
     id: 'two-phase',
     label: 'TwoPhase',
     title: 'Two-Phase Commit (9 RMs)',

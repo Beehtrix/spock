@@ -11,8 +11,8 @@ export const NPM_DIRS: Record<(typeof NPM)[number], string> = {
 // Cargo remains responsible for dependency order, including target-specific edges.
 export const CRATES = [
   "spock_cache", "spock_ir", "spock_syntax", "spock_engine", "spock_smt",
-  "spock_types", "spock_check", "spock_gpu", "spock_lsp", "spock_report",
-  "spock-cli", "spock_trace", "tear_spock",
+  "spock_types", "spock_check", "spock_gpu", "spock_lint", "spock_lsp",
+  "spock_migrate", "spock_report", "spock-cli", "spock_trace", "tear_spock",
 ] as const;
 export const TARGETS = {
   "aarch64-apple-darwin": "darwin-arm64",
