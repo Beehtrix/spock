@@ -582,8 +582,17 @@ impl GossipTable {
     pub fn merge(&mut self, incoming: &[PeerRecord], now: u64) -> bool {
         let mut changed = false;
         for rec in incoming {
-            if rec.node_id.is_empty() || rec.url.is_empty() {
+            if rec.node_id.is_empty() || rec.url.is_empty() || rec.incarnation == 0 {
                 continue;
+            }
+            // Evict any local bootstrap seed placeholder that matches this real peer's URL.
+            let norm_url = rec.url.trim_end_matches('/');
+            let before = self.peers.len();
+            self.peers.retain(|_, p| {
+                !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url)
+            });
+            if self.peers.len() != before {
+                changed = true;
             }
             if rec.node_id == self.self_id {
                 // SWIM refutation: if someone thinks we are Suspect or Dead at >= our incarnation,
@@ -647,6 +656,10 @@ impl GossipTable {
         let mut next = sender.clone();
         next.status = PeerStatus::Alive;
         next.last_seen_ms = now;
+        let norm_url = next.url.trim_end_matches('/');
+        self.peers.retain(|_, p| {
+            !(p.incarnation == 0 && p.url.trim_end_matches('/') == norm_url)
+        });
         match self.peers.get(&sender.node_id) {
             Some(cur) if cur.incarnation > next.incarnation => {
                 // Keep higher incarnation only if remote hasn't caught up yet, but still mark alive.
@@ -801,7 +814,11 @@ impl MeshState {
             GossipExchange {
                 protocol_version: MESH_PROTOCOL_VERSION,
                 sender: tbl.self_record(),
-                peers: tbl.snapshot(),
+                peers: tbl
+                    .snapshot()
+                    .into_iter()
+                    .filter(|p| p.incarnation > 0)
+                    .collect(),
             }
         };
         let agent = self.http_agent(Duration::from_secs(4));
