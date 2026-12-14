@@ -310,8 +310,9 @@ export class VerifierSandbox extends DurableObject<Env> {
     if (!image) {
       throw new Error("container image 'verifier' is not configured in cloudflare.config.ts");
     }
+    const imageKey = typeof image === "string" ? image : String(image);
     const prevImage = await this.ctx.storage.get<string>("verifierImage").catch(() => undefined);
-    if (container.running && prevImage !== image) {
+    if (container.running && prevImage && prevImage !== imageKey) {
       await container.destroy().catch(() => undefined);
       for (let i = 0; i < 25 && container.running; i++) {
         await scheduler.wait(200);
@@ -329,7 +330,7 @@ export class VerifierSandbox extends DurableObject<Env> {
           RUNNER_ID: `verifier-${this.ctx.id.toString().slice(0, 12)}`,
         },
       });
-      await this.ctx.storage.put("verifierImage", image).catch(() => undefined);
+      await this.ctx.storage.put("verifierImage", imageKey).catch(() => undefined);
     }
     this.observeExit();
     await container.setInactivityTimeout(timeoutMs);
@@ -470,7 +471,7 @@ export class CampaignAgent extends DurableObject<Env> {
             throw new Error("VERIFIER_SANDBOX binding not configured");
           }
           const stub = env.VERIFIER_SANDBOX.getByName(
-            `verifier-standard-2-${input.repoArtifactHash.slice(0, 8)}`,
+            `verifier-v2-standard-2-${input.repoArtifactHash.slice(0, 8)}`,
           );
           const res = await stub.fetch("http://verifier/internal/explore", {
             method: "POST",
@@ -1829,7 +1830,7 @@ async function verifyFindingService(
   if (verifying) publish({ type: "finding:updated", finding: verifying });
 
   const stub = env.VERIFIER_SANDBOX.getByName(
-    `verifier-${effectiveInstanceType}-${repoHash.slice(0, 8)}`,
+    `verifier-v2-${effectiveInstanceType}-${repoHash.slice(0, 8)}`,
   );
   let res: Response;
   try {
