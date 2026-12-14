@@ -22,15 +22,15 @@ import {
   PlayIcon,
   ShieldCheckIcon,
   SlidersHorizontalIcon,
-  StopCircleIcon,
   SunIcon,
   TerminalWindowIcon,
   WarningCircleIcon,
   XCircleIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { FindingsTab } from "./FindingsTab.tsx";
+import { JobDetail } from "./JobDetail.tsx";
 import { SpockEditor } from "./SpockEditor.tsx";
 import type {
   CloudEvent,
@@ -242,18 +242,6 @@ function formatAgo(ts: number): string {
   return `${Math.round(secs / 86400)}d`;
 }
 
-function statusBadgeVariant(status: JobRecord["status"]) {
-  switch (status) {
-    case "running":
-      return "info" as const;
-    case "passed":
-      return "success" as const;
-    case "failed":
-    case "error":
-      return "error" as const;
-  }
-}
-
 function StatusIcon({ status }: { status: JobRecord["status"] }) {
   switch (status) {
     case "running":
@@ -275,8 +263,51 @@ const SECTION_TITLE: Record<NavSection, string> = {
   settings: "Settings",
 };
 
+const SECTION_PATH: Record<NavSection, string> = {
+  findings: "/findings",
+  jobs: "/jobs",
+  run: "/playground",
+  snapshots: "/snapshots",
+  settings: "/settings",
+};
+
+function parseRoute(pathname: string): { tab: NavSection; itemId: string | null } {
+  const segs = pathname.split("/").filter(Boolean);
+  const head = (segs[0] ?? "").toLowerCase();
+  const id = segs[1] ? decodeURIComponent(segs[1]) : null;
+  switch (head) {
+    case "jobs":
+      return { tab: "jobs", itemId: id };
+    case "playground":
+    case "run":
+      return { tab: "run", itemId: null };
+    case "snapshots":
+      return { tab: "snapshots", itemId: null };
+    case "settings":
+      return { tab: "settings", itemId: null };
+    case "findings":
+    default:
+      return { tab: "findings", itemId: head === "findings" ? id : null };
+  }
+}
+
+function buildRoutePath(tab: NavSection, itemId?: string | null): string {
+  const base = SECTION_PATH[tab];
+  if (itemId && (tab === "findings" || tab === "jobs")) {
+    return `${base}/${encodeURIComponent(itemId)}`;
+  }
+  return base;
+}
+
 export function App() {
-  const [tab, setTab] = useState<NavSection>("findings");
+  const initialRoute = useMemo(
+    () => parseRoute(typeof window !== "undefined" ? window.location.pathname : "/findings"),
+    [],
+  );
+  const [tab, setTab] = useState<NavSection>(initialRoute.tab);
+  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(
+    initialRoute.tab === "findings" ? initialRoute.itemId : null,
+  );
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [mode, setMode] = useState<"dark" | "light">(() =>
     document.documentElement.dataset.mode === "dark" ? "dark" : "light",
@@ -290,10 +321,56 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   const [jobFilter, setJobFilter] = useState<"all" | "running" | "failed">("all");
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(
+    initialRoute.tab === "jobs" ? initialRoute.itemId : null,
+  );
+
+  const navigate = useCallback(
+    (nextTab: NavSection, itemId?: string | null, replace = false) => {
+      setTab(nextTab);
+      if (nextTab === "findings" && itemId !== undefined) setSelectedFindingId(itemId);
+      if (nextTab === "jobs" && itemId !== undefined) setSelectedJobId(itemId);
+      const nextPath = buildRoutePath(
+        nextTab,
+        itemId !== undefined
+          ? itemId
+          : nextTab === "findings"
+            ? selectedFindingId
+            : nextTab === "jobs"
+              ? selectedJobId
+              : null,
+      );
+      if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
+        if (replace) {
+          window.history.replaceState(null, "", nextPath);
+        } else {
+          window.history.pushState(null, "", nextPath);
+        }
+      }
+    },
+    [selectedFindingId, selectedJobId],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.location.pathname === "/") {
+      window.history.replaceState(null, "", "/findings");
+    }
+    const onPop = () => {
+      const r = parseRoute(window.location.pathname);
+      setTab(r.tab);
+      if (r.tab === "findings") setSelectedFindingId(r.itemId);
+      if (r.tab === "jobs") setSelectedJobId(r.itemId);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    document.title = `${SECTION_TITLE[tab]} · spock`;
+  }, [tab]);
   const [logsByJob, setLogsByJob] = useState<Record<string, JobLogEntry[]>>({});
   const [cancellingJob, setCancellingJob] = useState(false);
-  const logEndRef = useRef<HTMLDivElement | null>(null);
 
   const [playSource, setPlaySource] = useState(SPEC_PRESETS[0].source);
   const [playFilename, setPlayFilename] = useState(SPEC_PRESETS[0].filename);
@@ -415,10 +492,6 @@ export function App() {
 
   const wsStatus = useCloudSocket(handleEvent);
   const selectedLogs = selectedJobId ? (logsByJob[selectedJobId] ?? []) : [];
-
-  useEffect(() => {
-    logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-  }, [selectedLogs.length]);
 
   const toggleMode = () => {
     const next = mode === "dark" ? "light" : "dark";
@@ -583,8 +656,7 @@ export function App() {
         );
       }
       if (parsed.data?.job_id) {
-        setSelectedJobId(parsed.data.job_id);
-        setTab("jobs");
+        navigate("jobs", parsed.data.job_id);
       }
     } catch (err) {
       setPlayError(err instanceof Error ? err.message : String(err));
@@ -638,15 +710,21 @@ export function App() {
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const selectNav = (next: NavSection) => {
-    setTab(next);
+    navigate(next);
     setSidebarOpen(false);
+  };
+
+  const handleNavClick = (ev: React.MouseEvent, next: NavSection) => {
+    if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    ev.preventDefault();
+    selectNav(next);
   };
 
   const navItemClass = (active: boolean) =>
     `w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${
       active
-        ? "bg-[var(--spock-sidebar-active)] text-[var(--spock-teal-deep)] font-semibold"
-        : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
+        ? "bg-[var(--spock-surface)] text-[var(--spock-ink)] font-semibold shadow-[0_1px_2px_rgba(0,0,0,0.04)] border border-[var(--spock-hair)]"
+        : "border border-transparent text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar-hover)] hover:text-[var(--spock-ink)]"
     }`;
 
   const sidebarContent = (
@@ -685,9 +763,9 @@ export function App() {
         </div>
       </div>
 
-      {/* Dense Navigation */}
+      {/* Dense Navigation (real hrefs + pushState routing) */}
       <nav className="flex-1 overflow-y-auto px-2 py-2.5 space-y-0.5">
-        <button type="button" onClick={() => selectNav("findings")} className={navItemClass(tab === "findings")}>
+        <a href="/findings" onClick={(e) => handleNavClick(e, "findings")} className={navItemClass(tab === "findings")}>
           <span className="flex items-center gap-2 min-w-0">
             <BugIcon size={15} weight={tab === "findings" ? "fill" : "regular"} />
             <span className="truncate">Findings</span>
@@ -695,9 +773,9 @@ export function App() {
           <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
             {verifiedFindingsCount > 0 ? `${verifiedFindingsCount}/${findings.length}` : findings.length}
           </span>
-        </button>
+        </a>
 
-        <button type="button" onClick={() => selectNav("jobs")} className={navItemClass(tab === "jobs")}>
+        <a href="/jobs" onClick={(e) => handleNavClick(e, "jobs")} className={navItemClass(tab === "jobs")}>
           <span className="flex items-center gap-2 min-w-0">
             <TerminalWindowIcon size={15} weight={tab === "jobs" ? "fill" : "regular"} />
             <span className="truncate">Jobs</span>
@@ -705,29 +783,29 @@ export function App() {
           <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">
             {runningCount > 0 ? `${runningCount}/${jobs.length}` : jobs.length}
           </span>
-        </button>
+        </a>
 
-        <button type="button" onClick={() => selectNav("run")} className={navItemClass(tab === "run")}>
+        <a href="/playground" onClick={(e) => handleNavClick(e, "run")} className={navItemClass(tab === "run")}>
           <span className="flex items-center gap-2 min-w-0">
             <CodeIcon size={15} weight={tab === "run" ? "fill" : "regular"} />
             <span className="truncate">Playground</span>
           </span>
-        </button>
+        </a>
 
-        <button type="button" onClick={() => selectNav("snapshots")} className={navItemClass(tab === "snapshots")}>
+        <a href="/snapshots" onClick={(e) => handleNavClick(e, "snapshots")} className={navItemClass(tab === "snapshots")}>
           <span className="flex items-center gap-2 min-w-0">
             <HardDrivesIcon size={15} weight={tab === "snapshots" ? "fill" : "regular"} />
             <span className="truncate">Snapshots</span>
           </span>
           <span className="text-[10px] font-mono text-[var(--spock-ink-3)]">{snapshots.length}</span>
-        </button>
+        </a>
 
-        <button type="button" onClick={() => selectNav("settings")} className={navItemClass(tab === "settings")}>
+        <a href="/settings" onClick={(e) => handleNavClick(e, "settings")} className={navItemClass(tab === "settings")}>
           <span className="flex items-center gap-2 min-w-0">
             <SlidersHorizontalIcon size={15} weight={tab === "settings" ? "fill" : "regular"} />
             <span className="truncate">Settings</span>
           </span>
-        </button>
+        </a>
       </nav>
 
       {/* Compact Metrics */}
@@ -831,7 +909,7 @@ export function App() {
                       onClick={() => setJobFilter(f)}
                       className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
                         jobFilter === f
-                          ? "bg-[var(--spock-teal)] text-white"
+                          ? "bg-[var(--spock-surface)] text-[var(--spock-ink)] font-semibold shadow-2xs"
                           : "text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
                       }`}
                     >
@@ -843,7 +921,7 @@ export function App() {
                   size="sm"
                   variant="primary"
                   icon={<PlayIcon size={12} weight="fill" />}
-                  onClick={() => setTab("run")}
+                  onClick={() => navigate("run")}
                 >
                   Run
                 </Button>
@@ -918,6 +996,8 @@ export function App() {
         {tab === "findings" && (
           <FindingsTab
             findings={findings}
+            selectedId={selectedFindingId}
+            onSelectId={(id) => navigate("findings", id)}
             onFindingUpdated={(updated) =>
               setFindings((prev) =>
                 prev.some((f) => f.id === updated.id)
@@ -949,11 +1029,11 @@ export function App() {
                       <button
                         key={job.id}
                         type="button"
-                        onClick={() => setSelectedJobId(job.id)}
+                        onClick={() => navigate("jobs", job.id)}
                         className={`w-full text-left px-3 py-2 transition-colors border-l-2 ${
                           selected
-                            ? "bg-[var(--spock-teal-soft)] border-l-[var(--spock-teal)]"
-                            : "border-l-transparent hover:bg-[var(--spock-paper)]"
+                            ? "bg-[var(--spock-row-selected)] border-l-[var(--spock-teal)]"
+                            : "bg-[var(--spock-surface)] border-l-transparent hover:bg-[var(--spock-paper)]"
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -986,91 +1066,12 @@ export function App() {
               )}
             </div>
 
-            {/* Dense Dark Terminal Log Stream */}
-            <div className="flex-1 min-w-0 min-h-0 flex flex-col spock-term">
-              <div className="px-3 py-1.5 border-b spock-term-head flex flex-wrap items-center justify-between gap-2 shrink-0 text-[11px] font-mono">
-                <div className="flex items-center gap-2 min-w-0">
-                  <TerminalWindowIcon size={13} className="text-[var(--spock-term-info)] shrink-0" />
-                  <span className="text-[var(--spock-term-ink)] font-medium truncate">
-                    {selectedJob
-                      ? `${selectedJob.kind} ${selectedJob.spec}${selectedJob.testName ? `::${selectedJob.testName}` : ""}`
-                      : "Logs"}
-                  </span>
-                  {selectedJob && (
-                    <span className="text-[var(--spock-term-dim)]">
-                      {selectedJob.shardsCompleted}/{selectedJob.shardsRequested} shards
-                      {selectedJob.wallMs != null ? ` · ${selectedJob.wallMs}ms` : ""}
-                    </span>
-                  )}
-                </div>
-                {selectedJob && (
-                  <div className="flex items-center gap-2">
-                    {selectedJob.status === "running" && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={cancellingJob}
-                        icon={<StopCircleIcon size={13} />}
-                        onClick={() => void cancelSelectedJob()}
-                      >
-                        Cancel
-                      </Button>
-                    )}
-                    <Badge variant={statusBadgeVariant(selectedJob.status)}>
-                      {selectedJob.status}
-                    </Badge>
-                    <span className="text-[var(--spock-term-dim)]">{selectedJob.id.slice(0, 8)}</span>
-                  </div>
-                )}
-              </div>
-
-              <div className="flex-1 min-h-0 overflow-y-auto p-3 font-mono text-[11px] leading-[1.45] space-y-1">
-                {!selectedJob ? (
-                  <div className="text-[var(--spock-term-dim)]">Select a job.</div>
-                ) : selectedLogs.length === 0 ? (
-                  <div className="text-[var(--spock-term-dim)]">Waiting for output…</div>
-                ) : (
-                  selectedLogs.map((entry) => (
-                    <div key={entry.seq} className="flex gap-2 break-words">
-                      <span className="text-[var(--spock-term-dim)] shrink-0">
-                        {new Date(entry.ts).toISOString().slice(11, 23)}
-                      </span>
-                      <span
-                        className="shrink-0 uppercase font-semibold"
-                        style={{
-                          color:
-                            entry.level === "error"
-                              ? "var(--spock-term-err)"
-                              : entry.level === "warn"
-                                ? "var(--spock-term-warn)"
-                                : "var(--spock-term-info)",
-                        }}
-                      >
-                        {entry.level}
-                      </span>
-                      <span className="text-[var(--spock-term-dim)] shrink-0">
-                        {entry.runnerId}
-                      </span>
-                      <span className="whitespace-pre-wrap text-[var(--spock-term-ink)]">
-                        {entry.message}
-                      </span>
-                    </div>
-                  ))
-                )}
-
-                {selectedJob?.output !== undefined && (
-                  <details className="pt-2 border-t border-[var(--spock-term-border)] mt-3">
-                    <summary className="cursor-pointer text-[var(--spock-term-info)] hover:underline">
-                      JSON Output
-                    </summary>
-                    <pre className="mt-1.5 p-2.5 rounded bg-black/30 border border-[var(--spock-term-border)] overflow-x-auto text-[11px] text-[var(--spock-term-ink)]">
-                      {JSON.stringify(selectedJob.output, null, 2)}
-                    </pre>
-                  </details>
-                )}
-                <div ref={logEndRef} />
-              </div>
-            </div>
+            <JobDetail
+              job={selectedJob}
+              logs={selectedLogs}
+              cancelling={cancellingJob}
+              onCancel={() => void cancelSelectedJob()}
+            />
           </div>
         )}
 
@@ -1095,8 +1096,8 @@ export function App() {
                     }}
                     className={`px-2 py-0.5 rounded border text-[11px] transition-colors ${
                       playFilename === preset.filename
-                        ? "border-[var(--spock-teal)] bg-[var(--spock-teal-soft)] text-[var(--spock-teal-deep)]"
-                        : "border-[var(--spock-hair)] text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar)]"
+                        ? "border-[var(--spock-teal)] bg-[var(--spock-surface)] text-[var(--spock-teal)] font-semibold"
+                        : "border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[var(--spock-ink-2)] hover:text-[var(--spock-ink)]"
                     }`}
                   >
                     {preset.label}
@@ -1168,9 +1169,9 @@ export function App() {
                 )}
 
                 {localCheck && (
-                  <div className="rounded-lg border spock-term p-2.5 space-y-1.5">
+                  <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-2.5 space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-mono">
-                      <span className="text-[var(--spock-term-info)] font-semibold">
+                      <span className="text-[var(--spock-ink)] font-semibold">
                         Check · {localCheck.ms.toFixed(0)}ms
                       </span>
                       <Badge
@@ -1183,12 +1184,12 @@ export function App() {
                         {String(localCheck.report.verdict ?? (localCheck.report.ok ? "ok" : "failed"))}
                       </Badge>
                     </div>
-                    <div className="text-[11px] font-mono text-[var(--spock-term-dim)]">
+                    <div className="text-[11px] font-mono text-[var(--spock-ink-3)]">
                       {(localCheck.report.distinct ?? localCheck.report.states ?? 0).toLocaleString()} states · depth{" "}
                       {localCheck.report.depth ?? 0}
                     </div>
                     {localCheck.report.text && (
-                      <pre className="p-2 rounded bg-black/30 text-[11px] font-mono overflow-x-auto max-h-72 text-[var(--spock-term-ink)] whitespace-pre-wrap leading-[1.45]">
+                      <pre className="p-2 rounded bg-[var(--spock-paper)] border border-[var(--spock-hair)] text-[11px] font-mono overflow-x-auto max-h-72 text-[var(--spock-ink)] whitespace-pre-wrap leading-[1.45]">
                         {localCheck.report.text}
                       </pre>
                     )}

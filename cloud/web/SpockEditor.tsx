@@ -161,12 +161,12 @@ export function SpockEditor({
   };
 
   return (
-    <div className="spock-editor flex-1 min-h-[260px] lg:min-h-0 flex overflow-hidden bg-[var(--spock-code-bg)] border-b lg:border-b-0 lg:border-r border-[var(--spock-term-border)]">
+    <div className="spock-editor flex-1 min-h-[260px] lg:min-h-0 flex overflow-hidden bg-[var(--spock-code-bg)] border-b lg:border-b-0 lg:border-r border-[var(--spock-code-border)]">
       {/* Line numbers gutter */}
       <div
         ref={gutterRef}
         aria-hidden="true"
-        className="spock-gutter select-none overflow-hidden py-3 pl-2 pr-2.5 text-right font-mono text-xs leading-[1.55] border-r border-[var(--spock-term-border)] shrink-0"
+        className="spock-gutter select-none overflow-hidden py-3 pl-2.5 pr-2.5 text-right font-mono text-xs leading-[1.55] bg-[var(--spock-code-gutter)] border-r border-[var(--spock-code-border)] shrink-0"
       >
         {lines.map((_, idx) => {
           const ln = idx + 1;
@@ -174,7 +174,7 @@ export function SpockEditor({
           return (
             <div
               key={ln}
-              className={hasErr ? "text-[#ff9e8c] font-semibold" : "text-[#4d6b75]"}
+              className={hasErr ? "text-rose-600 dark:text-rose-400 font-semibold" : "text-[var(--spock-code-ln)]"}
             >
               {ln}
             </div>
@@ -221,7 +221,7 @@ export function SpockEditor({
           autoCapitalize="off"
           autoComplete="off"
           autoCorrect="off"
-          className="spock-ta absolute inset-0 w-full h-full m-0 p-3 font-mono text-xs leading-[1.55] whitespace-pre overflow-auto resize-none bg-transparent text-transparent caret-[#7be0f0] focus:outline-none"
+          className="spock-ta absolute inset-0 w-full h-full m-0 p-3 font-mono text-xs leading-[1.55] whitespace-pre overflow-auto resize-none bg-transparent text-transparent caret-[var(--spock-teal)] focus:outline-none"
         />
       </div>
     </div>

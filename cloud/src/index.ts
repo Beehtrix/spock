@@ -2171,10 +2171,17 @@ app.post("/v1/prove", async (c) => {
   return c.json(out.body, out.status as 200);
 });
 
-// Fallback: serve the React + @cloudflare/kumo SPA from Static Assets.
+// Fallback: serve the React + @cloudflare/kumo SPA from Static Assets (with deep-link fallback).
 app.all("*", async (c) => {
   if (c.env.ASSETS) {
-    return c.env.ASSETS.fetch(c.req.raw);
+    const res = await c.env.ASSETS.fetch(c.req.raw);
+    if (res.status === 404 && c.req.method === "GET") {
+      const url = new URL(c.req.url);
+      if (!url.pathname.includes(".")) {
+        return c.env.ASSETS.fetch(new Request(new URL("/index.html", url), c.req.raw));
+      }
+    }
+    return res;
   }
   return c.json({ error: "not found" }, 404);
 });

@@ -1,4 +1,4 @@
-import { Badge, Banner, Button, ClipboardText, Empty, Loader } from "@cloudflare/kumo";
+import { Banner, Button, ClipboardText, Empty, Loader } from "@cloudflare/kumo";
 import {
   BugIcon,
   CheckCircleIcon,
@@ -20,59 +20,60 @@ function formatAgo(ts: number): string {
   return `${Math.floor(sec / 86400)}d`;
 }
 
-function severityVariant(sev: FindingRecord["severity"]): "destructive" | "warning" | "outline" {
-  if (sev === "critical" || sev === "high") return "destructive";
-  if (sev === "medium") return "warning";
-  return "outline";
-}
-
-function statusVariant(
-  status: FindingStatus,
-): "success" | "destructive" | "warning" | "info" | "outline" {
+function statusDotClass(status: FindingStatus): string {
   switch (status) {
     case "verified":
     case "merged":
-      return "success";
+      return "bg-emerald-500";
     case "review":
     case "pr_opened":
-      return "info";
+      return "bg-[var(--spock-teal)]";
     case "rejected":
-      return "destructive";
+      return "bg-rose-500";
     case "verifying":
     case "pending_verify":
-      return "warning";
-    case "dismissed":
+      return "bg-amber-500";
     default:
-      return "outline";
+      return "bg-zinc-400";
   }
+}
+
+function statusLabel(status: FindingStatus): string {
+  return status === "pending_verify" ? "pending" : status.replace("_", " ");
+}
+
+function severityTextClass(sev: FindingRecord["severity"]): string {
+  if (sev === "critical" || sev === "high") return "text-rose-600 dark:text-rose-400 font-semibold";
+  if (sev === "medium") return "text-amber-600 dark:text-amber-400 font-medium";
+  return "text-[var(--spock-ink-3)]";
 }
 
 function DiffBlock({ title, badge, patch }: { title: string; badge: string; patch: string }) {
   const lines = patch ? patch.split("\n") : [];
   return (
-    <div className="rounded-lg border spock-term overflow-hidden flex flex-col min-w-0">
-      <div className="px-2.5 py-1.5 border-b spock-term-head flex items-center justify-between gap-2 text-[11px] font-mono">
-        <span className="flex items-center gap-1.5 font-medium truncate text-[var(--spock-term-ink)]">
-          <GitDiffIcon size={13} className="shrink-0 text-[var(--spock-term-info)]" />
+    <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden flex flex-col min-w-0">
+      <div className="px-2.5 py-1.5 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] flex items-center justify-between gap-2 text-[11px] font-mono">
+        <span className="flex items-center gap-1.5 font-medium truncate text-[var(--spock-ink)]">
+          <GitDiffIcon size={13} className="shrink-0 text-[var(--spock-ink-3)]" />
           <span className="truncate">{title}</span>
         </span>
-        <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-[var(--spock-term-ink)] shrink-0">
+        <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-[var(--spock-ink-2)] shrink-0">
           {badge}
         </span>
       </div>
-      <pre className="p-2 text-[11px] font-mono overflow-x-auto max-h-72 leading-[1.45]">
+      <pre className="p-2 text-[11px] font-mono overflow-x-auto max-h-80 leading-[1.45]">
         {lines.length === 0 ? (
-          <span className="text-[var(--spock-term-dim)]">(empty)</span>
+          <span className="text-[var(--spock-ink-3)]">(empty)</span>
         ) : (
           lines.map((line, i) => {
             const cls =
               line.startsWith("+") && !line.startsWith("+++")
-                ? "text-[#86e3ad] bg-[#86e3ad]/10 block px-1"
+                ? "text-emerald-800 dark:text-emerald-300 bg-emerald-500/10 block px-1"
                 : line.startsWith("-") && !line.startsWith("---")
-                  ? "text-[#ff9e8c] bg-[#ff9e8c]/10 block px-1"
+                  ? "text-rose-800 dark:text-rose-300 bg-rose-500/10 block px-1"
                   : line.startsWith("@@") || line.startsWith("diff ")
-                    ? "text-[#7be0f0] block px-1"
-                    : "text-[#d2e4e8] block px-1";
+                    ? "text-[var(--spock-teal)] block px-1"
+                    : "text-[var(--spock-ink)] block px-1";
             return (
               <span key={i} className={cls}>
                 {line || " "}
@@ -85,18 +86,28 @@ function DiffBlock({ title, badge, patch }: { title: string; badge: string; patc
   );
 }
 
-const STATUS_FILTERS = ["all", "verified", "review", "pending_verify", "rejected", "dismissed"] as const;
+const STATUS_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: "all", label: "All statuses" },
+  { value: "verified", label: "Verified" },
+  { value: "review", label: "Review" },
+  { value: "pending_verify", label: "Pending" },
+  { value: "rejected", label: "Rejected" },
+  { value: "dismissed", label: "Dismissed" },
+];
 
 export function FindingsTab({
   findings,
+  selectedId,
+  onSelectId,
   onFindingUpdated,
 }: {
   findings: FindingRecord[];
+  selectedId: string | null;
+  onSelectId: (id: string) => void;
   onFindingUpdated: (f: FindingRecord) => void;
 }) {
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [repoQuery, setRepoQuery] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(findings[0]?.id ?? null);
   const [detail, setDetail] = useState<FindingDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -118,8 +129,8 @@ export function FindingsTab({
   }, [findings, filterStatus, repoQuery]);
 
   useEffect(() => {
-    if (!selectedId && filtered[0]) setSelectedId(filtered[0].id);
-  }, [filtered, selectedId]);
+    if (!selectedId && filtered[0]) onSelectId(filtered[0].id);
+  }, [filtered, selectedId, onSelectId]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -184,38 +195,33 @@ export function FindingsTab({
   const active = detail?.finding ?? findings.find((f) => f.id === selectedId) ?? null;
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-      {/* Dense Findings List */}
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-[var(--spock-surface)]">
+      {/* Clean Neutral Findings List */}
       <div className="w-full lg:w-[320px] xl:w-[350px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--spock-hair)] bg-[var(--spock-surface)] flex flex-col min-h-0 max-h-[38vh] lg:max-h-none">
-        <div className="p-2 border-b border-[var(--spock-hair)] space-y-1.5 shrink-0">
+        {/* Single-line search + status select */}
+        <div className="p-2 border-b border-[var(--spock-hair)] flex items-center gap-1.5 shrink-0 bg-[var(--spock-paper)]">
           <input
             type="search"
             value={repoQuery}
             onChange={(e) => setRepoQuery(e.target.value)}
-            placeholder="Filter repo or title…"
-            className="w-full h-7 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] px-2.5 text-xs font-mono text-[var(--spock-ink)] placeholder:text-[var(--spock-ink-3)] focus:outline-none focus:ring-1 focus:ring-[var(--spock-teal)]"
+            placeholder="Filter findings…"
+            className="flex-1 min-w-0 h-7 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] px-2 text-xs text-[var(--spock-ink)] placeholder:text-[var(--spock-ink-3)] focus:outline-none focus:border-[var(--spock-teal)]"
           />
-          <div className="flex flex-wrap items-center gap-1">
-            {STATUS_FILTERS.map((st) => {
-              const isAct = filterStatus === st;
-              const n = counts[st] ?? 0;
+          <select
+            aria-label="Filter by status"
+            value={filterStatus}
+            onChange={(e) => setFilterStatus(e.target.value)}
+            className="h-7 rounded border border-[var(--spock-hair)] bg-[var(--spock-surface)] px-1.5 text-[11px] font-mono text-[var(--spock-ink-2)] focus:outline-none focus:border-[var(--spock-teal)] shrink-0"
+          >
+            {STATUS_OPTIONS.map((opt) => {
+              const n = counts[opt.value] ?? 0;
               return (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setFilterStatus(st)}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors ${
-                    isAct
-                      ? "bg-[var(--spock-teal)] text-white"
-                      : "text-[var(--spock-ink-2)] hover:bg-[var(--spock-sidebar)]"
-                  }`}
-                >
-                  {st === "pending_verify" ? "pending" : st}
-                  {n > 0 ? ` ${n}` : ""}
-                </button>
+                <option key={opt.value} value={opt.value}>
+                  {opt.label} ({n})
+                </option>
               );
             })}
-          </div>
+          </select>
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--spock-hair)]">
@@ -223,7 +229,7 @@ export function FindingsTab({
             <div className="p-4">
               <Empty
                 size="sm"
-                icon={<BugIcon size={22} />}
+                icon={<BugIcon size={20} />}
                 title="No findings"
                 commandLine="spock cloud findings submit"
               />
@@ -235,26 +241,29 @@ export function FindingsTab({
                 <button
                   key={f.id}
                   type="button"
-                  onClick={() => setSelectedId(f.id)}
-                  className={`w-full text-left px-3 py-2 transition-colors border-l-2 ${
+                  onClick={() => onSelectId(f.id)}
+                  className={`w-full text-left px-3 py-2.5 transition-colors border-l-2 ${
                     isSel
-                      ? "bg-[var(--spock-teal-soft)] border-l-[var(--spock-teal)]"
-                      : "border-l-transparent hover:bg-[var(--spock-paper)]"
+                      ? "bg-[var(--spock-row-selected)] border-l-[var(--spock-teal)]"
+                      : "bg-[var(--spock-surface)] border-l-transparent hover:bg-[var(--spock-paper)]"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--spock-ink-3)]">
-                    <span className="truncate">{f.repo}</span>
-                    <span className="shrink-0">{formatAgo(f.createdAt)}</span>
-                  </div>
-                  <div className="font-medium text-xs text-[var(--spock-ink)] mt-0.5 truncate">
-                    {f.title}
-                  </div>
-                  <div className="flex items-center gap-1 mt-1">
-                    <Badge variant={statusVariant(f.status)}>{f.status}</Badge>
-                    <Badge variant={severityVariant(f.severity)}>{f.severity}</Badge>
-                    <span className="text-[10px] font-mono text-[var(--spock-ink-3)] ml-auto">
-                      {f.ecosystem}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className={`size-1.5 rounded-full shrink-0 ${statusDotClass(f.status)}`} />
+                    <span className="font-medium text-[13px] text-[var(--spock-ink)] truncate">
+                      {f.title}
                     </span>
+                    <span className="text-[11px] font-mono text-[var(--spock-ink-3)] ml-auto shrink-0">
+                      {formatAgo(f.createdAt)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-1 pl-3.5 text-[11px] font-mono text-[var(--spock-ink-3)] truncate">
+                    <span className="truncate">{f.repo}</span>
+                    <span>·</span>
+                    <span className={severityTextClass(f.severity)}>{f.severity}</span>
+                    <span>·</span>
+                    <span>{f.ecosystem}</span>
+                    <span className="ml-auto shrink-0">{statusLabel(f.status)}</span>
                   </div>
                 </button>
               );
@@ -263,31 +272,48 @@ export function FindingsTab({
         </div>
       </div>
 
-      {/* Dense Full-Width Detail Pane */}
-      <div className="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 bg-[var(--spock-paper)]">
+      {/* Clean White Detail Pane */}
+      <div className="flex-1 min-w-0 min-h-0 overflow-y-auto bg-[var(--spock-surface)]">
         {!active ? (
           <div className="h-full flex items-center justify-center">
-            <Empty size="sm" icon={<ShieldCheckIcon size={24} />} title="Select a finding" />
+            <Empty size="sm" icon={<ShieldCheckIcon size={22} />} title="Select a finding" />
           </div>
         ) : (
-          <div className="space-y-3">
-            {/* Compact Header + Actions */}
-            <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[var(--spock-hair)]">
+          <div className="divide-y divide-[var(--spock-hair)]">
+            {/* Title + Actions Header */}
+            <div className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant={statusVariant(active.status)}>{active.status}</Badge>
-                  <Badge variant={severityVariant(active.severity)}>{active.severity}</Badge>
-                  <Badge variant="outline">{active.ecosystem}</Badge>
-                  <span className="text-[11px] font-mono text-[var(--spock-ink-3)]">
-                    {active.repo}@{active.baseSha.slice(0, 10)} · {active.bugSlug}
-                  </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={`size-2 rounded-full shrink-0 ${statusDotClass(active.status)}`} />
+                  <h2 className="font-display text-base font-bold tracking-tight text-[var(--spock-ink)] truncate">
+                    {active.title}
+                  </h2>
                 </div>
-                <h2 className="font-display text-base font-bold tracking-tight mt-1 text-[var(--spock-ink)]">
-                  {active.title}
-                </h2>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 pl-4 text-xs font-mono text-[var(--spock-ink-2)]">
+                  <span>{statusLabel(active.status)}</span>
+                  <span className="text-[var(--spock-hair-strong)]">/</span>
+                  <span className={severityTextClass(active.severity)}>{active.severity}</span>
+                  <span className="text-[var(--spock-hair-strong)]">/</span>
+                  <span>{active.ecosystem}</span>
+                  <span className="text-[var(--spock-hair-strong)]">/</span>
+                  <span>
+                    {active.repo}@{active.baseSha.slice(0, 10)}
+                  </span>
+                  <span className="text-[var(--spock-hair-strong)]">/</span>
+                  <span className="text-[var(--spock-ink-3)]">{active.bugSlug}</span>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {active.hasBundle && (
+                  <a
+                    href={`/v1/findings/${encodeURIComponent(active.id)}?download=bundle`}
+                    className="h-8 px-2.5 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] hover:bg-[var(--spock-paper)] text-xs font-medium text-[var(--spock-ink)] inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <DownloadSimpleIcon size={13} />
+                    Bundle
+                  </a>
+                )}
                 {active.repoArtifactHash && (
                   <Button
                     size="sm"
@@ -320,135 +346,116 @@ export function FindingsTab({
               </div>
             </div>
 
-            {actionError && <Banner variant="error">{actionError}</Banner>}
-            {active.rejectionReason && (
-              <Banner variant="error">
-                <strong>Rejected:</strong> {active.rejectionReason}
-              </Banner>
-            )}
-
-            {/* Dense 5-cell telemetry strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] font-mono">
-              <div className="px-2.5 py-2 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)]">
-                <div className="text-[10px] text-[var(--spock-ink-3)]">Commit 1 (repro)</div>
-                <div className="font-semibold mt-0.5 text-[var(--spock-ink)]">
+            {/* Single-row inline verification telemetry (zero card boxes) */}
+            <div className="px-5 py-2 bg-[var(--spock-paper)] flex flex-wrap items-center gap-x-5 gap-y-1 text-xs font-mono">
+              <span>
+                <span className="text-[var(--spock-ink-3)]">Commit 1 </span>
+                <span className="text-[var(--spock-ink)] font-medium">
                   {active.reproExitCode !== undefined
                     ? active.reproExitCode !== 0
                       ? `FAIL (${active.reproExitCode})`
                       : "PASS (invalid)"
                     : "pending"}
-                </div>
-              </div>
-              <div className="px-2.5 py-2 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)]">
-                <div className="text-[10px] text-[var(--spock-ink-3)]">Commit 2 (fix)</div>
-                <div className="font-semibold mt-0.5 text-[var(--spock-ink)]">
+                </span>
+              </span>
+              <span>
+                <span className="text-[var(--spock-ink-3)]">Commit 2 </span>
+                <span className="text-[var(--spock-ink)] font-medium">
                   {active.fixExitCode !== undefined
                     ? active.fixExitCode === 0
                       ? "PASS (0)"
                       : `FAIL (${active.fixExitCode})`
                     : "pending"}
-                </div>
-              </div>
-              <div className="px-2.5 py-2 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)]">
-                <div className="text-[10px] text-[var(--spock-ink-3)]">Verify</div>
-                <div className="font-semibold mt-0.5 text-[var(--spock-ink)]">
+                </span>
+              </span>
+              <span>
+                <span className="text-[var(--spock-ink-3)]">Verify </span>
+                <span className="text-[var(--spock-ink)] font-medium">
                   {active.verifierDurationMs !== undefined
                     ? `${(active.verifierDurationMs / 1000).toFixed(2)}s`
                     : "—"}
-                </div>
-              </div>
-              <div className="px-2.5 py-2 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)]">
-                <div className="text-[10px] text-[var(--spock-ink-3)]">Seed</div>
-                <div className="font-semibold mt-0.5 text-[var(--spock-ink)]">
-                  {active.spockSeed !== undefined ? active.spockSeed : "—"}
-                </div>
-              </div>
-              <div className="px-2.5 py-2 rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)]">
-                <div className="text-[10px] text-[var(--spock-ink-3)]">Bundle</div>
-                <div className="font-semibold mt-0.5 truncate">
-                  {active.hasBundle ? (
-                    <a
-                      href={`/v1/findings/${encodeURIComponent(active.id)}?download=bundle`}
-                      className="text-[var(--spock-teal)] inline-flex items-center gap-1 hover:underline"
-                    >
-                      <DownloadSimpleIcon size={12} />
-                      {active.bugSlug}.bundle
-                    </a>
-                  ) : (
-                    <span className="text-[var(--spock-ink-3)]">—</span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Compact Commands Row */}
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-2">
-              {active.spockReplayCmd && (
-                <div>
-                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--spock-ink-3)] mb-1">
-                    Replay
-                  </div>
-                  <ClipboardText size="sm" text={active.spockReplayCmd} />
-                </div>
+                </span>
+              </span>
+              {active.spockSeed !== undefined && (
+                <span>
+                  <span className="text-[var(--spock-ink-3)]">Seed </span>
+                  <span className="text-[var(--spock-ink)] font-medium">{active.spockSeed}</span>
+                </span>
               )}
-              <div>
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--spock-ink-3)] mb-1">
-                  Repro
-                </div>
-                <ClipboardText size="sm" text={active.reproCmd} />
-              </div>
             </div>
 
-            {loadingDetail && !detail ? (
-              <div className="py-6 flex justify-center">
-                <Loader />
-              </div>
-            ) : (
-              detail && (
-                <div className="space-y-3">
-                  {/* Side-by-side 2-commit diffs on wide screens */}
-                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
-                    <DiffBlock
-                      title={`01-repro.patch · ${active.reproFiles.join(", ")}`}
-                      badge={
-                        active.reproExitCode !== undefined && active.reproExitCode !== 0
-                          ? `FAIL ${active.reproExitCode}`
-                          : "FAIL"
-                      }
-                      patch={detail.repro_patch}
-                    />
-                    <DiffBlock
-                      title={`02-fix.patch · ${active.fixFiles.join(", ")}`}
-                      badge={active.fixExitCode === 0 ? "PASS 0" : "PASS"}
-                      patch={detail.fix_patch}
-                    />
-                  </div>
+            {/* Body: Alerts, Commands, Diffs, Report, Logs */}
+            <div className="p-5 space-y-4">
+              {actionError && <Banner variant="error">{actionError}</Banner>}
+              {active.rejectionReason && (
+                <Banner variant="error">
+                  <strong>Rejected:</strong> {active.rejectionReason}
+                </Banner>
+              )}
 
-                  {detail.report_md && (
-                    <div className="rounded-lg border border-[var(--spock-hair)] bg-[var(--spock-surface)] p-3">
-                      <div className="text-[10px] font-mono font-semibold uppercase tracking-wider text-[var(--spock-ink-3)] mb-1.5">
-                        Report
-                      </div>
-                      <pre className="text-[11px] font-mono whitespace-pre-wrap text-[var(--spock-ink)] max-h-48 overflow-y-auto leading-[1.45]">
-                        {detail.report_md}
-                      </pre>
-                    </div>
-                  )}
-
-                  {detail.verifier_log && (
-                    <div className="rounded-lg border spock-term overflow-hidden">
-                      <div className="px-2.5 py-1.5 border-b spock-term-head text-[11px] font-mono font-medium flex items-center gap-1.5 text-[var(--spock-term-ink)]">
-                        <TerminalWindowIcon size={13} className="text-[var(--spock-term-info)]" />
-                        verifier.log
-                      </div>
-                      <pre className="p-2.5 text-[11px] font-mono whitespace-pre-wrap max-h-56 overflow-y-auto leading-[1.45] text-[#cfe3e7]">
-                        {detail.verifier_log}
-                      </pre>
-                    </div>
-                  )}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                <div>
+                  <div className="text-[11px] font-mono text-[var(--spock-ink-3)] mb-1">Repro</div>
+                  <ClipboardText size="sm" text={active.reproCmd} />
                 </div>
-              )
-            )}
+                {active.spockReplayCmd && (
+                  <div>
+                    <div className="text-[11px] font-mono text-[var(--spock-ink-3)] mb-1">Replay</div>
+                    <ClipboardText size="sm" text={active.spockReplayCmd} />
+                  </div>
+                )}
+              </div>
+
+              {loadingDetail && !detail ? (
+                <div className="py-6 flex justify-center">
+                  <Loader />
+                </div>
+              ) : (
+                detail && (
+                  <div className="space-y-4">
+                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                      <DiffBlock
+                        title={`01-repro.patch · ${active.reproFiles.join(", ")}`}
+                        badge={
+                          active.reproExitCode !== undefined && active.reproExitCode !== 0
+                            ? `FAIL ${active.reproExitCode}`
+                            : "FAIL"
+                        }
+                        patch={detail.repro_patch}
+                      />
+                      <DiffBlock
+                        title={`02-fix.patch · ${active.fixFiles.join(", ")}`}
+                        badge={active.fixExitCode === 0 ? "PASS 0" : "PASS"}
+                        patch={detail.fix_patch}
+                      />
+                    </div>
+
+                    {detail.report_md && (
+                      <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-paper)] p-3">
+                        <div className="text-[11px] font-mono text-[var(--spock-ink-3)] mb-1.5">
+                          Report
+                        </div>
+                        <pre className="text-xs font-mono whitespace-pre-wrap text-[var(--spock-ink)] max-h-52 overflow-y-auto leading-[1.5]">
+                          {detail.report_md}
+                        </pre>
+                      </div>
+                    )}
+
+                    {detail.verifier_log && (
+                      <div className="rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] overflow-hidden">
+                        <div className="px-2.5 py-1.5 border-b border-[var(--spock-hair)] bg-[var(--spock-paper)] text-[11px] font-mono font-medium flex items-center gap-1.5 text-[var(--spock-ink-2)]">
+                          <TerminalWindowIcon size={13} className="text-[var(--spock-ink-3)]" />
+                          verifier.log
+                        </div>
+                        <pre className="p-2.5 text-[11px] font-mono whitespace-pre-wrap max-h-56 overflow-y-auto leading-[1.45] text-[var(--spock-ink)]">
+                          {detail.verifier_log}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
           </div>
         )}
       </div>

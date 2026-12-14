@@ -12,77 +12,98 @@
 :root,
 [data-mode="light"] {
   color-scheme: light;
-  --spock-paper: #f6f9fa;
+  /* Pure white & neutral light greys — zero blue wash behind text */
+  --spock-paper: #fafafa;
   --spock-surface: #ffffff;
-  --spock-sidebar: #edf4f6;
-  --spock-sidebar-hover: #e1edf0;
-  --spock-sidebar-active: #d6eaef;
-  --spock-ink: #0f1a1d;
-  --spock-ink-2: #44575d;
-  --spock-ink-3: #64777d;
-  --spock-hair: #d8e3e6;
-  --spock-hair-strong: #bfcfd4;
+  --spock-sidebar: #f4f4f5;
+  --spock-sidebar-hover: #ebebee;
+  --spock-sidebar-active: #e4e4e7;
+  --spock-row-selected: #f4f4f5;
+  --spock-ink: #111315;
+  --spock-ink-2: #52525b;
+  --spock-ink-3: #71717a;
+  --spock-hair: #e4e4e7;
+  --spock-hair-strong: #d4d4d8;
+  /* Spock teal used strictly as a crisp accent, never a page background */
   --spock-teal: #167282;
   --spock-teal-deep: #0f5a67;
-  --spock-teal-soft: #e2f2f5;
   --spock-accent: #c85818;
-  --spock-term-bg: #0c242c;
-  --spock-term-head: #091c23;
-  --spock-term-border: #1b3a44;
-  --spock-term-ink: #e4f1f3;
-  --spock-term-dim: #7ea0a8;
+  /* Neutral dark charcoal for logs / diffs / code editor */
+  --spock-term-bg: #111315;
+  --spock-term-head: #181a1e;
+  --spock-term-border: #272a30;
+  --spock-term-ink: #eceef0;
+  --spock-term-dim: #8b909a;
   --spock-term-info: #7be0f0;
   --spock-term-pass: #86e3ad;
   --spock-term-warn: #f2c66d;
   --spock-term-err: #ff9e8c;
-  --spock-code-bg: #101b1f;
-  --spock-code-ink: #e4f1f3;
+  --spock-code-bg: #ffffff;
+  --spock-code-ink: #111315;
+  --spock-code-border: #e4e4e7;
+  --spock-code-gutter: #fafafa;
+  --spock-code-ln: #a1a1aa;
+  --spock-tok-k: #0f5a67;
+  --spock-tok-c: #71717a;
+  --spock-tok-t: #9a5b13;
+  --spock-tok-s: #157347;
+  --spock-tok-n: #b44314;
+  --spock-tok-o: #52525b;
   --font-display: "Bricolage", ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
 
   --color-kumo-brand: #167282;
-  --color-kumo-canvas: #f6f9fa;
+  --color-kumo-canvas: #fafafa;
   --color-kumo-base: #ffffff;
-  --color-kumo-elevated: #edf4f6;
-  --color-kumo-hairline: #d8e3e6;
-  --color-kumo-default: #0f1a1d;
-  --color-kumo-subtle: #4c6268;
+  --color-kumo-elevated: #f4f4f5;
+  --color-kumo-hairline: #e4e4e7;
+  --color-kumo-default: #111315;
+  --color-kumo-subtle: #52525b;
 }
 
 [data-mode="dark"] {
   color-scheme: dark;
-  --spock-paper: #0a171b;
-  --spock-surface: #0f2126;
-  --spock-sidebar: #0c1b20;
-  --spock-sidebar-hover: #132830;
-  --spock-sidebar-active: #16343d;
-  --spock-ink: #e8f1f3;
-  --spock-ink-2: #a5bbc1;
-  --spock-ink-3: #7c969d;
-  --spock-hair: #1d3339;
-  --spock-hair-strong: #2b4750;
+  --spock-paper: #0e0f11;
+  --spock-surface: #141619;
+  --spock-sidebar: #111215;
+  --spock-sidebar-hover: #1b1d22;
+  --spock-sidebar-active: #23262d;
+  --spock-row-selected: #1b1d22;
+  --spock-ink: #f4f4f5;
+  --spock-ink-2: #a1a1aa;
+  --spock-ink-3: #71717a;
+  --spock-hair: #262930;
+  --spock-hair-strong: #353942;
   --spock-teal: #38b2c4;
   --spock-teal-deep: #6fd0de;
-  --spock-teal-soft: #12333b;
   --spock-accent: #f39962;
-  --spock-term-bg: #08181e;
-  --spock-term-head: #061318;
-  --spock-term-border: #162e36;
-  --spock-term-ink: #e4f1f3;
-  --spock-term-dim: #799ba3;
+  --spock-term-bg: #0c0d0f;
+  --spock-term-head: #131518;
+  --spock-term-border: #23262d;
+  --spock-term-ink: #eceef0;
+  --spock-term-dim: #8b909a;
   --spock-term-info: #7be0f0;
   --spock-term-pass: #86e3ad;
   --spock-term-warn: #f2c66d;
   --spock-term-err: #ff9e8c;
-  --spock-code-bg: #081317;
-  --spock-code-ink: #e4f1f3;
+  --spock-code-bg: #0e0f11;
+  --spock-code-ink: #eceef0;
+  --spock-code-border: #262930;
+  --spock-code-gutter: #111215;
+  --spock-code-ln: #52525b;
+  --spock-tok-k: #7be0f0;
+  --spock-tok-c: #8b909a;
+  --spock-tok-t: #f2c66d;
+  --spock-tok-s: #86e3ad;
+  --spock-tok-n: #f39962;
+  --spock-tok-o: #9fb8c2;
 
   --color-kumo-brand: #38b2c4;
-  --color-kumo-canvas: #0a171b;
-  --color-kumo-base: #0f2126;
-  --color-kumo-elevated: #13282f;
-  --color-kumo-hairline: #1d3339;
-  --color-kumo-default: #e8f1f3;
-  --color-kumo-subtle: #96afb6;
+  --color-kumo-canvas: #0e0f11;
+  --color-kumo-base: #141619;
+  --color-kumo-elevated: #1b1d22;
+  --color-kumo-hairline: #262930;
+  --color-kumo-default: #f4f4f5;
+  --color-kumo-subtle: #a1a1aa;
 }
 
 @layer base {
@@ -155,24 +176,24 @@
   -webkit-text-fill-color: transparent;
 }
 .spock-paint .sp-k {
-  color: #7be0f0;
+  color: var(--spock-tok-k);
   font-weight: 600;
 }
 .spock-paint .sp-c {
-  color: #83a0a9;
+  color: var(--spock-tok-c);
   font-style: italic;
 }
 .spock-paint .sp-t {
-  color: #f2c66d;
+  color: var(--spock-tok-t);
 }
 .spock-paint .sp-s {
-  color: #86e3ad;
+  color: var(--spock-tok-s);
 }
 .spock-paint .sp-n {
-  color: #f39962;
+  color: var(--spock-tok-n);
 }
 .spock-paint .sp-o {
-  color: #95cdd8;
+  color: var(--spock-tok-o);
 }
 .spock-paint .sp-err-line {
   background: rgba(255, 118, 96, 0.16);
