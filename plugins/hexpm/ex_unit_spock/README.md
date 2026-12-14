@@ -83,12 +83,12 @@ All `@spock` options also work on `Spock.assert_conforms/3`:
 - `partial: true` — opt out of strict coverage defaults (`require_all_actions`, `require_all_fields`, `max_stutters: 0`)
 - `gen_event:` — attach to an Erlang `gen_event` manager for the duration of the test
 - `map:` — optional escape hatch `fn event, measurements, metadata -> {:init, state} | {:step, action, state} | :ignore end`
-- `daemon:` — `true` passes `--daemon` (routes verification through `spockd` for warm JIT reuse), `false` passes `--no-daemon`. Also configurable via `SPOCK_DAEMON=1|0` or `config :ex_unit_spock, daemon: true`.
-- `socket:` — override the `spockd` Unix domain socket path (`--socket`), or set `SPOCK_SOCKET`.
+- `daemon:` — `true` passes `--daemon` (routes verification through `spock daemon` for warm JIT reuse), `false` passes `--no-daemon`. Also configurable via `SPOCK_DAEMON=1|0` or `config :ex_unit_spock, daemon: true`.
+- `socket:` — override the `spock daemon` Unix domain socket path (`--socket`), or set `SPOCK_SOCKET`.
 
 ## Model-Driven Testing (`spock test`, `mode = drive`)
 
-Use `Spock.Drive.serve/1` (or `Spock.drive/1`) to expose any Elixir module or GenServer to `spock test` (`mode = drive`) and `spock trace drive` over line-delimited JSON stdio:
+Use `Spock.Drive.serve/1` (or `Spock.drive/1`) to expose any Elixir module or GenServer to `spock test` (`mode = drive`) over line-delimited JSON stdio:
 
 ```elixir
 Spock.Drive.serve(

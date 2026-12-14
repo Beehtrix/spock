@@ -123,8 +123,8 @@ describe('spock.leostera.dev worker', () => {
       'Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift',
       'unpublished examples, not new integration packages',
     ]) expect(section).toContain(fact);
-    expect(guide).toContain('spock generate FILE --model NAME --json');
-    expect(guide).toContain('without searching');
+    expect(guide).toContain('spock trace gen FILE --model NAME');
+    expect(guide).toContain('spock test');
   });
 
   test('setup asks before starting a spec-driven bug hunt and preserves proof boundaries', async () => {

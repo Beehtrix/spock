@@ -154,10 +154,10 @@ destructive operations, or unbounded work. Ask separately when those are needed.
    needs. A counterexample might reveal a spec error: establish the documented contract
    before calling it an implementation bug.
 3. **Drive the real implementation.** Select and save concrete actions and arguments from
-   the model, excluding predicted state. Use \`spock generate FILE --model NAME --json\`
-   to list action, guard and write opportunities without searching; add \`--search\` or
-   \`--test ID\` to search within a budget. Keep unreached, unsupported and truncated work
-   visible. Alternatively, a derived search model can negate a goal as an invariant:
+   the model, excluding predicted state. Use \`spock trace gen FILE --model NAME\` to emit
+   concrete valid traces, or declare a \`test name { .. }\` block and run \`spock test\`
+   (\`mode = dst\` via WASI or \`mode = drive\` with automatic \`ddmin\` shrinking).
+   Alternatively, a derived search model can negate a goal as an invariant:
    accept only that exact named violation, with no unchecked obligations or exceeded limits.
    Replay against the base conformance model, not a search invariant or synthetic probe.
 4. **Turn a discrepancy into a test.** Observe replies and post-state immediately, including

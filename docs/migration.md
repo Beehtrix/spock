@@ -260,12 +260,9 @@ not a published Marketplace package.
 
 ## Keep implementation observations independent
 
-`spock generate FILE --model NAME --json` lists actions, guards and writes without
-searching. Add `--search` or select a snapshot-scoped `--test ID` to search within the
-budget. Save replay inputs, not predicted states; then observe the real implementation
-and pass those observations to `spock trace`. Keep unsupported, truncated and unreached
-opportunities visible. A finite replay match does not prove all executions, liveness or
-complete capture. The [ten unpublished test-runner demos](../integrations/README.md)
-cover Go, pytest, Jest, Ruby, Elixir, Erlang, Gleam, Kotlin, C# and Swift; they are examples,
-not new integration packages. See [test generation](rfds/RFD0016-test-generation.md) and
-[trace validation](rfds/RFD0008-trace-validation.md).
+Use `spock trace gen FILE` or `spock test` (`mode = dst` / `mode = drive`) to exercise
+real implementations against a model, and pass independently observed post-states to
+`spock trace`. Never log model predictions as implementation observations. A finite replay
+match does not prove all executions, liveness or complete capture. The
+[ecosystem plugins](../plugins/README.md) cover Go, pytest, Jest, Vitest, Ruby, Elixir,
+Erlang, Gleam, Kotlin, C# and Swift. See [trace validation](rfds/RFD0008-trace-validation.md).

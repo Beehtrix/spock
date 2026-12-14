@@ -100,8 +100,8 @@ end
 | `mapper:` | `nil` | Translate notification/log events into `[:init, state]`, `[:step, action, state]`, or `nil` |
 | `coverage:` | `nil` | Suite-wide `Spock::Trace::CoverageTracker` |
 | `spock_bin:` | `$SPOCK_BIN` / `PATH` | Explicit path to the `spock` executable |
-| `daemon:` | `nil` / `$SPOCK_DAEMON` | Pass `true` (`--daemon`) to reuse warm `spockd`, or `false` (`--no-daemon`) |
-| `socket:` | `nil` | Override the `spockd` Unix socket path (`--socket`) |
+| `daemon:` | `nil` / `$SPOCK_DAEMON` | Pass `true` (`--daemon`) to reuse warm `spock daemon`, or `false` (`--no-daemon`) |
+| `socket:` | `nil` | Override the `spock daemon` Unix socket path (`--socket`) |
 | `timeout:` | `30` | Subprocess timeout in seconds |
 
 ### 5. Deterministic Simulation Testing (`Spock::Dst` for `spock-dst-wasm`)

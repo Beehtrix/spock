@@ -4,7 +4,7 @@ Zero-dependency, dual-target (Erlang & JavaScript) Gleam Hex package bridging `g
 
 - **One-line trace tests**: `use <- spock.expect("spec/stock_ledger.spock", model: "conserved")`.
 - **Model-driven `mode = drive` stdio helper**: `spock.drive(spock.Driver(reset: ..., step: ...))` works on both Erlang (OTP 27+) and JavaScript (Node).
-- **Optional `spockd` daemon control**: `spock.defaults() |> spock.with_daemon()` (`--daemon`) or `spock.without_daemon()` (`--no-daemon`).
+- **Optional `spock daemon` control**: `spock.defaults() |> spock.with_daemon()` (`--daemon`) or `spock.without_daemon()` (`--no-daemon`).
 - **Optional BEAM `:telemetry` forwarding**: on Erlang, `spock.emit_init` / `spock.emit_step` / `spock.emit_observe` forward to `:telemetry` when loaded without requiring `:telemetry` as a dependency.
 - **Strict coverage by default**: `require_all_actions: True`, `require_all_fields: True`, and `max_stutters: Some(0)` are on by default (opt out with `spock.defaults() |> spock.partial()`).
 

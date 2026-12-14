@@ -118,8 +118,8 @@ case Ctl of undefined -> ok; _ -> spock_dst:ctl_close(Ctl) end.
 | `telemetry` | `[spock]` | Domain event list (e.g. `[[ledger, init], [ledger, reserve]]`) or prefix atom |
 | `gen_event` | `undefined` | Attach a scoped `spock_gen_event` handler to a `gen_event` manager |
 | `map` | built-in | `fun(Event, Measurements, Metadata) -> {init, State} \| {step, Action, State} \| ignore` |
-| `daemon` | `undefined` | `true` passes `--daemon` (warm `spockd` JIT reuse); `false` passes `--no-daemon` |
-| `socket` | `undefined` | Explicit `spockd` Unix domain socket path (`--socket <PATH>`) |
+| `daemon` | `undefined` | `true` passes `--daemon` (warm `spock daemon` JIT reuse); `false` passes `--no-daemon` |
+| `socket` | `undefined` | Explicit `spock daemon` Unix domain socket path (`--socket <PATH>`) |
 | `spock_bin` | `$SPOCK_BIN` / `PATH` | Explicit path to the `spock` executable |
 | `timeout` | `30000` | Subprocess timeout in ms |
 

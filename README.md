@@ -93,8 +93,10 @@ and NVIDIA GPUs when eligible. Linear opaque `any Trait` fields are automaticall
 (SROA) and total post-commit branches folded across CPU, GPU and SMT; for safety + deadlock
 models, Cone-of-Influence dead-field projection (COI, with concrete trace replay) and BFS
 ample-set partial-order reduction (POR, C0/C1/C2/C3-BFS)—both proved sound in
-[`formal/TypedTLA`](formal/TypedTLA/)—are enabled by default (pass `--exact`, `--no-coi`, or
-`--no-por` for unreduced 1:1 TLC state counts). See the [benchmarks](bench/README.md) for named
+[`formal/TypedTLA`](formal/TypedTLA/)—are enabled by default (pass `--exact` for unreduced 1:1
+TLC state counts). Automatic host memory protection (configurable via `--max-memory`) stops
+runaway checks cleanly with `Out of available memory` before exhausting host RAM. See the
+[benchmarks](bench/README.md) for named
 commits, workloads and measurement limits; those numbers are not a new-release speed claim.
 An unchanged check answers from the cache.
 `spock check` checks every model in CI against what it expects, including models that must
@@ -105,7 +107,9 @@ files/directories, `--model`, `--filter`, and one total `--workers` budget, and 
 is `spock check` with the same arguments. Both grade each model's `expect`; full output
 shows expected counterexamples too. Use `--quiet` for dots/E and unexpected details, or
 `--ignore-expect` for raw actual-outcome exits. JSON is actual-report JSONL with additive
-assessment fields. `spock test` is removed; run `spock check` with the same arguments.
+assessment fields. `spock test` discovers and runs `test name { .. }` blocks against real
+implementations (universal WASI deterministic simulation via `spock-dst-wasm` or closed-loop
+`mode = drive` with `ddmin` shrinking); use `spock check` to model-check specs.
 Proof progress shows real phases and obligation counts on stderr, without inventing states
 or treating unknown/unchecked work as proved. Version 0.13.0 had the older separate command behavior.
 
@@ -170,9 +174,16 @@ See [moving from 0.13.0 to 0.14.0](docs/migration.md) before upgrading syntax or
 
 - [Migration guide](docs/migration.md) covers `exists`/`any`, `Nat`, rooted imports,
   suite exits, JSON and formatter behavior in 0.14.0.
-- [Test generation](docs/rfds/RFD0016-test-generation.md): `spock generate FILE --model NAME --json`
-  lists action, guard and write opportunities without searching; `--search` or `--test ID`
-  searches within a budget. Replay only inputs and observe the implementation independently.
+- **Real-code testing (`spock test` & `spock trace`):** declare `test name { .. }` blocks
+  for universal WASI DST (`spock-dst-wasm`: Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, C)
+  or model-driven `mode = drive` with automatic `ddmin` shrinking, or validate NDJSON traces
+  emitted by your existing test suite with `spock trace <spec> <trace>` (`spock trace gen`
+  generates concrete valid traces).
+- **Linter & migration:** `spock lint` catches modeling bugs and state-space bloat (also wired
+  into `spock lsp` and `spock mcp`); `spock migrate` translates TLA+ (`.tla` + `.cfg`) and
+  Quint (`.qnt`) specs into typed `.spock`.
+- **Local daemon & MCP:** `spock daemon` keeps a warm Cranelift JIT cache, file-watching
+  pre-warmer, and host OOM watchdog; `spock mcp` exposes 16 verification tools over stdio.
 - [Ecosystem plugins](plugins/README.md) provide publishable trace-conformance packages
   under `./plugins/<pkg-registry>/<pkg-name>/` for Jest, Go, pytest, Ruby, Elixir,
   Erlang, Gleam, Kotlin, C# and Swift.

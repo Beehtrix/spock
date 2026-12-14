@@ -113,7 +113,7 @@ Key primitives in `spocktest/dst`:
 - `spocktest.WithDefaultLogger()` — temporarily install `rec.Logger()` as `slog.Default()` (non-parallel tests)
 - `spocktest.WithSlogMapper(fn)` — translate human-prose `slog.Record` messages into Spock events
 - `spocktest.WithCoverage(tracker)` — accumulate suite-wide coverage across tests
-- `spocktest.WithDaemon()` / `spocktest.WithNoDaemon()` / `spocktest.WithSocket(path)` — opt into or configure `spockd` warm JIT reuse
+- `spocktest.WithDaemon()` / `spocktest.WithNoDaemon()` / `spocktest.WithSocket(path)` — opt into or configure `spock daemon` warm JIT reuse
 
 ## Examples
 

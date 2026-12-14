@@ -40,9 +40,10 @@ Proof progress reports phases, elapsed time and real obligation counts on stderr
 states explored; quiet/JSON suppress it. An induction CTI may be unreachable, not a bug.
 These suite changes, `Nat`, `exists` and rooted imports are new in 0.14.0.
 `spock skill` prints this file. `spock check --help`, `spock prove --help`,
-`spock test --help`, `spock trace --help`, `spock daemon --help`, `spock mcp --help`,
-`spock generate --help` and `spock fmt --help` list every option. [Moving from 0.13.0 to 0.14.0](../../docs/migration.md) explains the syntax,
-import and exit-code migration.
+`spock test --help`, `spock trace --help`, `spock lint --help`, `spock migrate --help`,
+`spock daemon --help`, `spock mcp --help` and `spock fmt --help` list every option.
+[Moving from 0.13.0 to 0.14.0](../../docs/migration.md) explains the syntax, import and
+exit-code migration.
 
 ## Work in this order
 
@@ -473,28 +474,28 @@ post-state; never use model predictions as observations.
 | `spock check [PATHS...]` | checks every selected model in files/directories against `expect`, including multi-model files |
 | `spock check FILE --model NAME` | checks one model of several |
 | `spock check FILE --gpu` | GPU-accelerated exact-state check (Apple Silicon Metal / Linux CUDA; automatic CPU fallback) |
+| `spock check FILE --exact` | disables automatic COI + POR reductions for exact unreduced BFS counts (1:1 with TLC) |
 | `spock check FILE --symbolic --depth N` | bounded symbolic model checking via SMT up to N steps |
 | `spock prove [PATHS...] [--model NAME]` | proves the selected models' applicable obligations (in-process EPR + Z3/cvc5), then grades their expectations |
-| `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) against a model |
-| `spock types FILE [--model NAME]` | writes TypeScript declarations for that model's JSON trace events to stdout |
+| `spock test [PATHS]` | discovers and runs `test name { .. }` blocks (`mode = dst` WASI/native DST or `mode = drive` + `ddmin`) |
+| `spock test --list --json` | lists discovered `test` blocks without running them |
+| `spock trace FILE TRACE` | checks a run log (file or `-` for stdin) emitted by your test suite against a model |
+| `spock trace gen FILE` | generates concrete valid NDJSON traces (`--strategy coverage\|random\|bfs`) |
+| `spock lint [PATHS...]` | finds modeling bugs and state-space bloat, with concrete fixes and verification hints |
+| `spock migrate FILE.tla [FILE.cfg]` | migrates a TLA+ (`.tla` + `.cfg`) or Quint (`.qnt`) spec into typed `.spock` |
 | `spock fmt [PATHS...]` | formats files/directories recursively; defaults to `./spec`, including helper libraries |
 | `spock fmt --check [PATHS...]` | does not write; exits 1 if any selected source needs formatting |
-| `spock test [PATHS]` | discovers and runs `test name { .. }` blocks (`mode = dst` or `mode = drive`) |
-| `spock test --list --json` | lists discovered `test` blocks without running them |
-| `spock trace gen FILE` | generates concrete valid NDJSON traces (`--strategy coverage\|random\|bfs`) |
-| `spock trace drive FILE -- CMD...` | interactively drives a process over JSON stdio and shrinks failures via `ddmin` |
-| `spock daemon start\|status\|watch\|stop` | manages `spockd` (warm Cranelift JIT cache, file-watching pre-warmer, live sessions) |
-| `spock mcp [--root DIR]` | serves 15 MCP tools over stdio, backed by `spockd` |
 | `spock fmt -` | formats stdin to stdout, without loading imports or checking models |
-| `spock generate FILE --model NAME --json` | lists model-derived action/guard/write opportunities without searching |
-| `spock generate FILE --model NAME --search --json` | searches within its state budget; unreached/unsupported work remains visible |
-| `--filter SUBSTR` | check/prove: select models whose `FILE MODEL` contains SUBSTR |
+| `spock daemon start\|status\|watch\|stop` | manages the local Spock daemon (warm Cranelift JIT cache, file-watching pre-warmer, OOM watchdog) |
+| `spock mcp [--root DIR]` | serves 16 MCP tools over stdio, backed by the local daemon |
+| `spock x ir\|types\|dump-smt\|memory` | hidden developer utilities (lowered IR, TypeScript trace types, SMT-LIB2 dumps, host RAM stats) |
+| `--filter SUBSTR` | check/prove/lint: select models whose `FILE MODEL` contains SUBSTR |
 | `--workers N` | one total suite search/solver budget; default `$SPOCK_WORKERS`, otherwise available cores |
-| `--root DIR` | fixed module root for check/prove/trace/types/generate; without suite paths, also selects DIR |
-| `--quiet` | check/prove: dots/E, unexpected details and summary; grading is unchanged |
-| `--ignore-expect` | check/prove: use raw actual-outcome exits instead of expectation grading |
+| `--root DIR` | fixed module root for check/prove/test/trace/lint; without suite paths, also selects DIR |
+| `--quiet` | check/prove/lint: compact summary output; grading is unchanged |
 | `--max-distinct N` | stops with an error after N distinct states |
-| `--json` | check/prove: actual-report JSONL plus assessment metadata; trace/generate emit their own document formats; types writes TypeScript |
+| `--max-memory SIZE` | stops cleanly with `"Out of available memory"` above SIZE (e.g. `16G`, `4096M`, `75%`; host safety reserve is always enforced) |
+| `--json` | check/prove: actual-report JSONL plus assessment metadata; trace/test/lint/migrate emit structured JSON |
 | `--no-cache` | checks again, even when the cache has the answer |
 
 | Default interface | Exit policy in 0.14.0 |
@@ -562,7 +563,7 @@ trace` also checks the model's range types, `invariants` and `step_properties` o
 initial, hidden and logged state or step along the trace (exiting 12 or 13 on a violation).
 
 To catch misspelled actions and wrong argument tuples in TypeScript, generate the types
-with `spock types jobs.spock --model finishes > jobs-trace.ts`. Use `satisfies InitEvent`
+with `spock x types jobs.spock --model finishes > jobs-trace.ts`. Use `satisfies InitEvent`
 for the first line and `satisfies StepEvent` for later lines, importing the types from
 that file. This checks the shape of an observation, not whether the step is possible;
 still pass the recorded lines to `spock trace`.
@@ -610,8 +611,8 @@ and engine, depend on `spock_trace` with `default-features = false`.
 ## Mistakes to avoid
 
 - **A state space that never ends.** A field of type `Int` or `Nat` that only grows makes the check
-  run until memory runs out. Give the field a range, add a constraint, or pass
-  `--max-distinct`.
+  hit the host memory safety limit (`Out of available memory`). Give the field a range, add a
+  constraint, or pass `--max-distinct` / `--max-memory`.
 - **Forgetting `terminal = State::is_done;` or `deadlock = false;`** for a system that is
   meant to stop. Use `terminal` when only valid final states may stop (and unexpected
   deadlocks should still fail), or `deadlock = false;` when any state may stop.
@@ -631,7 +632,8 @@ and engine, depend on `spock_trace` with `default-features = false`.
 - **Atoms belong to models.** A spec can't name a model's atoms, such as `w1`, but a model's
   `const` can. `min` and `max` take only integers.
 - **`_` is a value only in traces,** where it means unknown.
-- **Views.** `view = ..` isn't supported by the engine yet.
+- **Views.** `view = State::my_view;` projects states for deduplication (RFD0007); note views
+  apply to explicit-state safety/deadlock checking and require CPU checking.
 
 ## Test real implementations (`spock test`)
 
@@ -658,7 +660,7 @@ test ledger_drive {
 
 ### `mode = drive` JSON stdio wire protocol
 
-In `mode = drive`, `spock test` (and `spock trace drive`) spawns your driver once and exchanges
+In `mode = drive`, `spock test` spawns your driver once and exchanges
 one JSON object per line on stdin/stdout:
 
 ```text

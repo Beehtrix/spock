@@ -93,7 +93,7 @@ SpockDrive.run(&driver)
 - `coerceScalarStrings: true` — coerce string-interpolated `swift-log` scalars (`"1"`, `"true"`) to JSON numbers/booleans
 - `mapper:` — translate prose `swift-log` records from unmodified libraries into `SpockLogEvent`
 - `coverage:` — accumulate suite-wide coverage in a `CoverageTracker`
-- `daemon: true` / `false` (`socket:`) — opt into or out of `spockd` warm JIT caching (`--daemon` / `--no-daemon`)
+- `daemon: true` / `false` (`socket:`) — opt into or out of `spock daemon` warm JIT caching (`--daemon` / `--no-daemon`)
 
 ## Example
 
