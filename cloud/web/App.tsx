@@ -1599,10 +1599,9 @@ export function App() {
                       onChange={(e) => setDefTopP(e.target.value)}
                     />
                     <Input
-                      label="Max output tokens"
+                      label="Max output tokens / turn"
                       type="number"
                       min={256}
-                      max={65536}
                       value={defMaxTokens}
                       onChange={(e) => setDefMaxTokens(e.target.value)}
                     />
@@ -1622,9 +1621,9 @@ export function App() {
                       onChange={(e) => setDefBudgetUsd(e.target.value)}
                     />
                     <Input
-                      label="Token limit (optional)"
+                      label="Total token budget (optional)"
                       type="number"
-                      step="50000"
+                      step="100000"
                       min={1000}
                       value={defMaxTokensTotal}
                       onChange={(e) => setDefMaxTokensTotal(e.target.value)}
@@ -1633,7 +1632,7 @@ export function App() {
                       label="Max iterations"
                       type="number"
                       min={1}
-                      max={200}
+                      max={50000}
                       value={defMaxIter}
                       onChange={(e) => setDefMaxIter(e.target.value)}
                     />

@@ -802,7 +802,7 @@ export class CampaignAgentCore {
       reasoningEffort: input.reasoningEffort ?? DEFAULT_REASONING_EFFORT,
       temperature: input.temperature ?? null,
       topP: input.topP ?? null,
-      maxTokens: Math.min(65536, Math.max(256, input.maxTokens ?? DEFAULT_MAX_TOKENS)),
+      maxTokens: Math.min(1_000_000, Math.max(256, input.maxTokens ?? DEFAULT_MAX_TOKENS)),
       ...(input.notes ? { notes: input.notes } : {}),
       status: "running",
       startedAt: now,
@@ -823,7 +823,7 @@ export class CampaignAgentCore {
             ? Math.max(1000, Math.floor(input.maxTokensTotal))
             : null,
       spentUsd: 0,
-      maxIterations: Math.min(200, Math.max(1, input.maxIterations ?? DEFAULT_MAX_ITERATIONS)),
+      maxIterations: Math.min(50_000, Math.max(1, input.maxIterations ?? DEFAULT_MAX_ITERATIONS)),
       iteration: 0,
       inputTokens: 0,
       outputTokens: 0,

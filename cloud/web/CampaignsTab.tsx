@@ -411,13 +411,12 @@ export function CampaignsTab({
               </div>
               <div>
                 <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
-                  Max out
+                  Out / turn
                 </label>
                 <input
                   type="number"
                   step="512"
                   min="256"
-                  max="65536"
                   value={maxTokens}
                   onChange={(e) => setMaxTokens(e.target.value)}
                   className="w-full h-7 px-2 rounded-md border border-[var(--spock-hair)] bg-[var(--spock-surface)] text-xs font-mono"
@@ -475,11 +474,11 @@ export function CampaignsTab({
               {(limitMode === "tokens" || limitMode === "both") && (
                 <div>
                   <label className="block text-[10px] font-mono text-[var(--spock-ink-3)] mb-0.5">
-                    Max tokens
+                    Total tokens
                   </label>
                   <input
                     type="number"
-                    step="50000"
+                    step="100000"
                     min="1000"
                     required
                     value={maxTokensTotal}

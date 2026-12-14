@@ -1008,9 +1008,9 @@ export class SpockStorage {
         typeof patch.maxTokens !== "number" ||
         !Number.isInteger(patch.maxTokens) ||
         patch.maxTokens < 256 ||
-        patch.maxTokens > 65536
+        patch.maxTokens > 1_000_000
       ) {
-        throw new Error("maxTokens must be an integer between 256 and 65536");
+        throw new Error("maxTokens must be an integer between 256 and 1000000");
       }
       maxTokens = patch.maxTokens;
     }
@@ -1022,11 +1022,11 @@ export class SpockStorage {
         typeof patch.budgetUsd === "number" &&
         Number.isFinite(patch.budgetUsd) &&
         patch.budgetUsd >= 0.05 &&
-        patch.budgetUsd <= 1000
+        patch.budgetUsd <= 100_000
       ) {
         budgetUsd = Number(patch.budgetUsd.toFixed(2));
       } else {
-        throw new Error("budgetUsd must be between 0.05 and 1000, or null");
+        throw new Error("budgetUsd must be between 0.05 and 100000, or null");
       }
     }
     let maxTokensTotal = cur.maxTokensTotal;
@@ -1037,11 +1037,11 @@ export class SpockStorage {
         typeof patch.maxTokensTotal === "number" &&
         Number.isInteger(patch.maxTokensTotal) &&
         patch.maxTokensTotal >= 1000 &&
-        patch.maxTokensTotal <= 100_000_000
+        patch.maxTokensTotal <= 10_000_000_000
       ) {
         maxTokensTotal = patch.maxTokensTotal;
       } else {
-        throw new Error("maxTokensTotal must be an integer between 1000 and 100000000, or null");
+        throw new Error("maxTokensTotal must be an integer >= 1000, or null");
       }
     }
     if (budgetUsd === null && maxTokensTotal === null) {
@@ -1064,9 +1064,9 @@ export class SpockStorage {
         typeof patch.maxIterations !== "number" ||
         !Number.isInteger(patch.maxIterations) ||
         patch.maxIterations < 1 ||
-        patch.maxIterations > 200
+        patch.maxIterations > 50_000
       ) {
-        throw new Error("maxIterations must be an integer between 1 and 200");
+        throw new Error("maxIterations must be an integer between 1 and 50000");
       }
       maxIterations = patch.maxIterations;
     }
