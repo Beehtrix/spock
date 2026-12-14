@@ -500,6 +500,26 @@ fn p2p_mesh_end_to_end_cli_nodes_and_sharded_test() {
         String::from_utf8_lossy(&chk.stderr)
     );
 
+    // 5. `spock cloud jobs --json` and `spock cloud findings list --json` work directly on local spockd!
+    let jobs = std::process::Command::new(spock_bin())
+        .env("SPOCK_CLOUD_CONFIG", &cfg_path)
+        .args(["cloud", "jobs", "--json"])
+        .output()
+        .unwrap();
+    assert!(jobs.status.success(), "stderr={}", String::from_utf8_lossy(&jobs.stderr));
+    let jobs_val: Value = serde_json::from_slice(&jobs.stdout).unwrap();
+    assert!(
+        jobs_val["jobs"].as_array().is_some_and(|a| a.len() >= 2),
+        "expected >=2 tracked jobs (test + check), got {jobs_val}"
+    );
+
+    let findings = std::process::Command::new(spock_bin())
+        .env("SPOCK_CLOUD_CONFIG", &cfg_path)
+        .args(["cloud", "findings", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(findings.status.success(), "stderr={}", String::from_utf8_lossy(&findings.stderr));
+
     node_1.shutdown();
     node_2.shutdown();
 }

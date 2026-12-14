@@ -882,7 +882,7 @@ fn run_disconnect(as_json: bool) -> ExitCode {
 }
 
 fn run_jobs(running_only: bool, as_json: bool) -> ExitCode {
-    let cfg = match load_config() {
+    let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
             emit_error(as_json, "not connected to spock cloud");
@@ -939,7 +939,7 @@ fn run_jobs(running_only: bool, as_json: bool) -> ExitCode {
 }
 
 fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
-    let cfg = match load_config() {
+    let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
             emit_error(as_json, "not connected to spock cloud");
@@ -979,7 +979,7 @@ fn run_logs(job_id: &str, as_json: bool) -> ExitCode {
 }
 
 fn run_cancel(job_id: &str, reason: Option<String>, as_json: bool) -> ExitCode {
-    let cfg = match load_config() {
+    let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
             emit_error(as_json, "not connected to spock cloud");
@@ -1247,7 +1247,7 @@ fn run_findings(cmd: FindingsCommand) -> ExitCode {
         | FindingsCommand::Triage { json, .. } => *json,
         FindingsCommand::Submit(args) => args.json,
     };
-    let cfg = match load_config() {
+    let cfg = match load_cluster_or_mesh_config() {
         Ok(Some(c)) => c,
         Ok(None) => {
             emit_error(as_json, "not connected to spock cloud");

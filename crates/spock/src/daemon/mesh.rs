@@ -17,7 +17,7 @@
 //!     `spock prove --cloud`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -783,18 +783,132 @@ impl GossipTable {
 // Running Mesh Node Handle & Shared State
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MeshLogEntry {
+    seq: u64,
+    ts: u64,
+    level: String,
+    #[serde(rename = "runnerId")]
+    runner_id: String,
+    message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MeshJobRecord {
+    id: String,
+    kind: String,
+    status: String,
+    spec: String,
+    #[serde(rename = "testName", skip_serializing_if = "Option::is_none")]
+    test_name: Option<String>,
+    #[serde(rename = "shardsRequested")]
+    shards_requested: u64,
+    #[serde(rename = "shardsCompleted")]
+    shards_completed: u64,
+    #[serde(rename = "startedAt")]
+    started_at: u64,
+    #[serde(rename = "finishedAt", skip_serializing_if = "Option::is_none")]
+    finished_at: Option<u64>,
+    #[serde(rename = "wallMs", skip_serializing_if = "Option::is_none")]
+    wall_ms: Option<u64>,
+    #[serde(skip_serializing)]
+    logs: Vec<MeshLogEntry>,
+}
+
 struct MeshState {
     opts: MeshOptions,
     advertise_url: String,
     table: RwLock<GossipTable>,
     active_jobs: AtomicU32,
     active_shards: Mutex<HashMap<String, i32>>,
+    jobs: RwLock<VecDeque<MeshJobRecord>>,
+    job_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_conns: AtomicU32,
     job_seq: AtomicU64,
     shutdown: AtomicBool,
 }
 
 impl MeshState {
+    fn create_job(
+        &self,
+        kind: &str,
+        spec: String,
+        test_name: Option<String>,
+        shards_requested: u64,
+    ) -> (String, Arc<AtomicBool>) {
+        let seq = self.job_seq.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}-{seq}", self.opts.node_id);
+        let now = now_ms();
+        let rec = MeshJobRecord {
+            id: id.clone(),
+            kind: kind.to_owned(),
+            status: "running".to_owned(),
+            spec: spec.clone(),
+            test_name,
+            shards_requested,
+            shards_completed: 0,
+            started_at: now,
+            finished_at: None,
+            wall_ms: None,
+            logs: vec![MeshLogEntry {
+                seq: 1,
+                ts: now,
+                level: "info".to_owned(),
+                runner_id: self.opts.node_id.clone(),
+                message: format!("started {kind} job for {spec} ({shards_requested} shard(s))"),
+            }],
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancels.lock().unwrap().insert(id.clone(), Arc::clone(&cancel));
+        let mut jobs = self.jobs.write().unwrap();
+        jobs.push_front(rec);
+        while jobs.len() > 100 {
+            jobs.pop_back();
+        }
+        (id, cancel)
+    }
+
+    fn append_job_log(&self, job_id: &str, level: &str, runner_id: &str, message: String) {
+        let mut jobs = self.jobs.write().unwrap();
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            let next_seq = j.logs.len() as u64 + 1;
+            j.logs.push(MeshLogEntry {
+                seq: next_seq,
+                ts: now_ms(),
+                level: level.to_owned(),
+                runner_id: runner_id.to_owned(),
+                message,
+            });
+        }
+    }
+
+    fn increment_job_shards(&self, job_id: &str) {
+        let mut jobs = self.jobs.write().unwrap();
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            j.shards_completed += 1;
+        }
+    }
+
+    fn finish_job(&self, job_id: &str, status: &str, wall_ms: u64, summary: &str) {
+        self.job_cancels.lock().unwrap().remove(job_id);
+        let mut jobs = self.jobs.write().unwrap();
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job_id) {
+            if j.status != "cancelled" {
+                j.status = status.to_owned();
+            }
+            j.finished_at = Some(now_ms());
+            j.wall_ms = Some(wall_ms);
+            let next_seq = j.logs.len() as u64 + 1;
+            j.logs.push(MeshLogEntry {
+                seq: next_seq,
+                ts: now_ms(),
+                level: if status == "passed" { "info" } else { "error" }.to_owned(),
+                runner_id: self.opts.node_id.clone(),
+                message: format!("finished ({}) in {wall_ms}ms: {summary}", j.status),
+            });
+        }
+    }
+
     fn http_agent(&self, timeout: Duration) -> ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
@@ -1123,6 +1237,8 @@ pub fn spawn_mesh_server(opts: MeshOptions) -> Result<MeshHandle, String> {
         table: RwLock::new(table),
         active_jobs: AtomicU32::new(0),
         active_shards: Mutex::new(HashMap::new()),
+        jobs: RwLock::new(VecDeque::new()),
+        job_cancels: Mutex::new(HashMap::new()),
         active_conns: AtomicU32::new(0),
         job_seq: AtomicU64::new(1),
         shutdown: AtomicBool::new(false),
@@ -1459,6 +1575,32 @@ fn handle_connection(mut stream: TcpStream, state: &MeshState) -> io::Result<()>
     if req.method == "POST" && (path_only == "/v1/check" || path_only == "/v1/prove") {
         let cmd = if path_only == "/v1/prove" { "prove" } else { "check" };
         return route_distributed_cmd(stream, cmd, &req.body, state);
+    }
+    if req.method == "GET" && path_only == "/v1/jobs" {
+        let running_only = req.path.contains("status=running");
+        let jobs = state.jobs.read().unwrap();
+        let list: Vec<&MeshJobRecord> =
+            jobs.iter().filter(|j| !running_only || j.status == "running").collect();
+        return write_http_json(stream, 200, &json!({ "jobs": list }));
+    }
+    if req.method == "GET"
+        && let Some(rest) = path_only.strip_prefix("/v1/jobs/")
+        && let Some(job_id) = rest.strip_suffix("/logs")
+    {
+        let jobs = state.jobs.read().unwrap();
+        return match jobs.iter().find(|j| j.id == job_id) {
+            Some(j) => write_http_json(stream, 200, &json!({ "job_id": j.id, "logs": j.logs })),
+            None => write_http_json(stream, 404, &json!({ "error": format!("job '{job_id}' not found") })),
+        };
+    }
+    if req.method == "POST"
+        && let Some(rest) = path_only.strip_prefix("/v1/jobs/")
+        && let Some(job_id) = rest.strip_suffix("/cancel")
+    {
+        return route_job_cancel(stream, job_id, state);
+    }
+    if path_only == "/v1/findings" || path_only.starts_with("/v1/findings/") {
+        return route_local_findings(stream, &req.method, path_only, &req.body, state);
     }
 
     write_http_json(stream, 404, &json!({ "error": format!("not found: {} {path_only}", req.method) }))
@@ -1941,9 +2083,8 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
     let ranges = partition_seeds(seed_start, total_seeds, shards_req);
     let stop_on_fail = req.stop_on_fail.unwrap_or(true);
     let started = Instant::now();
-    let job_num = state.job_seq.fetch_add(1, Ordering::Relaxed);
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (job_id, stop_flag) =
+        state.create_job("test", req.spec.clone(), req.test_name.clone(), ranges.len() as u64);
     let active_remote: Arc<Mutex<Vec<(PeerRecord, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let completed: Arc<Mutex<Vec<ShardResponse>>> = Arc::new(Mutex::new(Vec::new()));
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1951,7 +2092,8 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
     // Pre-assign shards round-robin across eligible peers (already sorted by free slots).
     thread::scope(|s| {
         for (idx, (s_start, s_end)) in ranges.iter().copied().enumerate() {
-            let shard_id = format!("{}-{job_num}-s{idx}", state.opts.node_id);
+            let shard_id = format!("{job_id}-s{idx}");
+            let job_id_ref = job_id.as_str();
             let peers_ref = &peers;
             let req_ref = &req;
             let stop_flag = Arc::clone(&stop_flag);
@@ -2033,6 +2175,16 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
                                     .as_ref()
                                     .and_then(|r| r.get("passed").and_then(Value::as_bool))
                                     .is_some_and(|ok| !ok);
+                            state.increment_job_shards(job_id_ref);
+                            state.append_job_log(
+                                job_id_ref,
+                                if failed { "error" } else { "info" },
+                                &shard_res.runner_id,
+                                format!(
+                                    "shard {idx} seeds [{s_start}, {s_end}) exit={} ({}ms)",
+                                    shard_res.exit_code, shard_res.elapsed_ms
+                                ),
+                            );
                             completed.lock().unwrap().push(shard_res);
                             if stop_on_fail && failed && !stop_flag.swap(true, Ordering::SeqCst) {
                                 // Cancel all sibling remote & local shards immediately!
@@ -2080,15 +2232,21 @@ fn route_distributed_test(stream: TcpStream, body: &[u8], state: &MeshState) -> 
 
     let completed = completed.lock().unwrap().clone();
     let errors = errors.lock().unwrap().clone();
+    let wall_ms = started.elapsed().as_millis() as u64;
     if completed.is_empty() {
-        return write_http_json(
-            stream,
-            502,
-            &json!({ "error": format!("all shards failed: {}", errors.join("; ")) }),
-        );
+        let msg = format!("all shards failed: {}", errors.join("; "));
+        state.finish_job(&job_id, "error", wall_ms, &msg);
+        return write_http_json(stream, 502, &json!({ "error": msg }));
     }
 
     let merged = aggregate_shard_results(&completed);
+    let passed = merged["passed"].as_bool().unwrap_or(false);
+    state.finish_job(
+        &job_id,
+        if passed { "passed" } else { "failed" },
+        wall_ms,
+        if passed { "all shards passed" } else { "counterexample found" },
+    );
     let runner_ids: Vec<String> = completed
         .iter()
         .map(|s| s.runner_id.clone())
@@ -2154,13 +2312,35 @@ fn route_distributed_cmd(
         Err(e) => return write_http_json(stream, 503, &json!({ "error": e })),
     };
 
+    let spec_label = req
+        .paths
+        .first()
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| req.spec.clone());
+    let started = Instant::now();
+    let (job_id, _cancel) = state.create_job(command, spec_label, req.model.clone(), 1);
+
     let mut last_err = String::new();
     for peer in &peers {
         if peer.node_id == state.opts.node_id {
-            match execute_cmd_locally(state, &req) {
-                Ok(val) => return write_http_json(stream, 200, &val),
-                Err(e) => return write_http_json(stream, 400, &json!({ "error": e })),
-            }
+            return match execute_cmd_locally(state, &req) {
+                Ok(val) => {
+                    state.increment_job_shards(&job_id);
+                    let ok = val["exit_code"].as_i64() == Some(0);
+                    state.finish_job(
+                        &job_id,
+                        if ok { "passed" } else { "failed" },
+                        started.elapsed().as_millis() as u64,
+                        &format!("ran on {} (exit {})", peer.node_id, val["exit_code"]),
+                    );
+                    write_http_json(stream, 200, &val)
+                }
+                Err(e) => {
+                    state.finish_job(&job_id, "error", started.elapsed().as_millis() as u64, &e);
+                    write_http_json(stream, 400, &json!({ "error": e }))
+                }
+            };
         }
         if let Err(e) = state.sync_artifacts_to_peer(peer, &req.files) {
             last_err = e;
@@ -2177,6 +2357,14 @@ fn route_distributed_cmd(
                 let st = resp.status().as_u16();
                 let text = resp.body_mut().read_to_string().unwrap_or_default();
                 let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "error": text }));
+                state.increment_job_shards(&job_id);
+                let ok = (200..300).contains(&st) && val["exit_code"].as_i64() == Some(0);
+                state.finish_job(
+                    &job_id,
+                    if ok { "passed" } else { "failed" },
+                    started.elapsed().as_millis() as u64,
+                    &format!("ran on {} (HTTP {st}, exit {})", peer.node_id, val["exit_code"]),
+                );
                 return write_http_json(stream, st, &val);
             }
             Err(e) => {
@@ -2189,7 +2377,99 @@ fn route_distributed_cmd(
             }
         }
     }
+    state.finish_job(&job_id, "error", started.elapsed().as_millis() as u64, &last_err);
     write_http_json(stream, 502, &json!({ "error": last_err }))
+}
+
+fn route_job_cancel(stream: TcpStream, job_id: &str, state: &MeshState) -> io::Result<()> {
+    let flag = state.job_cancels.lock().unwrap().get(job_id).cloned();
+    let mut cancelled = false;
+    if let Some(f) = flag {
+        f.store(true, Ordering::SeqCst);
+        cancelled = true;
+    }
+    // Kill any local shards belonging to this job.
+    let prefix = format!("{job_id}-s");
+    let local_ids: Vec<String> = state
+        .active_shards
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for sid in local_ids {
+        cancel_local_shard(state, &sid);
+    }
+    let mut jobs = state.jobs.write().unwrap();
+    match jobs.iter_mut().find(|j| j.id == job_id) {
+        Some(j) => {
+            if cancelled && j.status == "running" {
+                j.status = "cancelled".to_owned();
+                j.finished_at = Some(now_ms());
+            }
+            write_http_json(stream, 200, &json!({ "cancelled": cancelled, "job": j }))
+        }
+        None => write_http_json(stream, 404, &json!({ "error": format!("job '{job_id}' not found") })),
+    }
+}
+
+fn route_local_findings(
+    stream: TcpStream,
+    method: &str,
+    path_only: &str,
+    body: &[u8],
+    state: &MeshState,
+) -> io::Result<()> {
+    let file = state.opts.state_dir.join("findings.json");
+    let mut items: Vec<Value> = fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    if method == "GET" && path_only == "/v1/findings" {
+        return write_http_json(stream, 200, &json!({ "findings": items }));
+    }
+    if method == "POST" && path_only == "/v1/findings" {
+        let mut incoming: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return write_http_json(stream, 400, &json!({ "error": format!("invalid JSON: {e}") })),
+        };
+        let id = format!("local-{}", now_ms());
+        if let Some(obj) = incoming.as_object_mut() {
+            obj.entry("id").or_insert_with(|| Value::String(id));
+            obj.entry("status").or_insert_with(|| Value::String("pending_verify".to_owned()));
+            obj.entry("createdAt").or_insert_with(|| json!(now_ms()));
+        }
+        items.insert(0, incoming.clone());
+        if let Ok(raw) = serde_json::to_string_pretty(&items) {
+            let _ = write_file_0600(&file, raw.as_bytes());
+        }
+        return write_http_json(stream, 201, &json!({ "finding": incoming }));
+    }
+    if let Some(id) = path_only.strip_prefix("/v1/findings/") {
+        if method == "GET" {
+            return match items.iter().find(|f| f["id"].as_str() == Some(id)) {
+                Some(f) => write_http_json(stream, 200, &json!({ "finding": f })),
+                None => write_http_json(stream, 404, &json!({ "error": format!("finding '{id}' not found") })),
+            };
+        }
+        if method == "PATCH" {
+            let patch: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            if let Some(f) = items.iter_mut().find(|f| f["id"].as_str() == Some(id)) {
+                if let Some(st) = patch["status"].as_str() {
+                    f["status"] = Value::String(st.to_owned());
+                }
+                let updated = f.clone();
+                if let Ok(raw) = serde_json::to_string_pretty(&items) {
+                    let _ = write_file_0600(&file, raw.as_bytes());
+                }
+                return write_http_json(stream, 200, &json!({ "finding": updated }));
+            }
+            return write_http_json(stream, 404, &json!({ "error": format!("finding '{id}' not found") }));
+        }
+    }
+    write_http_json(stream, 404, &json!({ "error": format!("not found: {method} {path_only}") }))
 }
 
 fn partition_seeds(seed_start: u64, total_seeds: u64, shards: u32) -> Vec<(u64, u64)> {
