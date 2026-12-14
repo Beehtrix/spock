@@ -8,7 +8,6 @@ mod cloud_cmd;
 mod config;
 mod daemon_cmd;
 mod fmt_cmd;
-mod generate;
 mod init_cmd;
 mod lint_cmd;
 mod mcp_cmd;
@@ -22,6 +21,7 @@ mod test_cmd;
 mod trace;
 mod types_cmd;
 mod ui;
+mod x_cmd;
 
 use std::process::ExitCode;
 
@@ -55,60 +55,55 @@ enum Command {
     Init(init_cmd::Args),
     /// Check every selected model against its expectation; defaults to recursive ./spec.
     ///
-    /// --ignore-expect gives raw actual-outcome exits. --symbolic runs bounded symbolic
-    /// checking via SMT; eligible abstract models are automatically proved otherwise.
+    /// Runs compiled explicit-state search by default (with automatic COI + POR reductions;
+    /// pass --exact for 1:1 unreduced state counts, --gpu for Metal/CUDA acceleration, or
+    /// --symbolic for bounded SMT checking). Abstract models are proved automatically.
     Check(CheckArgs),
+    /// Prove every selected model by induction via SMT; defaults to recursive ./spec.
+    ///
+    /// Reports obligations, counterexamples-to-induction (CTIs), and assesses each model's
+    /// expectation.
+    Prove(prove::ProveArgs),
+    /// Run `test name { .. }` blocks against real code (WASI DST or model-driven testing).
+    ///
+    /// Defaults to recursive `./spec`. Supports `mode = dst` (universal deterministic WASI
+    /// simulation via `spock-dst-wasm` for Rust, Go, Python, Ruby, TypeScript, BEAM, Zig, and C,
+    /// plus native Rust `spock_dst`) and `mode = drive` (closed-loop model-driven testing over
+    /// JSON stdio with automatic ddmin counterexample shrinking).
+    Test(test_cmd::TestArgs),
+    /// Validate or generate implementation traces against a `.spock` model.
+    ///
+    /// Pass `spock trace <spec> <trace>` (or `-` for stdin) to validate NDJSON traces emitted
+    /// by your test suite, or `spock trace gen <spec>` to generate valid concrete traces.
+    Trace(trace::TraceArgs),
+    /// Find modeling bugs and state-space bloat, with concrete fixes and verification hints.
+    Lint(lint_cmd::LintArgs),
+    /// Migrate a TLA+ (.tla + .cfg) or Quint (.qnt) spec into statically typed `.spock`.
+    ///
+    /// Infers static types (atoms, enums, Option<T>, tagged variants, ranges), normalizes
+    /// relational actions into functional Spock actions, and applies semantics-preserving
+    /// optimizations.
+    Migrate(migrate_cmd::MigrateArgs),
     /// Format .spock files; without paths, recursively format ./spec.
     ///
     /// Use --check for CI, or - to format stdin to stdout. Invalid source is never written.
     Fmt(fmt_cmd::Args),
-    /// Prove every selected model by induction; defaults to recursive ./spec.
-    ///
-    /// Reports actual obligations, CTIs and unchecked requirements, and assesses each model's
-    /// expectation. --ignore-expect preserves raw proof outcome exits.
-    Prove(prove::ProveArgs),
-    /// Check, generate, or interactively drive implementation traces against a `.spock` model.
-    ///
-    /// Subcommands: `check` (also accepted directly as `spock trace <spec> <trace>`),
-    /// `gen` (generate concrete valid NDJSON traces), and `drive` (model-driven testing of any
-    /// implementation process over JSON stdio, with automatic counterexample shrinking).
-    Trace(trace::TraceArgs),
-    /// Connect to and manage a remote `spock cloud` Cloudflare Workers + Containers deployment.
-    Cloud(cloud_cmd::CloudArgs),
-    /// Manage the local `spockd` daemon (warm JIT cache, file-watching pre-warmer, live sessions).
+    /// Manage the local Spock daemon (warm JIT cache, file-watching pre-warmer, OOM watchdog).
     Daemon(daemon_cmd::DaemonArgs),
-    /// Serve the Model Context Protocol (MCP) over stdio, backed by `spockd`.
+    /// Serve the Model Context Protocol (MCP) over stdio, backed by the local daemon.
     Mcp(mcp_cmd::McpArgs),
-    /// Emit TypeScript types for the JSON trace of a model of a `.spock` file.
-    Types(types_cmd::TypesArgs),
-    /// Discover model-derived test opportunities; search explicitly or select one ID.
-    Generate(generate::Args),
-    /// Discover and run `test name { .. }` blocks against real implementations (DST or model-driven).
-    ///
-    /// Defaults to recursive `./spec`. Supports `mode = dst` (persistent deterministic simulation
-    /// workers for Rust `spock_dst`, QuickJS `spock-dst-js`, Midgard `spock-dst-beam`, Python, Go,
-    /// exec, or `spock-dst-*` plugins) and `mode = drive` (closed-loop model-driven testing with
-    /// automatic counterexample shrinking).
-    Test(test_cmd::TestArgs),
-    /// Migrate a TLA+ (.tla and .cfg) or Quint (.qnt) specification into an idiomatic, statically typed `.spock` file.
-    ///
-    /// Infers static types (atoms, enums, Option<T>, tagged variants, ranges), normalizes relational
-    /// actions into functional Spock actions, and applies semantics-preserving optimizations.
-    Migrate(migrate_cmd::MigrateArgs),
-    /// List what in a model may make its answers wrong or its search needlessly large, each
-    /// with a fix, how to verify it, and what it costs elsewhere.
-    Lint(lint_cmd::LintArgs),
-    /// Print spock's skill for coding agents: how to write, check and trace specs.
-    ///
-    /// It is a SKILL.md, whose name and description tell an agent when to read it. To install
-    /// it: mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md
-    Skill,
-    /// Serve the language server on standard input and output (RFD0023).
-    ///
-    /// Speaks the Language Server Protocol for editing `.spock` files: the compiler's syntax
-    /// and type diagnostics, hover, inlay hints, formatting, symbols and go to definition.
-    /// It does not model-check or prove. Standard output is the protocol, and nothing else.
+    /// Serve the language server (LSP) on stdin/stdout for editor integration.
     Lsp,
+    /// Print Spock's SKILL.md guide for coding agents.
+    ///
+    /// Install: mkdir -p ~/.agents/skills/spock && spock skill > ~/.agents/skills/spock/SKILL.md
+    Skill,
+    /// Developer and diagnostic utilities (IR inspection, TS trace types, SMT dumps, host memory).
+    #[command(hide = true)]
+    X(x_cmd::XArgs),
+    /// Connect to and manage a remote `spock cloud` deployment.
+    #[command(hide = true)]
+    Cloud(cloud_cmd::CloudArgs),
 }
 
 #[derive(clap::Args)]
@@ -126,50 +121,36 @@ struct CheckArgs {
     /// `75%`; host available-RAM safety reserve is always enforced).
     #[arg(long, value_name = "SIZE")]
     max_memory: Option<String>,
-    /// Print the selected models' IR instead of checking them.
-    #[arg(long, conflicts_with_all = ["json", "quiet"])]
-    ir: bool,
-    /// Run GPU-accelerated bit-packed exact-state model checking when eligible (RFD0010),
-    /// falling back to the CPU engine otherwise.
+    /// Run GPU-accelerated bit-packed model checking when eligible, falling back to CPU.
     #[arg(long, conflicts_with_all = ["symbolic", "no_gpu"])]
     gpu: bool,
     /// Use CPU checking even when spock.toml requests GPU acceleration.
     #[arg(long)]
     no_gpu: bool,
-    /// Run bounded symbolic model checking via SMT instead of explicit-state search (RFD0009).
+    /// Disable automatic COI + POR reductions for exact unreduced BFS counts (1:1 with TLC).
+    #[arg(long, conflicts_with = "symbolic")]
+    exact: bool,
+    /// Run bounded symbolic model checking via SMT instead of explicit-state search.
     #[arg(long)]
     symbolic: bool,
-    /// Maximum step depth for `--symbolic` [default: 10].
+    /// Maximum step depth for `--symbolic`.
     #[arg(long, value_name = "N", default_value_t = 10)]
     depth: usize,
     /// SMT solver for `--symbolic` (`z3` or `cvc5`).
     #[arg(long, value_enum, default_value_t = prove::SolverArg::Z3)]
     solver: prove::SolverArg,
-    /// Per-query solver timeout in seconds for `--symbolic` [default: 30].
+    /// Per-query solver timeout in seconds for `--symbolic`.
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     timeout: u64,
     /// Print the SMT-LIB2 transcript when running `--symbolic`.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     dump_smt: bool,
-    /// Project provably dead State fields (including dead trait subfields) out of explicit-state
-    /// BFS for safety + deadlock models (enabled by default).
-    #[arg(long, conflicts_with_all = ["symbolic", "no_coi", "exact"])]
-    coi: bool,
     /// Disable Cone-of-Influence dead-field projection.
-    #[arg(long, conflicts_with_all = ["symbolic", "coi", "reduce"])]
+    #[arg(long, hide = true, conflicts_with = "symbolic")]
     no_coi: bool,
-    /// Enable safety + deadlock BFS Ample-Set Partial-Order Reduction (enabled by default).
-    #[arg(long, conflicts_with_all = ["symbolic", "no_por", "exact"])]
-    por: bool,
     /// Disable BFS Ample-Set Partial-Order Reduction.
-    #[arg(long, conflicts_with_all = ["symbolic", "por", "reduce"])]
+    #[arg(long, hide = true, conflicts_with = "symbolic")]
     no_por: bool,
-    /// Shorthand enabling both `--coi` and `--por` state-space reductions (enabled by default).
-    #[arg(long, conflicts_with_all = ["symbolic", "no_coi", "no_por", "exact"])]
-    reduce: bool,
-    /// Disable both COI and POR reductions for exact unreduced BFS counts (1:1 with TLC).
-    #[arg(long, conflicts_with_all = ["symbolic", "coi", "por", "reduce"])]
-    exact: bool,
 }
 
 fn main() -> ExitCode {
@@ -177,22 +158,21 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::Init(args)) => init_cmd::run(args),
         Some(Command::Check(args)) => check(args),
-        Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Prove(args)) => prove::run(args),
+        Some(Command::Test(args)) => test_cmd::run(args),
         Some(Command::Trace(args)) => trace::run(args),
-        Some(Command::Cloud(args)) => cloud_cmd::run(args),
+        Some(Command::Lint(args)) => lint_cmd::run(args),
+        Some(Command::Migrate(args)) => migrate_cmd::run(args),
+        Some(Command::Fmt(args)) => fmt_cmd::run(args),
         Some(Command::Daemon(args)) => daemon_cmd::run(args),
         Some(Command::Mcp(args)) => mcp_cmd::run(args),
-        Some(Command::Types(args)) => types_cmd::run(args),
-        Some(Command::Generate(args)) => generate::run(args),
-        Some(Command::Test(args)) => test_cmd::run(args),
-        Some(Command::Migrate(args)) => migrate_cmd::run(args),
-        Some(Command::Lint(args)) => lint_cmd::run(args),
+        Some(Command::Lsp) => spock_lsp::serve_stdio(),
         Some(Command::Skill) => {
             print!("{SKILL}");
             ExitCode::SUCCESS
         }
-        Some(Command::Lsp) => spock_lsp::serve_stdio(),
+        Some(Command::X(args)) => x_cmd::run(args),
+        Some(Command::Cloud(args)) => cloud_cmd::run(args),
         None => check(cli.check),
     }
 }
@@ -266,9 +246,7 @@ fn check(args: CheckArgs) -> ExitCode {
             return ExitCode::from(SPEC_ERROR);
         }
     };
-    if args.ir {
-        return suite::inspect(args.suite, args.symbolic);
-    }
+
     match cloud_cmd::resolve_target(args.cloud) {
         Ok(cloud_cmd::Target::Cloud(cfg)) => {
             return cloud_cmd::execute_check(

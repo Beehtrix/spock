@@ -177,12 +177,4 @@ fn trace_and_generate_json_emit_only_json_lines_on_stdout_and_stderr() {
     assert_eq!(bt_out[0]["outcome"]["kind"], "error");
     assert_eq!(bt_err.len(), 1);
     assert_eq!(bt_err[0]["kind"], "diagnostic");
-
-    // `spock generate --json` error: stderr is JSON error line.
-    let gen_err =
-        spock(dir, &["generate", "counter.spock", "--model", "small", "--test", "nope", "--json"]);
-    assert_eq!(gen_err.code, 150);
-    let (_, g_err) = assert_all_streams_json(&gen_err);
-    assert_eq!(g_err.len(), 1);
-    assert_eq!(g_err[0]["kind"], "error");
 }

@@ -51,7 +51,7 @@ pub struct ProveArgs {
     #[arg(long)]
     no_vacuity: bool,
     /// Print the SMT-LIB2 transcript for failed or unknown obligations.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     dump_smt: bool,
     /// Bounded reachability depth for triaging CTIs (0 disables triage).
     #[arg(long, value_name = "N", default_value_t = 6)]

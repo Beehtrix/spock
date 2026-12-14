@@ -133,12 +133,9 @@ fn one_project_uses_the_same_language_and_source_graph_in_check_prove_fmt_types_
     assert_eq!(report[0]["passed"], true);
     assert_eq!(report[0]["unchecked"], serde_json::json!([]));
 
-    let types = run(root, &["types", "spec/b.spock", "--model", "safe"]);
+    let types = run(root, &["x", "types", "spec/b.spock", "--model", "safe"]);
     assert!(types.status.success(), "{types:?}");
     assert!(String::from_utf8_lossy(&types.stdout).contains("number"));
-    let generated = run(root, &["generate", "spec/b.spock", "--model", "safe", "--json"]);
-    assert!(generated.status.success(), "{generated:?}");
-    assert!(serde_json::from_slice::<Value>(&generated.stdout).is_ok());
 }
 
 #[test]
@@ -165,7 +162,7 @@ fn entry_files_outside_cwd_and_explicit_source_roots_do_not_change_import_resolu
 
     put(directory.path(), "alternate/lib/counter.spock", LIBRARY);
     put(directory.path(), "entry.spock", MODELS);
-    for command in ["check", "prove", "types", "generate"] {
+    for command in ["check", "prove"] {
         let mut args = vec![command, "entry.spock", "--root", "alternate", "--model", "safe"];
         if command == "check" {
             args.extend(["--workers", "1", "--no-cache"]);
@@ -176,6 +173,9 @@ fn entry_files_outside_cwd_and_explicit_source_roots_do_not_change_import_resolu
         let output = run(directory.path(), &args);
         assert!(output.status.success(), "{command}: {output:?}");
     }
+    let types_out =
+        run(directory.path(), &["x", "types", "entry.spock", "--root", "alternate", "--model", "safe"]);
+    assert!(types_out.status.success(), "x types: {types_out:?}");
     put(directory.path(), "trace.jsonl", "{\"state\":{\"n\":0}}\n");
     let trace = run(
         directory.path(),

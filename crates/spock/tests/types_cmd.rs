@@ -51,8 +51,8 @@ fn generates_types_for_trace_wire_shapes() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("demo.spock");
     std::fs::write(&spec, SPEC).unwrap();
-    let ts = success(run(&["types"], &spec, &[]));
-    assert_eq!(ts, success(run(&["types"], &spec, &["--model", "demo"])));
+    let ts = success(run(&["x", "types"], &spec, &[]));
+    assert_eq!(ts, success(run(&["x", "types"], &spec, &["--model", "demo"])));
     for expected in [
         "export type State = Spock_State;",
         "export type StateObservation = Observed_State;",
@@ -145,12 +145,12 @@ fn model_selection_errors_do_not_write_types() {
     std::fs::write(&spec, format!("{SPEC}\nmodel alternate {{ ..demo; type Who = {{carol}}; }}"))
         .unwrap();
     for args in [&[][..], &["--model", "missing"][..]] {
-        let out = run(&["types"], &spec, args);
+        let out = run(&["x", "types"], &spec, args);
         assert_eq!(out.status.code(), Some(150));
         assert!(out.stdout.is_empty());
         assert!(!out.stderr.is_empty());
     }
-    let alternate = success(run(&["types"], &spec, &["--model", "alternate"]));
+    let alternate = success(run(&["x", "types"], &spec, &["--model", "alternate"]));
     assert!(alternate.contains(" = \"carol\";"));
     assert!(!alternate.contains("alice"));
 }
@@ -171,7 +171,7 @@ model m { init = State::init; next = State::next; }
 "#,
     )
     .unwrap();
-    let generated = success(run(&["types"], &spec, &["--model", "m"]));
+    let generated = success(run(&["x", "types"], &spec, &["--model", "m"]));
     assert!(generated.contains("readonly \"a\": number | \"NaN\";"), "{generated}");
     assert!(
         generated.contains("readonly \"b\": number | \"NaN\" | \"Infinity\" | \"-Infinity\";"),
@@ -189,7 +189,7 @@ fn assumptions_only_model_has_no_trace_schema() {
     let spec = dir.path().join("assumes.spock");
     std::fs::write(&spec, "fn yes() -> Bool { true }\nmodel demo { assumptions = [yes]; }")
         .unwrap();
-    let out = run(&["types"], &spec, &[]);
+    let out = run(&["x", "types"], &spec, &[]);
     assert_eq!(out.status.code(), Some(150));
     assert!(out.stdout.is_empty());
     assert!(

@@ -377,36 +377,6 @@ test drive_cov_buggy_unguarded {{
         cov_res[0]
     );
 
-    // 4. `spock trace drive` must ALSO never shrink a real divergence into a bogus `driver_error`.
-    let td = run_spock(
-        dir.path(),
-        &[
-            "trace",
-            "drive",
-            "spec/drive.spock",
-            "--runs",
-            "15",
-            "--steps",
-            "25",
-            "--json",
-            "--",
-            "python3",
-            "-u",
-            "driver.py",
-            "--buggy",
-        ],
-    );
-    assert_eq!(td.code, 14, "expected divergence exit 14:\n{}\n{}", td.stdout, td.stderr);
-    let td_json: Value = serde_json::from_str(&td.stdout).unwrap();
-    assert_ne!(
-        td_json["failure"]["outcome"], "driver_error",
-        "spock trace drive ddmin must never replace divergence with driver_error: {td_json}"
-    );
-    assert_eq!(
-        td_json["failure"]["steps"].as_u64(),
-        Some(3),
-        "expected optimal 3-step shrink in spock trace drive: {td_json}"
-    );
 }
 
 #[test]

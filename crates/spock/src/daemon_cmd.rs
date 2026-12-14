@@ -13,7 +13,7 @@ use spock_cli::daemon::{
 
 #[derive(clap::Args)]
 pub struct DaemonArgs {
-    /// Override the `spockd` Unix domain socket path.
+    /// Override the daemon Unix domain socket path.
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
 
@@ -27,28 +27,31 @@ pub struct DaemonArgs {
 
 #[derive(clap::Subcommand)]
 enum DaemonCmd {
-    /// Start `spockd` in the background (idempotent if already running).
+    /// Start the background daemon (idempotent if already running).
     Start {
         /// Directories or `.spock` files to watch and pre-warm immediately.
         #[arg(long = "watch", value_name = "PATH")]
         watch: Vec<PathBuf>,
     },
-    /// Stop a running `spockd` daemon gracefully.
+    /// Stop the running daemon gracefully.
     Stop,
-    /// Show daemon status, warm JIT cache, watched directories, active sessions, and violations.
+    /// Show daemon status, memory usage, warm JIT cache, watched paths, and recent violations.
     Status,
-    /// Register a directory or `.spock` file with `spockd` for live pre-warming on save.
+    /// Register a directory or `.spock` file for live pre-warming on save.
     Watch {
         /// Path to a `.spock` file or directory.
         path: PathBuf,
     },
-    /// Run `spockd` in the foreground (on Unix domain socket + P2P mesh, or `--stdio`).
+    /// Run the daemon in the foreground (on Unix domain socket or `--stdio`).
     Serve {
         /// Serve JSON-RPC 2.0 over stdin/stdout instead of a Unix domain socket.
         #[arg(long)]
         stdio: bool,
+        /// Enable the experimental P2P gossip mesh HTTP listener (also enabled by `SPOCK_MESH=1`).
+        #[arg(long, hide = true)]
+        mesh: bool,
         /// Disable the built-in P2P gossip mesh HTTP listener.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         no_mesh: bool,
         /// Auto-exit after N seconds of inactivity (0 = run until stopped).
         #[arg(long, default_value_t = 0)]
@@ -231,7 +234,7 @@ pub fn run(args: DaemonArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        DaemonCmd::Serve { stdio, no_mesh, idle_secs, watch, max_memory } => {
+        DaemonCmd::Serve { stdio, mesh, no_mesh, idle_secs, watch, max_memory } => {
             let max_memory_bytes = match max_memory.as_deref() {
                 Some(raw) => match spock_engine::memory::parse_size(raw) {
                     Ok(bytes) => Some(bytes),
@@ -246,7 +249,11 @@ pub fn run(args: DaemonArgs) -> ExitCode {
                 std::env::var("SPOCK_NO_MESH").ok().as_deref(),
                 Some("1" | "true" | "TRUE" | "yes" | "YES")
             );
-            let _mesh_guard = if !stdio && !no_mesh && !env_disabled {
+            let env_enabled = matches!(
+                std::env::var("SPOCK_MESH").ok().as_deref(),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            );
+            let _mesh_guard = if !stdio && !no_mesh && !env_disabled && (mesh || env_enabled) {
                 let cfg = mesh::load_or_init_mesh_config();
                 let listen_addr =
                     cfg.listen.clone().unwrap_or_else(|| format!("0.0.0.0:{DEFAULT_MESH_PORT}"));

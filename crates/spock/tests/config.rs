@@ -190,10 +190,10 @@ fn unrelated_commands_and_help_do_not_load_checker_configuration() {
         assert!(matches!(out.status.code(), Some(0 | 1)), "{out:?}");
         assert!(!String::from_utf8_lossy(&out.stderr).contains("spock.toml"));
     }
-    let ir = run(dir.path(), &["check", "--no-config", "--symbolic", "--ir"]);
+    let ir = run(dir.path(), &["x", "ir", "--symbolic"]);
     assert!(ir.status.success(), "{ir:?}");
     config(dir.path(), "[check]\ngpu = true");
-    let symbolic = run(dir.path(), &["check", "--symbolic", "--ir"]);
+    let symbolic = run(dir.path(), &["x", "ir", "--symbolic"]);
     assert!(symbolic.status.success(), "{symbolic:?}");
     assert!(!String::from_utf8_lossy(&symbolic.stderr).contains("GPU"));
 }

@@ -246,7 +246,7 @@ fn bare_spock_is_check_with_the_same_arguments() {
         fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
         fs::write(dir.path().join(path), source).unwrap();
     }
-    let cases: [(&[&str], i32); 16] = [
+    let cases: [(&[&str], i32); 15] = [
         (&[], 0),
         (&["--quiet"], 0),
         (&["--json"], 0),
@@ -256,7 +256,6 @@ fn bare_spock_is_check_with_the_same_arguments() {
         (&["--json", "--ignore-expect"], 12),
         (&["--model", "bug_deadlock", "--ignore-expect", "--json"], 11),
         (&["--model", "bug_property", "--ignore-expect", "--quiet"], 13),
-        (&["spec", "--model", "fixed", "--ir"], 0),
         (&["missed"], 1),
         (&["missed", "--json"], 1),
         (&["unchecked", "--quiet"], 15),

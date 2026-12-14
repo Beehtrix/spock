@@ -53,28 +53,28 @@ pub struct TestArgs {
     #[arg(long, value_name = "N")]
     steps: Option<u64>,
     /// Number of parallel cloud container shards when running on `spock cloud`.
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, hide = true, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     shards: Option<u64>,
-    /// R2 snapshot ID (on `spock cloud`) or local `.snap` file path to branch WASI DST search from.
-    #[arg(long, value_name = "ID_OR_PATH")]
+    /// Local `.snap` file path to branch WASI DST search from.
+    #[arg(long, value_name = "PATH")]
     snapshot: Option<String>,
     /// Override Cloudflare Container instance type on `spock cloud` (`lite`, `basic`, `standard-1`..`standard-4`).
-    #[arg(long, value_name = "TYPE")]
+    #[arg(long, hide = true, value_name = "TYPE")]
     instance_type: Option<String>,
     /// Optional container isolation pool tag on `spock cloud` for concurrent campaigns.
-    #[arg(long, value_name = "TAG")]
+    #[arg(long, hide = true, value_name = "TAG")]
     pool: Option<String>,
     /// Target a specific peer node ID in a P2P `spockd` mesh.
-    #[arg(long, value_name = "NODE_ID")]
+    #[arg(long, hide = true, value_name = "NODE_ID")]
     node: Option<String>,
     /// Require peer capability tag(s) in a P2P `spockd` mesh (repeatable, e.g. `--tag gpu`).
-    #[arg(long = "tag", value_name = "TAG")]
+    #[arg(long = "tag", hide = true, value_name = "TAG")]
     tags: Vec<String>,
     /// Require at least this Spock version on mesh peers (e.g. `0.17.0`).
-    #[arg(long, value_name = "SEMVER")]
+    #[arg(long, hide = true, value_name = "SEMVER")]
     min_spock_version: Option<String>,
     /// Extra local file or directory to upload into the cloud job workspace (repeatable).
-    #[arg(long = "bundle", value_name = "PATH")]
+    #[arg(long = "bundle", hide = true, value_name = "PATH")]
     bundles: Vec<PathBuf>,
     #[command(flatten)]
     cloud: crate::cloud_cmd::CloudTargetArgs,

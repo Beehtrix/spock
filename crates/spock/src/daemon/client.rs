@@ -118,41 +118,30 @@ impl Client {
     }
 }
 
-/// Spawns a detached `spockd` daemon bound to `socket`.
+/// Spawns a detached `spock daemon serve` process bound to `socket`.
 ///
-/// Prefers invoking the current executable if it is `spock` (`<exe> daemon serve`), or sibling
-/// `spockd` / `spock` binaries so auto-start always works in `cargo test`, `cargo install`,
-/// standalone binaries, and `npm/spock-cli`.
+/// Prefers invoking the current `spock` executable (or sibling `spock` in `target/debug/`
+/// when running inside an integration test) so auto-start always works across `cargo test`,
+/// `cargo install`, standalone binaries, and `npm/spock-cli`.
 pub fn spawn_detached(socket: &Path) -> Result<(), String> {
     let mut cmd = build_daemon_command(socket)?;
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.spawn().map_err(|e| format!("failed to spawn spockd: {e}"))?;
+    cmd.spawn().map_err(|e| format!("failed to spawn spock daemon: {e}"))?;
     Ok(())
 }
 
 fn build_daemon_command(socket: &Path) -> Result<Command, String> {
     if let Ok(exe) = std::env::current_exe() {
         let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if stem == "spockd" {
-            let mut cmd = Command::new(&exe);
-            cmd.arg("--socket").arg(socket);
-            return Ok(cmd);
-        }
         if stem == "spock" {
             let mut cmd = Command::new(&exe);
             cmd.arg("daemon").arg("serve").arg("--socket").arg(socket);
             return Ok(cmd);
         }
         // Running inside an integration test binary (`target/debug/deps/...`): look for sibling
-        // `spockd` or `spock` in parent (`target/debug/`).
+        // `spock` in parent (`target/debug/`).
         if let Some(dir) = exe.parent() {
             for d in [Some(dir), dir.parent()].into_iter().flatten() {
-                let spockd = d.join(if cfg!(windows) { "spockd.exe" } else { "spockd" });
-                if spockd.is_file() {
-                    let mut cmd = Command::new(spockd);
-                    cmd.arg("--socket").arg(socket);
-                    return Ok(cmd);
-                }
                 let spock = d.join(if cfg!(windows) { "spock.exe" } else { "spock" });
                 if spock.is_file() {
                     let mut cmd = Command::new(spock);

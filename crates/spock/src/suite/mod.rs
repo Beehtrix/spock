@@ -40,7 +40,7 @@ pub(crate) struct SuiteArgs {
     #[arg(long)]
     pub(crate) quiet: bool,
     /// Grade actual outcomes, ignoring `expect` for pass/fail and exit codes (for debuggers/oracles).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub(crate) ignore_expect: bool,
     /// Check without the cache.
     #[arg(long)]
