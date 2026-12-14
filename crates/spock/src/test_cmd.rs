@@ -64,6 +64,15 @@ pub struct TestArgs {
     /// Optional container isolation pool tag on `spock cloud` for concurrent campaigns.
     #[arg(long, value_name = "TAG")]
     pool: Option<String>,
+    /// Target a specific peer node ID in a P2P `spockd` mesh.
+    #[arg(long, value_name = "NODE_ID")]
+    node: Option<String>,
+    /// Require peer capability tag(s) in a P2P `spockd` mesh (repeatable, e.g. `--tag gpu`).
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
+    /// Require at least this Spock version on mesh peers (e.g. `0.17.0`).
+    #[arg(long, value_name = "SEMVER")]
+    min_spock_version: Option<String>,
     /// Extra local file or directory to upload into the cloud job workspace (repeatable).
     #[arg(long = "bundle", value_name = "PATH")]
     bundles: Vec<PathBuf>,
@@ -599,6 +608,9 @@ fn run_one_cloud(
         pool: args.pool.clone(),
         entry_bins: remote_entry_bins,
         runtime_cmds: args.runtime_cmds.clone(),
+        node: args.node.clone(),
+        tags: args.tags.clone(),
+        min_spock_version: args.min_spock_version.clone(),
         r#async: true,
     };
 

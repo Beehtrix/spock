@@ -130,6 +130,84 @@ enum CloudCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Start a local peer-to-peer `spockd` mesh node (zero Cloudflare / zero broker required).
+    Serve {
+        /// Listen address for peer-to-peer HTTP gossip & shard execution.
+        #[arg(long, default_value = "0.0.0.0:7420", value_name = "ADDR")]
+        listen: String,
+        /// Reachable URL advertised to other peers (e.g. `http://mac-studio.local:7420`).
+        #[arg(long, value_name = "URL")]
+        advertise: Option<String>,
+        /// Shared cluster token (defaults to `$SPOCK_MESH_TOKEN` or freshly generated).
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Custom node ID (defaults to sanitized hostname).
+        #[arg(long, value_name = "ID")]
+        node_id: Option<String>,
+        /// Max concurrent shard slots advertised by this machine.
+        #[arg(long, value_name = "N")]
+        slots: Option<u32>,
+        /// Extra capability tags (repeatable, e.g. `--tag fast --tag gpu`).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Optional seed peer URL(s) to gossip-join on startup.
+        #[arg(long = "join", value_name = "URL")]
+        join: Vec<String>,
+        /// Also set this local mesh node as the default `spock cloud` endpoint.
+        #[arg(long)]
+        default: bool,
+    },
+    /// Join an existing P2P `spockd` cluster via *any* living peer (gossip discovers the rest).
+    Join {
+        /// URL of any living peer in the cluster (e.g. `http://mac-studio.local:7420`).
+        peer_url: String,
+        /// Shared cluster bearer token (falls back to `$SPOCK_MESH_TOKEN` or saved `cloud.json`).
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// Listen address if starting a new local mesh node on this machine.
+        #[arg(long, default_value = "0.0.0.0:7420", value_name = "ADDR")]
+        listen: String,
+        /// Reachable URL advertised to peers (e.g. `http://laptop.local:7420`).
+        #[arg(long, value_name = "URL")]
+        advertise: Option<String>,
+        /// Custom node ID (defaults to sanitized hostname).
+        #[arg(long, value_name = "ID")]
+        node_id: Option<String>,
+        /// Max concurrent shard slots advertised by this machine.
+        #[arg(long, value_name = "N")]
+        slots: Option<u32>,
+        /// Extra capability tags (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Local running `spockd` mesh URL to inject the peer into instead of starting a new node.
+        #[arg(long, default_value = "http://127.0.0.1:7420", value_name = "URL")]
+        local_url: String,
+        /// Also set the local node as the default `spock cloud` endpoint.
+        #[arg(long)]
+        default: bool,
+    },
+    /// List all peers in the connected P2P cluster (with `spock` versions, slots, status, and tags).
+    Nodes {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop scheduling new shards onto a cluster node.
+    Drain {
+        /// Node ID from `spock cloud nodes`.
+        node_id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resume scheduling shards onto a drained cluster node.
+    Undrain {
+        /// Node ID from `spock cloud nodes`.
+        node_id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Submit, inspect, verify, and triage 2-commit DST bug findings on spock cloud.
     Findings {
         #[command(subcommand)]
@@ -361,6 +439,12 @@ pub(crate) struct CloudTestRequest {
     pub(crate) entry_bins: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) runtime_cmds: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) min_spock_version: Option<String>,
     #[serde(rename = "async", skip_serializing_if = "std::ops::Not::not")]
     pub(crate) r#async: bool,
 }
@@ -503,6 +587,32 @@ pub fn run(args: CloudArgs) -> ExitCode {
             inactivity_timeout_ms,
             json,
         ),
+        CloudCommand::Serve {
+            listen,
+            advertise,
+            token,
+            node_id,
+            slots,
+            tags,
+            join,
+            default,
+        } => run_mesh_serve(listen, advertise, token, node_id, slots, tags, join, default),
+        CloudCommand::Join {
+            peer_url,
+            token,
+            listen,
+            advertise,
+            node_id,
+            slots,
+            tags,
+            local_url,
+            default,
+        } => run_mesh_join(
+            peer_url, token, listen, advertise, node_id, slots, tags, local_url, default,
+        ),
+        CloudCommand::Nodes { json } => run_mesh_nodes(json),
+        CloudCommand::Drain { node_id, json } => run_mesh_drain(&node_id, true, json),
+        CloudCommand::Undrain { node_id, json } => run_mesh_drain(&node_id, false, json),
         CloudCommand::Findings { command } => run_findings(command),
     }
 }
@@ -1069,6 +1179,279 @@ fn run_precompile(
             emit_error(as_json, &e);
             ExitCode::from(1)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mesh_serve(
+    listen: String,
+    advertise: Option<String>,
+    token: Option<String>,
+    node_id: Option<String>,
+    slots: Option<u32>,
+    tags: Vec<String>,
+    join: Vec<String>,
+    default: bool,
+) -> ExitCode {
+    use spock_cli::daemon::mesh::{self, MeshOptions};
+
+    let resolved_token = token
+        .or_else(|| std::env::var("SPOCK_MESH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| load_config().ok().flatten().and_then(|c| c.token))
+        .unwrap_or_else(mesh::generate_cluster_token);
+
+    let mut opts = MeshOptions::with_defaults(listen, resolved_token.clone());
+    opts.advertise_url = advertise;
+    if let Some(id) = node_id {
+        opts.node_id = mesh::sanitize_node_id(&id);
+    }
+    if let Some(s) = slots {
+        opts.slots = s.max(1);
+    }
+    opts.tags = tags;
+    opts.initial_peers = join;
+
+    let handle = match mesh::spawn_mesh_server(opts) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let local_endpoint = format!("http://127.0.0.1:{}", handle.local_addr().port());
+    let cfg = CloudConfig {
+        endpoint: local_endpoint.clone(),
+        auth_mode: AuthMode::Bearer,
+        token: Some(resolved_token.clone()),
+        user: Some(handle.node_id().to_owned()),
+        default,
+    };
+    let cfg_label = config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "cloud.json".to_owned());
+    if let Err(e) = save_config(&cfg) {
+        eprintln!("warning: could not save {cfg_label}: {e}");
+    }
+
+    println!(
+        "spock P2P mesh node '{}' listening on {} (spock v{})",
+        handle.node_id(),
+        handle.local_addr(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    println!("  advertise:   {}", handle.advertise_url());
+    println!("  local CLI:   {local_endpoint} (saved to {cfg_label})");
+    println!("
+Join from any other machine (zero cloud required):");
+    println!("  spock cloud join {} --token {}", handle.advertise_url(), handle.token());
+
+    let peers = handle.peers();
+    if peers.len() > 1 {
+        println!("
+Discovered {} cluster peer(s):", peers.len());
+        print_peer_table(&peers);
+    }
+    println!("
+Press Ctrl-C to stop.");
+
+    // Keep foreground process alive serving P2P gossip & shards.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_mesh_join(
+    peer_url: String,
+    token: Option<String>,
+    listen: String,
+    advertise: Option<String>,
+    node_id: Option<String>,
+    slots: Option<u32>,
+    tags: Vec<String>,
+    local_url: String,
+    default: bool,
+) -> ExitCode {
+    use spock_cli::daemon::mesh::{self, MeshOptions};
+
+    let resolved_token = token
+        .or_else(|| std::env::var("SPOCK_MESH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| load_config().ok().flatten().and_then(|c| c.token));
+    let Some(cluster_token) = resolved_token else {
+        eprintln!("error: cluster token required (pass --token <TOKEN> or set $SPOCK_MESH_TOKEN)");
+        return ExitCode::from(2);
+    };
+
+    // If a local spockd mesh server is already running, inject the peer into it and exit cleanly!
+    let local_base = local_url.trim_end_matches('/').to_owned();
+    let probe_cfg = CloudConfig {
+        endpoint: local_base.clone(),
+        auth_mode: AuthMode::Bearer,
+        token: Some(cluster_token.clone()),
+        user: None,
+        default,
+    };
+    let mut local_client = CloudClient::new(&probe_cfg);
+    if local_client.get_json("/health").is_ok() {
+        match local_client.post_json("/v1/mesh/join", &serde_json::json!({ "url": peer_url })) {
+            Ok(val) => {
+                let _ = save_config(&probe_cfg);
+                println!("Joined cluster via running local spockd at {local_base}");
+                if let Some(arr) = val["peers"].as_array() {
+                    let peers: Vec<mesh::PeerRecord> = arr
+                        .iter()
+                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                        .collect();
+                    print_peer_table(&peers);
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("warning: local node at {local_base} rejected join ({e}); starting new node...");
+            }
+        }
+    }
+
+    // No local mesh node running yet: start one on this machine and join the remote peer!
+    let mut opts = MeshOptions::with_defaults(listen, cluster_token.clone());
+    opts.advertise_url = advertise;
+    if let Some(id) = node_id {
+        opts.node_id = mesh::sanitize_node_id(&id);
+    }
+    if let Some(s) = slots {
+        opts.slots = s.max(1);
+    }
+    opts.tags = tags;
+
+    let handle = match mesh::spawn_mesh_server(opts) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let peers = match handle.join_peer(&peer_url) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: failed to join {peer_url}: {e}");
+            handle.shutdown();
+            return ExitCode::from(1);
+        }
+    };
+
+    let local_endpoint = format!("http://127.0.0.1:{}", handle.local_addr().port());
+    let cfg = CloudConfig {
+        endpoint: local_endpoint.clone(),
+        auth_mode: AuthMode::Bearer,
+        token: Some(cluster_token),
+        user: Some(handle.node_id().to_owned()),
+        default,
+    };
+    let _ = save_config(&cfg);
+
+    println!(
+        "Joined P2P cluster as '{}' ({}, spock v{})",
+        handle.node_id(),
+        handle.advertise_url(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    println!("  local CLI configured at {local_endpoint}");
+    print_peer_table(&peers);
+    println!("
+Any machine in this cluster can now run `spock test --cloud` across all peers. Press Ctrl-C to leave.");
+
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn run_mesh_nodes(json: bool) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(json, "not connected to spock cloud or a P2P mesh (run `spock cloud serve` or `spock cloud join`)");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    match client.get_json("/v1/nodes") {
+        Ok(val) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else if let Some(arr) = val["nodes"].as_array() {
+                let peers: Vec<spock_cli::daemon::mesh::PeerRecord> = arr
+                    .iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect();
+                if peers.is_empty() {
+                    println!("no cluster nodes discovered");
+                } else {
+                    print_peer_table(&peers);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_mesh_drain(node_id: &str, drain: bool, json: bool) -> ExitCode {
+    let cfg = match load_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            emit_error(json, "not connected to a cluster");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            emit_error(json, &e);
+            return ExitCode::from(1);
+        }
+    };
+    let mut client = CloudClient::new(&cfg);
+    let action = if drain { "drain" } else { "undrain" };
+    match client.post_json(&format!("/v1/nodes/{node_id}/{action}"), &serde_json::json!({})) {
+        Ok(val) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                println!("Node '{node_id}' {}ed", action);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            emit_error(json, &e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_peer_table(peers: &[spock_cli::daemon::mesh::PeerRecord]) {
+    println!(
+        "{:<18} {:<10} {:<9} {:<14} {:<10} {:<18} URL",
+        "NODE", "STATUS", "SPOCK", "OS/ARCH", "SLOTS", "TAGS"
+    );
+    for p in peers {
+        let status = if p.drained {
+            "drained".to_owned()
+        } else {
+            format!("{:?}", p.status).to_ascii_lowercase()
+        };
+        let os_arch = format!("{}/{}", p.capabilities.os, p.capabilities.arch);
+        let slots = format!("{}/{}", p.free_slots(), p.telemetry.slots);
+        let tags = p.capabilities.tags.join(",");
+        println!(
+            "{:<18} {:<10} {:<9} {:<14} {:<10} {:<18} {}",
+            p.node_id, status, p.capabilities.spock_version, os_arch, slots, tags, p.url
+        );
     }
 }
 

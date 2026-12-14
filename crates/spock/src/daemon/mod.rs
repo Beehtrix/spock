@@ -3,6 +3,7 @@
 //! background file-watching pre-warming, trace generation, and live trace/drive sessions.
 
 pub mod client;
+pub mod mesh;
 pub mod protocol;
 pub mod server;
 
