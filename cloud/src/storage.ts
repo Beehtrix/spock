@@ -158,7 +158,7 @@ export interface CampaignDefaults {
 }
 
 export const DEFAULT_CAMPAIGN_DEFAULTS: CampaignDefaults = {
-  model: "@cf/deepseek-ai/deepseek-v4-pro-0813",
+  model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
   gatewayId: "default",
   reasoningEffort: "medium",
   temperature: null,

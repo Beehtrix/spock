@@ -328,7 +328,7 @@ export function App() {
   const [logsByCampaign, setLogsByCampaign] = useState<Record<string, CampaignLogEntry[]>>({});
   const [aiModels, setAiModels] = useState<AiModelOption[]>([]);
   const [campaignDefaults, setCampaignDefaults] = useState<CampaignDefaults | null>(null);
-  const [defModel, setDefModel] = useState("@cf/deepseek-ai/deepseek-v4-pro-0813");
+  const [defModel, setDefModel] = useState("@cf/deepseek-ai/deepseek-v4.1-flash-1017");
   const [defGateway, setDefGateway] = useState("default");
   const [defThinking, setDefThinking] = useState<ReasoningEffort>("medium");
   const [defTemp, setDefTemp] = useState("");

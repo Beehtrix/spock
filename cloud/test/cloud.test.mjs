@@ -2141,7 +2141,7 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
       config: new MemoryKeystoneTable(),
     });
     const def = await storage.getCampaignDefaults();
-    assert.equal(def.model, "@cf/deepseek-ai/deepseek-v4-pro-0813");
+    assert.equal(def.model, "@cf/deepseek-ai/deepseek-v4.1-flash-1017");
     assert.equal(def.reasoningEffort, "medium");
     await assert.rejects(
       () => storage.updateCampaignDefaults({ budgetUsd: null, maxTokensTotal: null }),
@@ -2162,10 +2162,10 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
       run: async () => ({}),
       models: async () => [
         { name: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", properties: [{ property_id: "function_calling", value: "true" }] },
-        { name: "@cf/deepseek-ai/deepseek-v4-pro-0813", properties: [{ property_id: "function_calling", value: "true" }] },
+        { name: "@cf/deepseek-ai/deepseek-v4.1-flash-1017", properties: [{ property_id: "function_calling", value: "true" }] },
       ],
     });
-    assert.equal(models[0].id, "@cf/deepseek-ai/deepseek-v4-pro-0813");
+    assert.equal(models[0].id, "@cf/deepseek-ai/deepseek-v4.1-flash-1017");
     assert.ok(models.some((m) => m.id === "anthropic/claude-sonnet-5.5"));
 
     // 3. Turn 1 returns content: null + tool_call; turn 2 must receive string content (never null)
@@ -2215,7 +2215,7 @@ describe("Phase 2: CampaignAgentCore autonomous loop, AI binding, and hard budge
       visibility: "public",
       ecosystem: "python",
       repoArtifactHash: "e".repeat(64),
-      model: "@cf/deepseek-ai/deepseek-v4-pro-0813",
+      model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
       reasoningEffort: "high",
       temperature: 0.2,
       maxTokens: 4096,

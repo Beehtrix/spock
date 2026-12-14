@@ -116,7 +116,7 @@ export function CampaignsTab({
   const [baseSha, setBaseSha] = useState("");
   const [ecosystem, setEcosystem] = useState("python");
   const [model, setModel] = useState(
-    campaignDefaults?.model ?? "@cf/deepseek-ai/deepseek-v4-pro-0813",
+    campaignDefaults?.model ?? "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
   );
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(
     campaignDefaults?.reasoningEffort ?? "medium",
