@@ -11,15 +11,17 @@ declare const process: { readonly env: Record<string, string | undefined> };
 
 const WORKER_NAME = "spock-cloud";
 
+const runnerImageRef = process.env.SPOCK_RUNNER_IMAGE?.trim();
+const verifierImageRef = process.env.SPOCK_VERIFIER_IMAGE?.trim();
+
 const spockRunnerContainer = defineContainer({
   name: "spock-runner",
   schedulingPolicy: "durable-object",
   observability: { enabled: true },
   images: {
-    runner: {
-      dockerfile: "./Dockerfile",
-      buildContext: "..",
-    },
+    runner: runnerImageRef
+      ? { reference: runnerImageRef }
+      : { dockerfile: "./Dockerfile", buildContext: ".." },
   },
 });
 
@@ -28,10 +30,9 @@ const spockVerifierContainer = defineContainer({
   schedulingPolicy: "durable-object",
   observability: { enabled: true },
   images: {
-    verifier: {
-      dockerfile: "./Dockerfile.verifier",
-      buildContext: ".",
-    },
+    verifier: verifierImageRef
+      ? { reference: verifierImageRef }
+      : { dockerfile: "./Dockerfile.verifier", buildContext: "." },
   },
 });
 
